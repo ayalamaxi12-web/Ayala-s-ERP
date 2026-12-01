@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from .analizar import CLASES
-from .params import PARAMS
+from .params import lista_params
 
 MONEY, PCT, INT = '"$"#,##0.00', "0%", "#,##0"
 DECISIONES = ["eliminar", "fusionar", "mantener", "corregir", "revisar", "vincular a catálogo"]
@@ -30,13 +30,19 @@ LIMPIEZA = [
     ("cuenta", "Cuenta", None, 9), ("sku", "SKU", None, 22), ("id", "ID publicación", None, 16), ("categoria", "Categoría", None, 28),
     ("forma_venta", "Forma de venta", None, 22), ("precio", "Precio", MONEY, 14), ("stock", "Stock", INT, 8), ("ventas_90", "Ventas 90 días (u.)", INT, 10),
     ("ventas_365", "Ventas 365 días (u.)", INT, 10), ("tendencia", "Tendencia (90 días vs. referencia)", PCT, 13), ("percentil", "Percentil (categoría y cuenta)", "0.0", 12),
-    ("conversion", "Conversión (ventas/visitas 365)", "0.00%", 12), ("clase", "Clase", None, 14), ("decision", "Decisión", None, 19), ("motivo", "Motivo", None, 70),
+    ("conversion", "Conversión (ventas/visitas 365)", "0.00%", 12), ("margen_monto", "Margen neto $ (por unidad)", MONEY, 15), ("margen_pct", "Margen neto % (s/ venta sin IVA)", "0.0%", 12),
+    ("clase", "Clase", None, 14), ("decision", "Decisión", None, 19), ("motivo", "Motivo", None, 70),
     ("responsable", "Responsable", None, 12), ("estado_ejecucion", "Estado de ejecución", None, 13), ("fecha_cambio", "Fecha de cambio", "dd/mm/yyyy", 13),
     ("titulo", "Título", None, 40), ("estado_ml", "Estado en ML", None, 11), ("edad_dias", "Edad (días)", INT, 9), ("visitas_365", "Visitas 365 días", INT, 10),
     ("dias_activos_365", "Días con stock activo (365)", INT, 12), ("ref90_max", "Referencia u./90 días (máx.)", "0.0", 12), ("base90", "12-24 meses previos u./90 días", "0.0", 12),
     ("yoy90", "Mismo período año anterior u./90 días", "0.0", 12), ("velocidad_365", "Velocidad (u./día activo)", "0.000", 11), ("ventas_monto_365", "Ventas $ 365 días", MONEY, 16),
-    ("costo", "Costo Ecom (sin IVA)", MONEY, 14), ("margen", "Margen bruto est. (antes de comisión y envío)", PCT, 13), ("utilidad_365", "Utilidad bruta est. 365 días", MONEY, 16),
-    ("monto_con_costo", "Ventas $ con costo conocido", MONEY, 16), ("estado_match", "Cruce SKU", None, 20), ("fuente_sku", "Fuente del SKU", None, 22),
+    ("precio_tachado", "Precio tachado (si hay oferta)", MONEY, 14), ("plan_cuotas", "Cuotas sin interés (plan)", INT, 10),
+    ("costo_usd", "Costo Ecom USD (total de la publicación)", "0.00", 14), ("iva_factor", "Factor IVA del SKU", "0.000", 9), ("cuota_pct", "Costo de cuotas % del plan", "0.0%", 10),
+    ("precio_sin_iva", "Precio sin IVA", MONEY, 15), ("costo_producto", "Costo del producto $ (USD × TC)", MONEY, 16), ("c_comision", "Comisión ML (sin IVA)", MONEY, 14),
+    ("c_cuotas", "Costo de cuotas (sin IVA)", MONEY, 14), ("c_costo_fijo", "Costo fijo ML (sin IVA)", MONEY, 14), ("c_envio", "Envío a cargo del vendedor (sin IVA)", MONEY, 14),
+    ("c_cheque", "Imp. cheque", MONEY, 12), ("c_iibb", "IIBB", MONEY, 12), ("c_orden", "Costo por orden de Ecom", MONEY, 12),
+    ("margen_total_365", "Margen neto $ × ventas 365 días", MONEY, 17), ("venta_neta_365", "Venta sin IVA × ventas 365 días (con margen)", MONEY, 17),
+    ("margen_motivo", "Margen: por qué no se calculó", None, 40), ("estado_match", "Cruce SKU", None, 20), ("fuente_sku", "Fuente del SKU", None, 22),
     ("variantes_sin_resolver", "Variantes sin resolver", INT, 10), ("sku_en_ambas", "SKU en ambas cuentas", None, 10), ("cuenta_destino", "Cuenta destino (sectorización)", None, 12),
     ("catalogo_estado", "Catálogo: estado", None, 20), ("catalogo_actual", "Catálogo: producto actual", None, 16), ("catalogo_destino", "Catálogo: producto destino", None, 16),
     ("catalogo_motivo", "Catálogo: motivo", None, 50), ("categoria_id", "ID categoría", None, 12), ("percentil_ambito", "Ámbito del percentil", None, 20),
@@ -47,9 +53,43 @@ HDR_FILL = PatternFill("solid", fgColor="1F3864")
 AUX_FILL = PatternFill("solid", fgColor="7F7F7F")
 
 
+FORMULAS = {"clase", "cuota_pct", "precio_sin_iva", "costo_producto", "c_comision", "c_cuotas", "c_costo_fijo", "c_envio", "c_cheque", "c_iibb", "c_orden",
+            "margen_monto", "margen_pct", "margen_total_365", "venta_neta_365"}
+
+
+def formulas_margen(r: int, pc: dict[str, str], P: dict) -> dict[str, str]:
+    """La cuenta de `motor_precios.precio_a_margen` (canal ML) en fórmulas que leen «Parámetros»: cambiar TC, alícuotas o comisiones recalcula. Un test las compara contra el motor."""
+    c = lambda k: f"{COL[k]}{r}"  # noqa: E731
+    F, iva, cusd, plan, sin, cp, v365, m = c("precio"), c("iva_factor"), c("costo_usd"), c("plan_cuotas"), c("precio_sin_iva"), c("cuota_pct"), c("ventas_365"), c("margen_monto")
+    ivas, ivac = pc["iva_servicios"], pc["iva_cargos_ml"]
+    cuotas = sorted(int(k.split("_")[1]) for k in P if k.startswith("cuota_"))
+    cuota = '""'
+    for n in reversed(cuotas):
+        cuota = f"IF({plan}={n},{pc[f'cuota_{n}']},{cuota})"
+    tramos = [(pc[f"costo_fijo_techo_{i}"], pc[f"costo_fijo_monto_{i}"]) for i in range(1, 99) if f"costo_fijo_techo_{i}" in P]
+    fijo = "0"
+    for techo, monto in reversed(tramos):
+        fijo = f"IF({F}<{techo},{monto},{fijo})"
+    rango = f"{c('precio_sin_iva')}:{c('c_orden')}"
+    return {
+        "cuota_pct": f'=IF({iva}="","",IF({plan}="",0,{cuota}))',
+        "precio_sin_iva": f'=IF(OR({iva}="",{F}=""),"",{F}/{iva})',
+        "costo_producto": f'=IF(OR({sin}="",{cusd}=""),"",{cusd}*{pc["tc"]})',
+        "c_comision": f'=IF({sin}="","",{F}*{pc["comision_ml"]}*(1+{ivac})/{ivas})',
+        "c_cuotas": f'=IF(OR({sin}="",{cp}=""),"",{F}*{cp}*(1+{ivac})/{ivas})',
+        "c_costo_fijo": f'=IF({sin}="","",{fijo}*(1+{ivac})/{ivas})',
+        "c_envio": f'=IF({sin}="","",IF({F}>={pc["umbral_envio"]},{pc["envio_monto"]},0)/{ivas})',
+        "c_cheque": f'=IF({sin}="","",{F}*{pc["imp_cheque"]})',
+        "c_iibb": f'=IF({sin}="","",{sin}*{pc["iibb"]})',
+        "c_orden": f'=IF({sin}="","",{pc["costo_orden"]})',
+        "margen_monto": f'=IF(COUNT({rango})<9,"",{sin}-SUM({c("costo_producto")}:{c("c_orden")}))',
+        "margen_pct": f'=IF({m}="","",{m}/{sin})',
+        "margen_total_365": f'=IF({m}="","",{m}*{v365})',
+        "venta_neta_365": f'=IF({m}="","",{sin}*{v365})',
+    }
+
+
 def _valor(f: dict, k: str):
-    if k == "monto_con_costo":
-        return f["ventas_monto_365"] if f["margen"] is not None else 0
     if k == "sku_en_ambas":
         return "Sí" if f["sku_en_ambas"] else "No"
     if k == "estado_ejecucion":
@@ -107,31 +147,42 @@ def escribir(res: dict, carpeta: str) -> dict[str, str]:
 
     # ── Parámetros ──
     ws = wb.create_sheet(SH["par"])
-    _cabecera(ws, ["Parámetro", "Valor (editable)", "Qué hace"], [34, 16, 120])
+    _cabecera(ws, ["Parámetro", "Valor (editable)", "Qué hace"], [34, 22, 130])
     pc: dict[str, str] = {}
-    for i, (k, _v, fmt, desc) in enumerate(PARAMS, 2):
+    tc = res["tc"]
+    filas_par = [("tc", P["tc"], '"$"#,##0.00', f"Tipo de cambio del margen (costo USD × TC). Origen: {tc['origen']} (BNA dólar billete venta, como el motor)."),
+                 ("tc_fecha_referencia", tc["fecha"], None, "Fecha de referencia del TC (cuándo se consultó). Al cambiar el TC a mano, actualizá esta fecha."),
+                 ("criterios_ml_origen", res["origen_criterios"], None, "De dónde salieron comisión, cuotas, costo fijo, IIBB, cheque y costo por orden.")]
+    filas_par += lista_params()
+    for i, (k, v, fmt, desc) in enumerate(filas_par, 2):
         ws.cell(i, 1, k)
-        c = ws.cell(i, 2, P[k])
-        c.number_format = fmt
+        c = ws.cell(i, 2, P[k] if k in P and k != "tc_fecha_referencia" and k != "criterios_ml_origen" else v)
+        if fmt:
+            c.number_format = fmt
         c.fill = PatternFill("solid", fgColor="FFF2CC")
+        c.alignment = Alignment(horizontal="right")
         ws.cell(i, 3, desc)
         pc[k] = f"'{SH['par']}'!$B${i}"
-    n = len(PARAMS) + 3
-    for t in ("La clase de cada publicación («Limpieza», col. Clase) es una fórmula que lee estos valores: al cambiarlos se reclasifica sola.",
-              "La DECISIÓN propuesta (eliminar/fusionar/…) es el resultado del análisis con los valores de arranque; si cambiás cortes y querés recalcularla, volvé a correr `analizar --params`.",
+    n = len(filas_par) + 3
+    for t in ("La clase y el margen de cada publicación («Limpieza») son FÓRMULAS que leen estos valores: al cambiarlos se recalculan solas (y también los resúmenes).",
+              "La DECISIÓN propuesta (eliminar/fusionar/corregir/…) es el resultado del análisis con los valores de arranque; si cambiás cortes o parámetros y querés recalcularla, volvé a correr `analizar`.",
               "Tendencia = ventas de los últimos 90 días ÷ la menor de dos referencias (promedio por 90 días de los 12-24 meses previos; mismo período del año anterior). Así lo estacional no se marca como caída.",
               "Velocidad = unidades por día con la publicación activa y con stock (ML no entrega historial de pausas: se aproxima con fecha de inicio y, si hoy está pausada o sin stock, con su última modificación).",
-              "Margen bruto estimado = (precio sin IVA − costo Ecom) ÷ precio sin IVA, ANTES de comisión y envío salvo que cargues la comisión arriba."):
+              "Margen neto = la cuenta de motor_precios.precio_a_margen (canal ML): venta sin IVA − costo (USD × TC) − comisión − cuotas − costo fijo − envío (sin IVA, ÷ IVA de servicios) − imp. cheque − IIBB − costo por orden de Ecom.",
+              "Margen proyectado: precio publicado hoy × costo vigente × TC de hoy. En los resúmenes se pondera por las unidades vendidas en 365 días (margen unitario × unidades), no es un promedio simple."):
         ws.cell(n, 1, t)
         n += 1
 
     # ── Limpieza ──
     wl = wb.create_sheet(SH["lim"])
-    _cabecera(wl, [c[1] for c in LIMPIEZA], [c[3] for c in LIMPIEZA], aux_desde=19)
+    _cabecera(wl, [c[1] for c in LIMPIEZA], [c[3] for c in LIMPIEZA], aux_desde=[c[0] for c in LIMPIEZA].index("titulo") + 1)
     for r, f in enumerate(filas, 2):
+        fm = formulas_margen(r, pc, P)
         for i, (k, _h, fmt, _w) in enumerate(LIMPIEZA, 1):
             if k == "clase":
                 c = wl.cell(r, i, formula_clase(r, pc))
+            elif k in FORMULAS:
+                c = wl.cell(r, i, fm[k])
             else:
                 c = wl.cell(r, i, _valor(f, k))
             if fmt:
@@ -152,50 +203,55 @@ def escribir(res: dict, carpeta: str) -> dict[str, str]:
     # ── Resumen por categoría (fórmulas) ──
     cats = res["sectorizacion"]
     ws = wb.create_sheet(SH["res"])
-    enc = ["Categoría", "ID categoría", "Publicaciones GROUP", "Publicaciones ARG", "Unidades 365 GROUP", "Unidades 365 ARG", "Ventas $ 365 GROUP", "Ventas $ 365 ARG", "Margen est. GROUP", "Margen est. ARG"] + [f"{c}" for c in CLASES] + ["% Débil + Muerta", "Total publicaciones"]
-    _cabecera(ws, enc, [34, 14] + [13] * (len(enc) - 2))
+    enc = (["Categoría", "ID categoría", "Publicaciones GROUP", "Publicaciones ARG", "Unidades 365 GROUP", "Unidades 365 ARG", "Ventas $ 365 GROUP", "Ventas $ 365 ARG",
+            "Margen neto $ GROUP (ponderado por ventas)", "Margen neto $ ARG (ponderado por ventas)", "Margen neto % GROUP (ponderado)", "Margen neto % ARG (ponderado)"]
+           + [f"{c}" for c in CLASES] + ["% Débil + Muerta", "Total publicaciones"])
+    _cabecera(ws, enc, [34, 14] + [14] * (len(enc) - 2))
     for r, c in enumerate(cats, 2):
         ws.cell(r, 1, c["categoria"])
         ws.cell(r, 2, c["categoria_id"])
         for j, cta in enumerate(("GROUP", "ARG")):
-            ws.cell(r, 3 + j, f'=COUNTIFS({L("categoria_id")},$B{r},{L("cuenta")},"{cta}")').number_format = INT
-            ws.cell(r, 5 + j, f'=SUMIFS({L("ventas_365")},{L("categoria_id")},$B{r},{L("cuenta")},"{cta}")').number_format = INT
-            ws.cell(r, 7 + j, f'=SUMIFS({L("ventas_monto_365")},{L("categoria_id")},$B{r},{L("cuenta")},"{cta}")').number_format = MONEY
-            ws.cell(r, 9 + j, f'=IFERROR(SUMIFS({L("utilidad_365")},{L("categoria_id")},$B{r},{L("cuenta")},"{cta}")/SUMIFS({L("monto_con_costo")},{L("categoria_id")},$B{r},{L("cuenta")},"{cta}"),"")').number_format = PCT
+            crit = f'{L("categoria_id")},$B{r},{L("cuenta")},"{cta}"'
+            ws.cell(r, 3 + j, f"=COUNTIFS({crit})").number_format = INT
+            ws.cell(r, 5 + j, f'=SUMIFS({L("ventas_365")},{crit})').number_format = INT
+            ws.cell(r, 7 + j, f'=SUMIFS({L("ventas_monto_365")},{crit})').number_format = MONEY
+            ws.cell(r, 9 + j, f'=SUMIFS({L("margen_total_365")},{crit})').number_format = MONEY
+            ws.cell(r, 11 + j, f'=IFERROR(SUMIFS({L("margen_total_365")},{crit})/SUMIFS({L("venta_neta_365")},{crit}),"")').number_format = "0.0%"
         for j, cl in enumerate(CLASES):
-            ws.cell(r, 11 + j, f'=COUNTIFS({L("categoria_id")},$B{r},{L("clase")},"{cl}")').number_format = INT
-        tot_col = get_column_letter(11 + len(CLASES) + 1)
-        ws.cell(r, 11 + len(CLASES), f'=IFERROR((COUNTIFS({L("categoria_id")},$B{r},{L("clase")},"Débil")+COUNTIFS({L("categoria_id")},$B{r},{L("clase")},"Muerta")+0)/{tot_col}{r},"")').number_format = PCT
-        ws.cell(r, 11 + len(CLASES) + 1, f'=C{r}+D{r}').number_format = INT
+            ws.cell(r, 13 + j, f'=COUNTIFS({L("categoria_id")},$B{r},{L("clase")},"{cl}")').number_format = INT
+        col_tot = get_column_letter(13 + len(CLASES) + 1)
+        ws.cell(r, 13 + len(CLASES), f'=IFERROR((COUNTIFS({L("categoria_id")},$B{r},{L("clase")},"Débil")+COUNTIFS({L("categoria_id")},$B{r},{L("clase")},"Muerta"))/{col_tot}{r},"")').number_format = PCT
+        ws.cell(r, 13 + len(CLASES) + 1, f"=C{r}+D{r}").number_format = INT
 
     # ── Sectorización ──
     ws = wb.create_sheet(SH["sec"])
-    enc = ["Categoría", "ID categoría", "Ventas $ 365 GROUP", "Ventas $ 365 ARG", "% de ventas en GROUP", "Margen est. GROUP", "Margen est. ARG", "Publicaciones GROUP", "Publicaciones ARG",
-           "Reputación GROUP", "Reputación ARG", "SKUs con competidores (Base de Competencia)", "Competidores promedio por SKU", "SKUs publicados en ambas cuentas", "Cuenta actual (más publicaciones)",
-           "Cuenta propuesta", "Por qué", "Decisión final (elegir)"]
-    _cabecera(ws, enc, [34, 14, 16, 16, 12, 12, 12, 13, 13, 22, 22, 16, 14, 14, 16, 14, 56, 16])
+    enc = ["Categoría", "ID categoría", "Margen neto $ GROUP (365 días, ponderado)", "Margen neto $ ARG (365 días, ponderado)", "Margen neto % GROUP", "Margen neto % ARG",
+           "Mayor margen neto hoy (fórmula, sigue los Parámetros)", "Ventas $ 365 GROUP (referencia)", "Ventas $ 365 ARG (referencia)", "Publicaciones GROUP", "Publicaciones ARG",
+           "Reputación GROUP", "Reputación ARG", "SKUs con competidores (Base de Competencia)", "Competidores promedio por SKU", "SKUs publicados en ambas cuentas",
+           "Cuenta actual (más publicaciones)", "Cuenta propuesta (análisis)", "Por qué", "Decisión final (elegir)"]
+    _cabecera(ws, enc, [34, 14, 18, 18, 12, 12, 20, 16, 16, 13, 13, 22, 22, 16, 14, 14, 16, 14, 70, 16])
     for r, c in enumerate(cats, 2):
         ws.cell(r, 1, c["categoria"])
         ws.cell(r, 2, c["categoria_id"])
-        ws.cell(r, 3, f'=SUMIFS({L("ventas_monto_365")},{L("categoria_id")},$B{r},{L("cuenta")},"GROUP")').number_format = MONEY
-        ws.cell(r, 4, f'=SUMIFS({L("ventas_monto_365")},{L("categoria_id")},$B{r},{L("cuenta")},"ARG")').number_format = MONEY
-        ws.cell(r, 5, f'=IFERROR(C{r}/(C{r}+D{r}),"")').number_format = PCT
         for j, cta in enumerate(("GROUP", "ARG")):
-            ws.cell(r, 6 + j, f'=IFERROR(SUMIFS({L("utilidad_365")},{L("categoria_id")},$B{r},{L("cuenta")},"{cta}")/SUMIFS({L("monto_con_costo")},{L("categoria_id")},$B{r},{L("cuenta")},"{cta}"),"")').number_format = PCT
-            ws.cell(r, 8 + j, f'=COUNTIFS({L("categoria_id")},$B{r},{L("cuenta")},"{cta}")').number_format = INT
-        ws.cell(r, 10, c["reputacion_IT"])
-        ws.cell(r, 11, c["reputacion_MT"])
-        ws.cell(r, 12, c["skus_con_competidores"])
-        c13 = ws.cell(r, 13, c["competidores_prom"])
-        c13.number_format = "0.0"
-        ws.cell(r, 14, c["skus_en_ambas"])
-        ws.cell(r, 15, c["cuenta_actual"])
-        ws.cell(r, 16, c["cuenta_propuesta"])
-        ws.cell(r, 17, c["motivo"])
+            crit = f'{L("categoria_id")},$B{r},{L("cuenta")},"{cta}"'
+            ws.cell(r, 3 + j, f'=SUMIFS({L("margen_total_365")},{crit})').number_format = MONEY
+            ws.cell(r, 5 + j, f'=IFERROR(SUMIFS({L("margen_total_365")},{crit})/SUMIFS({L("venta_neta_365")},{crit}),"")').number_format = "0.0%"
+            ws.cell(r, 8 + j, f'=SUMIFS({L("ventas_monto_365")},{crit})').number_format = MONEY
+            ws.cell(r, 10 + j, f"=COUNTIFS({crit})").number_format = INT
+        ws.cell(r, 7, f'=IF(AND(C{r}=0,D{r}=0),"sin margen calculable",IF(C{r}>=D{r},"GROUP","ARG"))')
+        ws.cell(r, 12, c["reputacion_IT"])
+        ws.cell(r, 13, c["reputacion_MT"])
+        ws.cell(r, 14, c["skus_con_competidores"])
+        ws.cell(r, 15, c["competidores_prom"]).number_format = "0.0"
+        ws.cell(r, 16, c["skus_en_ambas"])
+        ws.cell(r, 17, c["cuenta_actual"])
+        ws.cell(r, 18, c["cuenta_propuesta"])
+        ws.cell(r, 19, c["motivo"])
     dv = DataValidation(type="list", formula1='"GROUP,ARG"', allow_blank=True)
     ws.add_data_validation(dv)
-    dv.add(f"R2:R{max(len(cats) + 1, 2)}")
-    ws.auto_filter.ref = f"A1:R{max(len(cats) + 1, 2)}"
+    dv.add(f"T2:T{max(len(cats) + 1, 2)}")
+    ws.auto_filter.ref = f"A1:T{max(len(cats) + 1, 2)}"
 
     # ── Estructura final / Catálogo ──
     _tabla_simple(wb, SH["est"], [
@@ -275,6 +331,27 @@ def escribir(res: dict, carpeta: str) -> dict[str, str]:
         r = ws.max_row + 1
         ws.cell(r, 1, t)
         ws.cell(r, 2, f).number_format = INT
+    titulo("Margen neto (cuenta del motor de rentabilidad del ERP)")
+    for t, f, fmt in (("TC usado (editable en Parámetros)", f"={pc['tc']}", '"$"#,##0.00'), ("Fecha de referencia del TC", f"={pc['tc_fecha_referencia']}", None),
+                      ("Origen de los criterios de ML", f"={pc['criterios_ml_origen']}", None),
+                      ("Publicaciones con margen calculado", f'=COUNT({L("margen_monto")})', INT),
+                      ("Publicaciones SIN margen calculable", f'=COUNTA({L("id")})-COUNT({L("margen_monto")})', INT),
+                      ("Publicaciones con margen NEGATIVO (decisión propuesta: corregir precio)", f'=COUNTIF({L("margen_monto")},"<0")', INT),
+                      ("Margen neto $ ponderado GROUP", f'=SUMIFS({L("margen_total_365")},{L("cuenta")},"GROUP")', MONEY),
+                      ("Margen neto $ ponderado ARG", f'=SUMIFS({L("margen_total_365")},{L("cuenta")},"ARG")', MONEY),
+                      ("Margen neto % ponderado GROUP", f'=IFERROR(SUMIFS({L("margen_total_365")},{L("cuenta")},"GROUP")/SUMIFS({L("venta_neta_365")},{L("cuenta")},"GROUP"),"")', "0.0%"),
+                      ("Margen neto % ponderado ARG", f'=IFERROR(SUMIFS({L("margen_total_365")},{L("cuenta")},"ARG")/SUMIFS({L("venta_neta_365")},{L("cuenta")},"ARG"),"")', "0.0%")):
+        r = ws.max_row + 1
+        ws.cell(r, 1, t)
+        c = ws.cell(r, 2, f)
+        if fmt:
+            c.number_format = fmt
+        c.alignment = Alignment(horizontal="left")
+    titulo("Por qué no se pudo calcular el margen (cantidad de publicaciones)")
+    for motivo, n in sorted(rep["margen_sin_calcular"].items(), key=lambda x: -x[1]):
+        r = ws.max_row + 1
+        ws.cell(r, 1, motivo)
+        ws.cell(r, 2, f'=COUNTIF({L("margen_motivo")},"*"&A{r})').number_format = INT
     titulo("Distribución de clases por cuenta")
     cab(["Cuenta", *CLASES, "Total"])
     for cta in ("GROUP", "ARG"):
@@ -305,6 +382,12 @@ def escribir(res: dict, carpeta: str) -> dict[str, str]:
             for j, p in enumerate((10, 25, 50, 75, 90)):
                 ws.cell(r, 2 + j, rep["distribucion"][codigo][clave][p]).number_format = fmt
             ws.cell(r, 7, rep["distribucion"][codigo]["n_con_percentil"])
+
+    titulo("Reglas pedidas que el módulo de rentabilidad NO tiene o no resuelve por publicación (no se inventaron; ver decisión)")
+    for nombre, texto in rep["faltantes_modulo"]:
+        r = ws.max_row + 1
+        ws.cell(r, 1, nombre).font = Font(bold=True)
+        ws.cell(r, 2, texto)
 
     wb.move_sheet(SH["par"], offset=0)
     orden = [SH[k] for k in ("par", "res", "sec", "lim", "est", "rep", "cat", "inf")]

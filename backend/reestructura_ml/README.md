@@ -7,13 +7,29 @@ Nada de este paquete modifica, pausa ni elimina nada en ML ni en Ecom. Todo son 
 ```bash
 python -m reestructura_ml smoke --cuentas IT                 # 1) confirma la forma de cada endpoint con pocos datos
 python -m reestructura_ml extraer                              # 2) baja todo a reestructura_ml_datos/crudo (reanudable: si se corta, se vuelve a correr igual)
-python -m reestructura_ml ecom-volcar                          # 3) (opcional) vuelca crudo /api/mt_listings de Ecom para ver dónde viene el SKU
-python -m reestructura_ml analizar --ecom-inventario ecom_inventario.csv --ecom-vinculos ecom_vinculos.csv   # 4) planilla + CSV en reestructura_ml_datos/salida
+python -m reestructura_ml ecom-catalogo                        # 3) costo USD + IVA por SKU, con el código del ERP (RENT_ECOM_EMAIL / RENT_ECOM_PASSWORD)
+python -m reestructura_ml ecom-volcar                          #    (opcional) vuelca crudo /api/mt_listings de Ecom para ver dónde viene el SKU
+python -m reestructura_ml analizar --ecom-inventario ecom_inventario.csv --ecom-vinculos ecom_vinculos.csv [--criterios-db]   # 4) planilla + CSV
 python -m reestructura_ml demo --dir /tmp/demo                 # sin credenciales: todo contra una API simulada (datos inventados)
 ```
 
-Contrato de los archivos de Ecom: ver el docstring de `ecom.py`. `--competencia` (opcional) lee un CSV `sku, vendedores, precio_min` exportado de la Base de Competencia ML.
+Contrato de los archivos de Ecom (costo en **USD**, IVA, cantidad de packs): ver el docstring de `ecom.py`. `--competencia` (opcional) lee un CSV `sku, vendedores, precio_min` exportado de la Base de Competencia ML.
 Por defecto se bajan publicaciones `active, paused, under_review, inactive`; para incluir cerradas: `extraer --estados active paused under_review inactive closed`.
+
+## Margen neto por publicación (replica la cuenta del ERP)
+
+No hay fórmulas propias: `margen.py` llama a `rentabilidad.motor_precios.precio_a_margen` (canal ML) y la planilla repite esa misma cuenta con fórmulas vivas
+(un test las compara contra el motor). Reglas: `docs/business/CRITERIOS_MARGEN.md` y `RENTABILIDAD_FUNCIONAL.md.md`.
+
+`venta sin IVA − costo (USD × TC) − comisión − cuotas − costo fijo − envío` (estos cuatro SIN IVA, ÷ 1,21) `− imp. cheque (1,2 % s/ precio con IVA) − IIBB (5 % s/ venta sin IVA) − costo por orden de Ecom`.
+
+- **Costo e IVA**: catálogo de Ecom del ERP (`ecom-catalogo`; USD). El IVA solo acepta 21 % / 10,5 %; sin costo o sin IVA el margen queda en blanco con el motivo escrito (no se inventa).
+- **TC**: BNA dólar billete venta, el mismo del motor (`extraer --pasos tc`, con su fecha); a mano: `analizar --tc 1500 --tc-fecha 2026-12-01`. Editable en «Parámetros», que recalcula todo.
+- **Criterios de ML** (comisión, cuotas, costo fijo, IIBB, cheque, costo por orden): por defecto los valores iniciales del código; `--criterios-db` lee la página «Criterios de precio» guardada en el ERP.
+- **Cuotas**: el plan sale de los tags de la publicación (`3x_campaign`, `cuota-simple-N`), como Ofertas ML. **Packs**: el costo se multiplica por `cantidad` si la vinculación de Ecom la informa.
+- **Resúmenes**: ponderados por ventas (margen unitario × unidades vendidas en 365 días), no promedio simple.
+- **Margen negativo** → decisión «corregir» (precio), nunca «eliminar». **Sectorización** → cuenta con mayor margen neto $ por categoría.
+- Lo que el módulo no tiene (comisión por tipo/categoría, cuota «reducida», envío real por publicación, aporte de ML en campañas…) está listado al final de «Reportes».
 
 ## Qué hay que confirmar contra la API real (no se pudo probar sin credenciales)
 
@@ -24,6 +40,6 @@ Por defecto se bajan publicaciones `active, paused, under_review, inactive`; par
 ## Aproximaciones a conocer
 
 - **Velocidad "con stock activo"**: ML no entrega el historial de pausas/stock. Se aproxima con la fecha de inicio y, si hoy está pausada o sin stock, con su última modificación como fin de actividad.
-- **Margen**: (precio sin IVA − costo Ecom) ÷ precio sin IVA, antes de comisión y envío (editable en «Parámetros»).
+- **Margen**: proyectado (precio publicado hoy × costo vigente × TC de hoy); ver sección «Margen neto» arriba.
 - **Reputación** es por cuenta (no por categoría). **Posicionamiento** no se mide: se muestra la participación en ventas $ por cuenta.
 - La **decisión** propuesta es un snapshot con los cortes de arranque; la **clase** en la planilla es una fórmula viva sobre «Parámetros».

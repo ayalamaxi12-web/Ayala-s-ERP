@@ -11,6 +11,7 @@ from datetime import date, timedelta
 
 from .ecom import _n, norm_sku
 from .extraer import BORDES_VISITAS, Almacen
+from .margen import FALTANTES, margen_de_fila, parametros_motor
 from .params import cargar_params
 
 CUENTAS = ("IT", "MT")
@@ -282,26 +283,27 @@ def analizar_catalogo(filas: list[dict], ds: dict) -> list[dict]:
 
 
 # ── armado de filas ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-def construir_filas(ds: dict, inv: dict, vinc: dict, P: dict) -> list[dict]:
+def construir_filas(ds: dict, inv: dict, vinc: dict, P: dict, costos: dict | None = None, cantidades: dict | None = None) -> list[dict]:
     hoy = ds["hoy"]
+    par = parametros_motor(P)
+    costos = costos if costos is not None else {k: {"sku": v["sku"], "costo_usd": v["costo_usd"], "iva_factor": v["iva_factor"], "estado": "ok" if v["costo_usd"] else "sin_costo"} for k, v in inv["por_sku"].items()}
     filas = []
     for c in CUENTAS:
         for iid, it in ds["items"][c].items():
             m = metricas(it, ds["ventas"][c].get(iid, {}), ds["visitas"][c].get(iid), hoy, P)
             sku = resolver_sku(it, inv, vinc)
             cat = ds["categorias"].get(it.get("category_id") or "", {})
-            costo = next((inv["por_sku"][norm_sku(s)]["costo"] for s in sku["skus"] if norm_sku(s) in inv["por_sku"] and inv["por_sku"][norm_sku(s)]["costo"]), None)
-            neto = (it.get("price") or 0) / (1 + P["iva_pct"] / 100) * (1 - P["comision_ml_pct"] / 100)
-            margen = (neto - costo) / neto if costo and neto > 0 else None
-            filas.append({
+            f = {
                 "cuenta_codigo": c, "cuenta": NOMBRE_CUENTA[c], "id": iid, "titulo": it.get("title"), "estado_ml": it.get("status"), "precio": it.get("price"),
+                "precio_tachado": it.get("original_price"), "tags": it.get("tags") or [],
                 "stock": it.get("available_quantity") or 0, "categoria_id": it.get("category_id"), "categoria": cat.get("name") or it.get("category_id"),
                 "categoria_ruta": cat.get("ruta") or "", "forma_venta": f"{TIPO_PUB.get(it.get('listing_type_id'), it.get('listing_type_id') or '?')} · {LOGISTICA.get(it.get('logistic_type'), it.get('logistic_type') or 'sin dato')}",
                 "es_full": it.get("logistic_type") == "fulfillment", "skus": sku["skus"], "skus_norm": [norm_sku(s) for s in sku["skus"]], "sku": " | ".join(sku["skus"]),
                 "estado_match": sku["estado_match"], "variantes_sin_resolver": sku["variantes_sin_resolver"], "fuente_sku": sku["fuente_sku"],
-                "catalogo_actual": it.get("catalog_product_id"), "gtin": _gtin(it), "costo": costo, "margen": margen, "permalink": it.get("permalink"), **m,
-            })
-            filas[-1]["utilidad_365"] = (filas[-1]["ventas_monto_365"] * margen) if margen is not None else None
+                "catalogo_actual": it.get("catalog_product_id"), "gtin": _gtin(it), "permalink": it.get("permalink"), **m,
+            }
+            margen_de_fila(f, costos, cantidades or {}, P, par)
+            filas.append(f)
     asignar_percentiles(filas, P)
     for f in filas:
         f["clase"] = clasificar(f, P)
@@ -310,7 +312,8 @@ def construir_filas(ds: dict, inv: dict, vinc: dict, P: dict) -> list[dict]:
 
 # ── sectorización ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 def sectorizar(filas: list[dict], ds: dict, competencia: dict) -> tuple[list[dict], dict[str, str]]:
-    """Por categoría: ventas, margen, reputación, competencia por cuenta; propone cuenta = la de mayor venta en $ (365 días)."""
+    """Por categoría: ventas, margen neto, reputación y competencia por cuenta. La cuenta se propone por MARGEN NETO $ (margen unitario del motor × unidades vendidas en 365 días,
+    o sea ponderado por ventas), no por ventas en $. Si ninguna cuenta tiene margen calculable en la categoría no se propone con otro criterio: queda donde está."""
     skus_por_cuenta: dict[str, set] = {c: set() for c in CUENTAS}
     for f in filas:
         skus_por_cuenta[f["cuenta_codigo"]].update(f["skus_norm"])
@@ -321,35 +324,42 @@ def sectorizar(filas: list[dict], ds: dict, competencia: dict) -> tuple[list[dic
     cats: dict[str, dict] = {}
     for f in filas:
         k = f["categoria_id"] or "(sin categoría)"
-        c = cats.setdefault(k, {"categoria_id": k, "categoria": f["categoria"], "ruta": f["categoria_ruta"], **{f"{x}_{c}": 0 for c in CUENTAS for x in ("pub", "ventas", "monto", "util", "monto_m")}, "skus": set()})
+        c = cats.setdefault(k, {"categoria_id": k, "categoria": f["categoria"], "ruta": f["categoria_ruta"], **{f"{x}_{c}": 0 for c in CUENTAS for x in ("pub", "ventas", "monto", "marg", "vn", "monto_m")}, "skus": set()})
         cc = f["cuenta_codigo"]
         c[f"pub_{cc}"] += 1
         c[f"ventas_{cc}"] += f["ventas_365"]
         c[f"monto_{cc}"] += f["ventas_monto_365"]
-        if f["utilidad_365"] is not None:
-            c[f"util_{cc}"] += f["utilidad_365"]
+        if f["margen_total_365"] is not None:
+            c[f"marg_{cc}"] += f["margen_total_365"]
+            c[f"vn_{cc}"] += f["venta_neta_365"]
             c[f"monto_m_{cc}"] += f["ventas_monto_365"]
         c["skus"].update(f["skus_norm"])
     propuesta: dict[str, str] = {}
     out = []
     for k, c in cats.items():
-        mi, mm = c["monto_IT"], c["monto_MT"]
-        if mi == mm:
-            actual = "IT" if c["pub_IT"] >= c["pub_MT"] else "MT"
-            prop, motivo = actual, "sin diferencia de ventas: queda donde tiene más publicaciones"
+        actual = "IT" if c["pub_IT"] >= c["pub_MT"] else "MT"
+        cob = {x: (c[f"monto_m_{x}"] / c[f"monto_{x}"]) if c[f"monto_{x}"] else None for x in CUENTAS}
+        pct = {x: (c[f"marg_{x}"] / c[f"vn_{x}"]) if c[f"vn_{x}"] else None for x in CUENTAS}
+        if c["vn_IT"] == 0 and c["vn_MT"] == 0:
+            prop, motivo = actual, "sin margen calculable en ninguna cuenta (falta costo/IVA o sin ventas): no se propone; queda donde tiene más publicaciones"
         else:
-            prop = "IT" if mi > mm else "MT"
-            tot = mi + mm
-            motivo = f"{NOMBRE_CUENTA[prop]} vende {max(mi, mm) / tot:.0%} del monto de la categoría (365 días)"
+            mi, mm = c["marg_IT"], c["marg_MT"]
+            prop = actual if mi == mm else ("IT" if mi > mm else "MT")
+            otro = "MT" if prop == "IT" else "IT"
+            txt = lambda x: f"{pct[x]:.1%}" if pct[x] is not None else "sin dato"  # noqa: E731
+            motivo = (f"{NOMBRE_CUENTA[prop]}: margen neto ${c[f'marg_{prop}']:,.0f} ({txt(prop)}) vs {NOMBRE_CUENTA[otro]} ${c[f'marg_{otro}']:,.0f} ({txt(otro)}) en 365 días")
+            parcial = [f"{NOMBRE_CUENTA[x]} {cob[x]:.0%}" for x in CUENTAS if cob[x] is not None and cob[x] < 0.999]
+            if parcial:
+                motivo += f"; margen calculado sobre parte de las ventas ({', '.join(parcial)})"
         propuesta[k] = prop
         skus_cat_it = {s for f in filas if f["categoria_id"] == k and f["cuenta_codigo"] == "IT" for s in f["skus_norm"]}
         skus_cat_mt = {s for f in filas if f["categoria_id"] == k and f["cuenta_codigo"] == "MT" for s in f["skus_norm"]}
         comp = [competencia[s] for s in c["skus"] if s in competencia]
-        out.append({**{kk: vv for kk, vv in c.items() if kk != "skus"}, "cuenta_actual": NOMBRE_CUENTA["IT" if c["pub_IT"] >= c["pub_MT"] else "MT"],
+        out.append({**{kk: vv for kk, vv in c.items() if kk != "skus"}, "cobertura_IT": cob["IT"], "cobertura_MT": cob["MT"], "cuenta_actual": NOMBRE_CUENTA["IT" if c["pub_IT"] >= c["pub_MT"] else "MT"],
                     "cuenta_propuesta": NOMBRE_CUENTA[prop], "motivo": motivo, "skus_en_ambas": len(skus_cat_it & skus_cat_mt),
                     "reputacion_IT": rep["IT"], "reputacion_MT": rep["MT"],
                     "skus_con_competidores": len(comp) if competencia else None, "competidores_prom": (sum(x["vendedores"] for x in comp) / len(comp)) if comp else None})
-    out.sort(key=lambda x: -(x["monto_IT"] + x["monto_MT"]))
+    out.sort(key=lambda x: -(x["marg_IT"] + x["marg_MT"]))
     return out, propuesta
 
 
@@ -389,6 +399,10 @@ def proponer_decisiones(filas: list[dict], propuesta_cat: dict[str, str]) -> Non
         f["cuenta_destino"] = NOMBRE_CUENTA.get(destino, "")
         if f["sku_en_ambas"] and dec in ("mantener", "vincular a catálogo", "corregir", "fusionar") and destino and f["cuenta_codigo"] != destino:
             dec, motivo = "revisar", f"SKU publicado en ambas cuentas; la categoría se propone en {NOMBRE_CUENTA[destino]}. " + motivo
+        # Margen neto negativo: se propone corregir el PRECIO, nunca eliminar solo por esto (pedido de Maxx). OJO: CRITERIOS_MARGEN §8 dice que vender a pérdida es una decisión
+        # humana frecuente y válida (mercadería vieja, sacar stock): por eso es una propuesta a revisar, no un bloqueo.
+        if f["margen_monto"] is not None and f["margen_monto"] < 0:
+            dec, motivo = "corregir", f"margen neto negativo ({f['margen_pct']:.1%}, ${f['margen_monto']:,.0f} por unidad a ${f['precio']:,.0f}): corregir el precio. Antes: {dec}; {motivo}"
         f["decision"], f["motivo"] = dec, motivo
 
 
@@ -445,15 +459,32 @@ def reportes(filas: list[dict], estructura: list[dict], cat_rep: list[dict]) -> 
                   "sin_percentil": sum(1 for f in filas if f["cuenta_codigo"] == c and f["percentil"] is None)}
     r["distribucion"] = dec
     r["catalogo"] = Counter(x["tipo"] for x in cat_rep)
+    r["margen_sin_calcular"] = Counter(f["margen_motivo"].split(":")[-1].strip() if f["margen_motivo"] and ":" in f["margen_motivo"] else f["margen_motivo"] for f in filas if f["margen_monto"] is None)
+    r["margen_negativo"] = [f["id"] for f in filas if f["margen_monto"] is not None and f["margen_monto"] < 0]
+    r["faltantes_modulo"] = FALTANTES
     return r
 
 
-def analizar(alm: Almacen, inv: dict, vinc: dict, P: dict | None = None, competencia: dict | None = None) -> dict:
-    P = P or cargar_params()
+def cargar_tc(alm: Almacen, tc: float | None = None, tc_fecha: str | None = None) -> dict:
+    """TC del margen: el que consultó `extraer` (BNA dólar billete venta, como el motor; si el BNA no respondió, el último guardado) o el que se pase a mano.
+    Nunca se asume uno: sin TC no hay costo en pesos."""
+    if tc:
+        return {"tc": float(tc), "fecha": tc_fecha or "(sin fecha: cargado a mano)", "origen": "cargado a mano"}
+    d = alm.leer_json("tc.json")
+    if not d:
+        raise SystemExit("Falta el TC: correr `extraer --pasos tc` (lo toma del BNA igual que el motor) o pasar --tc VALOR --tc-fecha AAAA-MM-DD.")
+    return {"tc": float(d["tc"]), "fecha": d["fecha"], "origen": d["origen"]}
+
+
+def analizar(alm: Almacen, inv: dict, vinc: dict, P: dict | None = None, competencia: dict | None = None, costos: dict | None = None,
+             cantidades: dict | None = None, tc: dict | None = None, origen_criterios: str = "") -> dict:
+    P = dict(P or cargar_params())
+    tc = tc or cargar_tc(alm)
+    P["tc"] = tc["tc"]
     ds = cargar(alm)
-    filas = construir_filas(ds, inv, vinc, P)
+    filas = construir_filas(ds, inv, vinc, P, costos, cantidades)
     cat_rep = analizar_catalogo(filas, ds)
     sect, propuesta = sectorizar(filas, ds, competencia or {})
     proponer_decisiones(filas, propuesta)
     est = estructura_final(filas, propuesta)
-    return {"P": P, "ds": ds, "filas": filas, "catalogo": cat_rep, "sectorizacion": sect, "estructura": est, "reportes": reportes(filas, est, cat_rep)}
+    return {"P": P, "tc": tc, "origen_criterios": origen_criterios, "ds": ds, "filas": filas, "catalogo": cat_rep, "sectorizacion": sect, "estructura": est, "reportes": reportes(filas, est, cat_rep)}

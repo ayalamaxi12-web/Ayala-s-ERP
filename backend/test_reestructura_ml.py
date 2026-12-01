@@ -1,6 +1,7 @@
 """Tests de `reestructura_ml` (fase 1, solo lectura) contra la API de ML simulada. No tocan la red."""
 import glob
 import os
+from datetime import datetime
 import re
 import shutil
 import subprocess
@@ -17,6 +18,9 @@ from reestructura_ml.params import cargar_params
 from reestructura_ml.salida import COL, escribir
 
 
+TC_FN = lambda: {"tc": 1500, "source": "simulado", "fecha": datetime(2026, 12, 1, 9, 0)}  # noqa: E731  (nunca se consulta el BNA real en los tests)
+
+
 @pytest.fixture(scope="module")
 def sim():
     return MLSimulado(n_por_cuenta=70, semilla=3)
@@ -26,7 +30,7 @@ def sim():
 def corrida(sim, tmp_path_factory):
     base = tmp_path_factory.mktemp("rml")
     alm = Almacen(str(base / "crudo"))
-    Extractor(alm, get_fn=sim, token_fn=lambda c: "x", hoy=HOY, log=lambda *_: None).todo()
+    Extractor(alm, get_fn=sim, token_fn=lambda c: "x", hoy=HOY, log=lambda *_: None, tc_fn=TC_FN).todo()
     import csv
     for nombre, filas in (("inv.csv", sim.ecom_inventario), ("vinc.csv", sim.ecom_vinculos)):
         with open(base / nombre, "w", encoding="utf-8", newline="") as f:
@@ -244,3 +248,123 @@ def test_cambiar_un_corte_en_la_planilla_reclasifica(corrida, tmp_path):
     subprocess.run(["soffice", "--headless", "--convert-to", "xlsx", "--outdir", str(tmp_path / "c"), str(editado)], check=True, capture_output=True, timeout=240)
     w2 = load_workbook(tmp_path / "c" / "editado.xlsx", data_only=True)["Limpieza"]
     assert {w2[f"{COL['clase']}{r}"].value for r in range(2, w2.max_row + 1)} == {"Sin clasificar"}
+
+
+# ── margen neto (cuenta del motor de rentabilidad) ──────────────────────────────────────────────────────────────────────────────
+def _recalcular(xlsx, destino):
+    subprocess.run(["soffice", "--headless", "--convert-to", "xlsx", "--outdir", str(destino), str(xlsx)], check=True, capture_output=True, timeout=240)
+    from openpyxl import load_workbook
+    return load_workbook(glob.glob(str(destino / "*.xlsx"))[0], data_only=True)
+
+
+def test_margen_coincide_con_cuenta_hecha_a_mano():
+    """Cálculo independiente (no usa el motor): $100.000 con IVA 21 %, costo USD 20 a TC 1500, sin cuotas. Reglas de CRITERIOS_MARGEN §1/§8 y motor_precios."""
+    from reestructura_ml.margen import calcular, parametros_motor
+    P = cargar_params() | {"tc": 1500.0}
+    r = calcular(100000, 20, 1.21, None, 1500.0, P, parametros_motor(P))
+    n = 100000 / 1.21
+    esperado = n - 20 * 1500 - 100000 * 0.155 / 1.21 - 0 - 8500 / 1.21 - 100000 * 0.012 - n * 0.05 - 149.12
+    assert r["margen_monto"] == pytest.approx(esperado, abs=0.05)
+    assert r["margen_pct"] == pytest.approx(esperado / n, abs=1e-4)
+    assert r["c_costo_fijo"] == 0 and r["c_cuotas"] == 0                      # desde $33.000 ML no cobra costo fijo; sin plan no hay costo de cuotas
+    assert r["c_cheque"] == pytest.approx(1200) and r["c_iibb"] == pytest.approx(n * 0.05, abs=0.01)   # cheque sobre precio con IVA; IIBB sobre el neto
+
+
+def test_margen_publicacion_barata_con_cuotas_y_costo_fijo():
+    from reestructura_ml.margen import calcular, parametros_motor
+    P = cargar_params() | {"tc": 1500.0}
+    r = calcular(20000, 5, 1.21, 6, 1500.0, P, parametros_motor(P))
+    n = 20000 / 1.21
+    esperado = n - 5 * 1500 - 20000 * 0.155 / 1.21 - 20000 * 0.129 / 1.21 - 2740 / 1.21 - 0 - 20000 * 0.012 - n * 0.05 - 149.12
+    assert r["margen_monto"] == pytest.approx(esperado, abs=0.05)             # tramo 15k-24k = $2.740, 6 cuotas = 12,9 %, bajo $33.000 no hay envío
+
+
+def test_sin_costo_o_sin_iva_no_se_inventa(corrida):
+    from reestructura_ml.margen import costo_de_publicacion
+    assert costo_de_publicacion([], {}, None)[2] == "sin SKU"
+    assert "no figura" in costo_de_publicacion(["X"], {}, None)[2]
+    assert "sin IVA" in costo_de_publicacion(["X"], {"x": {"estado": "ok", "costo_usd": 5.0, "iva_factor": None}}, None)[2]
+    assert "ambiguo" in costo_de_publicacion(["X", "Y"], {"x": {"estado": "ok", "costo_usd": 5.0, "iva_factor": 1.21}, "y": {"estado": "ok", "costo_usd": 6.0, "iva_factor": 1.21}}, None)[2]
+    assert costo_de_publicacion(["X"], {"x": {"estado": "ok", "costo_usd": 5.0, "iva_factor": 1.21}}, 3)[0] == 15.0   # pack: costo × cantidad vinculada
+    for f in corrida["res"]["filas"]:
+        assert (f["margen_monto"] is None) == bool(f["margen_motivo"])      # o hay margen, o hay un motivo escrito
+
+
+def test_margen_negativo_va_a_corregir_nunca_a_eliminar(corrida):
+    neg = [f for f in corrida["res"]["filas"] if f["margen_monto"] is not None and f["margen_monto"] < 0]
+    assert neg and all(f["decision"] == "corregir" and "margen neto negativo" in f["motivo"] for f in neg)
+    assert all(f["decision"] != "eliminar" for f in neg)
+
+
+def test_sectorizacion_usa_margen_neto_no_ventas(corrida):
+    res = corrida["res"]
+    por = {}
+    for f in res["filas"]:
+        x = por.setdefault(f["categoria_id"], {"IT": 0.0, "MT": 0.0, "vn": 0.0})
+        x[f["cuenta_codigo"]] += f["margen_total_365"] or 0.0
+        x["vn"] += f["venta_neta_365"] or 0.0
+    for c in res["sectorizacion"]:
+        x = por[c["categoria_id"]]
+        if x["vn"] == 0:
+            assert "sin margen calculable" in c["motivo"]
+            continue
+        esperado = "GROUP" if x["IT"] > x["MT"] else "ARG"
+        assert c["cuenta_propuesta"] == esperado, c["categoria"]
+
+
+def test_faltantes_del_modulo_listados(corrida):
+    nombres = [n for n, _t in corrida["res"]["reportes"]["faltantes_modulo"]]
+    assert any("tipo de publicación y categoría" in n for n in nombres) and any("Envío real" in n for n in nombres) and any("Aporte de ML" in n for n in nombres)
+
+
+@pytest.mark.skipif(not shutil.which("soffice"), reason="sin LibreOffice")
+def test_planilla_margen_igual_al_motor_y_ponderado(corrida, tmp_path):
+    out = escribir(corrida["res"], str(tmp_path / "s"))
+    wb = _recalcular(out["xlsx"], tmp_path / "c")
+    ws = wb["Limpieza"]
+    filas = {f["id"]: f for f in corrida["res"]["filas"]}
+    n_ok = 0
+    for r in range(2, ws.max_row + 1):
+        f = filas[ws[f"{COL['id']}{r}"].value]
+        m, p = ws[f"{COL['margen_monto']}{r}"].value, ws[f"{COL['margen_pct']}{r}"].value
+        if f["margen_monto"] is None:
+            assert m in (None, "")
+            continue
+        n_ok += 1
+        assert m == pytest.approx(f["margen_monto"], abs=0.1), f["id"]
+        assert p == pytest.approx(f["margen_pct"], abs=2e-4), f["id"]
+        for k in ("c_comision", "c_cuotas", "c_costo_fijo", "c_envio", "c_cheque", "c_iibb", "c_orden", "costo_producto"):
+            assert ws[f"{COL[k]}{r}"].value == pytest.approx(f[k], abs=0.1), (f["id"], k)
+    assert n_ok > 50
+    # resumen ponderado por ventas (NO promedio simple de márgenes)
+    res = wb["Resumen por categoría"]
+    enc = [c.value for c in res[1]]
+    for fila in list(res.iter_rows(min_row=2, values_only=True))[:6]:
+        cat, cid = fila[0], fila[1]
+        for j, cta in ((10, "IT"), (11, "MT")):
+            rows = [f for f in filas.values() if f["categoria_id"] == cid and f["cuenta_codigo"] == cta and f["margen_monto"] is not None]
+            den = sum(f["venta_neta_365"] for f in rows)
+            if den:
+                assert fila[j] == pytest.approx(sum(f["margen_total_365"] for f in rows) / den, abs=2e-4), (cat, enc[j])
+            else:
+                assert fila[j] in (None, "")
+
+
+@pytest.mark.skipif(not shutil.which("soffice"), reason="sin LibreOffice")
+def test_cambiar_tc_en_parametros_recalcula_el_margen(corrida, tmp_path):
+    from openpyxl import load_workbook
+    out = escribir(corrida["res"], str(tmp_path / "s"))
+    wb = load_workbook(out["xlsx"])
+    ws = wb["Parámetros"]
+    fila = next(r for r in range(2, 60) if ws.cell(r, 1).value == "tc")
+    assert ws.cell(fila, 2).value == 1500.0 and ws.cell(fila + 1, 1).value == "tc_fecha_referencia" and "2026-12-01" in ws.cell(fila + 1, 2).value
+    ws.cell(fila, 2).value = 3000                           # TC al doble: todo costo sube, todo margen baja
+    ed = tmp_path / "ed.xlsx"
+    wb.save(ed)
+    w2 = _recalcular(ed, tmp_path / "c")["Limpieza"]
+    filas = {f["id"]: f for f in corrida["res"]["filas"]}
+    for r in range(2, 40):
+        f = filas[w2[f"{COL['id']}{r}"].value]
+        if f["margen_monto"] is not None:
+            assert w2[f"{COL['costo_producto']}{r}"].value == pytest.approx(f["costo_usd"] * 3000, abs=0.1)
+            assert w2[f"{COL['margen_monto']}{r}"].value < f["margen_monto"]

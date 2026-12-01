@@ -90,7 +90,7 @@ class MLSimulado:
                     for color in ("Negro", "Blanco", "Rojo"):
                         if color == "Rojo" and 0.5 <= r < 0.65:
                             continue   # esa variante no existe en Ecom: queda «variante sin resolver»
-                        self.ecom_inventario.append({"sku": f"{sku}-{color[:3].upper()}", "sku_madre": sku, "producto": f"Producto {sku}", "atributos": f"Color: {color}", "costo": round(precio / 1.21 * 0.55, 2), "precio": precio, "stock": 10})
+                        self.ecom_inventario.append({"sku": f"{sku}-{color[:3].upper()}", "sku_madre": sku, "producto": f"Producto {sku}", "atributos": f"Color: {color}", "costo_usd": round(precio / 1.21 * 0.55 / 1500, 2), "iva": "21", "stock": 10})
                     if 0.5 <= r < 0.75:
                         self.ecom_vinculos.append({"mla": iid, "sku": sku})
                 else:
@@ -98,7 +98,7 @@ class MLSimulado:
                         it["seller_custom_field"] = sku
                     elif r < 0.85:
                         self.ecom_vinculos.append({"mla": iid, "sku": sku})
-                    self.ecom_inventario.append({"sku": sku, "sku_madre": "", "producto": f"Producto {sku}", "atributos": "", "costo": round(precio / 1.21 * self.rng.uniform(.45, .8), 2), "precio": precio, "stock": 10})
+                    self.ecom_inventario.append({"sku": sku, "sku_madre": "", "producto": f"Producto {sku}", "atributos": "", "costo_usd": round(precio / 1.21 * self.rng.uniform(.30, .80) / 1500, 2), "iva": self.rng.choice(["21", "21", "21", "10.5"]), "stock": 10})
                 # GTIN / catálogo
                 g = self.rng.random()
                 if g < 0.5:

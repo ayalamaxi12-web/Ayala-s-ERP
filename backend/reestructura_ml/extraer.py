@@ -105,11 +105,12 @@ def _reducir_item(it: dict) -> dict:
 
 class Extractor:
     def __init__(self, almacen: Almacen, get_fn: GetFn | None = None, token_fn: Callable[[str], str] | None = None,
-                 hoy: date | None = None, log: Callable[[str], None] = print):
+                 hoy: date | None = None, log: Callable[[str], None] = print, tc_fn: Callable[[], dict] | None = None):
         self.alm = almacen
         self._get = get_fn or _get_real
         self._token = token_fn or token_de
         self.log = log
+        self._tc_fn = tc_fn
         meta = self.alm.leer_json("meta.json")
         if meta and not hoy:
             self.hoy = date.fromisoformat(meta["hoy"])
@@ -312,9 +313,30 @@ class Extractor:
                 rep[c] = d.get("seller_reputation") or {}
         self.alm.escribir_json("reputacion.json", rep)
 
+    def tc(self) -> dict | None:
+        """TC del margen: el MISMO del motor (`rentabilidad.tc_bna`: BNA dólar billete venta; si el BNA no responde, el último guardado). Queda en `tc.json` con su fecha de
+        referencia. Si no se puede obtener no se inventa uno: se informa y `analizar` pide `--tc`."""
+        try:
+            if self._tc_fn:
+                info = self._tc_fn()
+            else:
+                from rentabilidad.tc_bna import TcBnaClient
+                info = TcBnaClient().obtener_info()
+        except Exception as e:  # noqa: BLE001
+            self.fallos += 1
+            self.alm.anexar("fallos.jsonl", {"etapa": "tc", "cuenta": "", "detalle": str(e)[:200], "error": type(e).__name__})
+            self.log(f"  ! TC: {e} -> pasar --tc VALOR --tc-fecha AAAA-MM-DD a `analizar`")
+            return None
+        fecha = info.get("fecha")
+        d = {"tc": str(info["tc"]), "origen": {"bna": "BNA dólar billete venta (en el momento de extraer)", "cache": "BNA (caché del proceso)", "ultimo_guardado": "último TC guardado en el ERP (el BNA no respondió)"}.get(info.get("source"), info.get("source")),
+             "fecha": fecha.isoformat(timespec="minutes") if hasattr(fecha, "isoformat") else (str(fecha) if fecha else self.hoy.isoformat())}
+        self.alm.escribir_json("tc.json", d)
+        self.log(f"TC {d['tc']} — {d['origen']} — {d['fecha']}")
+        return d
+
     # ── todo ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
     def todo(self, cuentas: Iterable[str] = ("IT", "MT"), pasos: Iterable[str] | None = None, estados: Iterable[str] = ESTADOS_DEFECTO) -> int:
-        pasos = list(pasos or ["items", "ventas", "visitas", "categorias", "catalogo", "reputacion"])
+        pasos = list(pasos or ["items", "ventas", "visitas", "categorias", "catalogo", "reputacion", "tc"])
         for c in cuentas:
             if "items" in pasos:
                 self.publicaciones(c, estados)
@@ -328,6 +350,8 @@ class Extractor:
             self.catalogo()
         if "reputacion" in pasos:
             self.reputacion()
+        if "tc" in pasos:
+            self.tc()
         return self.fallos
 
 
