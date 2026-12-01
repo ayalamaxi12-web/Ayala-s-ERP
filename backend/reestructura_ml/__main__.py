@@ -1,5 +1,6 @@
 """CLI (correr desde `backend/`):  python -m reestructura_ml <comando> --help
 
+  cuentas      GET /users/me con cada token: muestra user_id y nickname y cuál es IT / MT (smoke y extraer usan este mapeo)
   smoke        prueba cada endpoint de ML con pocos datos y muestra la forma de la respuesta (correr ANTES de extraer)
   extraer      baja a archivos publicaciones, ventas (24 m), visitas, categorías, catálogo y reputación; reanudable
   ecom-catalogo baja el catálogo de costos (USD) e IVA de Ecom con el código del ERP (la fuente de costo del margen)
@@ -17,6 +18,7 @@ from .analizar import analizar, cargar_competencia, cargar_tc
 from .ecom import cargar_costos, cargar_cantidades, cargar_inventario, cargar_vinculos, descargar_catalogo_ecom, volcar_listings
 from .extraer import ESTADOS_DEFECTO, Almacen, Extractor, smoke
 from .params import cargar_criterios_ml, cargar_params
+from .tokens import GestorTokens, TokenError
 from .salida import escribir
 
 
@@ -35,12 +37,40 @@ def _resumen(res: dict, salida: dict) -> None:
     print("Archivos:", *salida.values(), sep="\n  ")
 
 
+def _con_tokens(a, crudo: str) -> int:
+    """Comandos que hablan con ML: mapeo de cuentas por /users/me, tokens rotados persistidos y, al terminar, dónde quedó el token de cada cuenta. Nunca imprime tokens."""
+    g = GestorTokens(a.tokens)
+    try:
+        if a.cmd == "cuentas":
+            print("\n".join(g.reporte_cuentas()))
+        else:
+            print("\n".join(g.reporte_cuentas()))   # el mapeo que se va a usar: se muestra antes de empezar
+            faltan = [c for c in a.cuentas if c not in g.mapa]
+            if faltan:
+                raise TokenError(f"No se puede seguir: ningún token corresponde a {', '.join(faltan)}.")
+            if a.cmd == "smoke":
+                smoke(Extractor(Almacen(crudo), token_fn=g.token_de), a.cuentas[0])
+            else:
+                from datetime import date
+                ext = Extractor(Almacen(crudo), token_fn=g.token_de, hoy=date.fromisoformat(a.hoy) if a.hoy else None, log=lambda t: print(g.sin_secretos(t)))
+                fallos = ext.todo(a.cuentas, a.pasos, a.estados)
+                print(f"Listo. Lotes con fallo: {fallos}" + (" (ver crudo/fallos.jsonl; volver a correr reintenta lo pendiente)" if fallos else ""))
+        rc = 0
+    except Exception as e:  # noqa: BLE001  — cualquier error se muestra sin secretos
+        print(f"ERROR ({type(e).__name__}): {g.sin_secretos(str(e))}", file=sys.stderr)
+        rc = 1
+    print("\nTokens vigentes:\n  " + "\n  ".join(g.informe()))
+    return rc
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="reestructura_ml", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for n in ("smoke", "extraer", "analizar", "demo", "ecom-volcar", "ecom-catalogo"):
+    for n in ("cuentas", "smoke", "extraer", "analizar", "demo", "ecom-volcar", "ecom-catalogo"):
         p = sub.add_parser(n)
         p.add_argument("--dir", default="reestructura_ml_datos", help="carpeta de trabajo (crudo/ y salida/)")
+        if n in ("cuentas", "smoke", "extraer"):
+            p.add_argument("--tokens", help="archivo donde se guardan los tokens renovados (por defecto ./tokens_ml.json o REESTRUCTURA_TOKENS_ML)")
         if n in ("smoke", "extraer"):
             p.add_argument("--cuentas", nargs="+", default=["IT", "MT"], choices=["IT", "MT"])
         if n == "extraer":
@@ -54,13 +84,8 @@ def main(argv=None) -> int:
             p.add_argument("--criterios-db", action="store_true", help="leer los criterios de ML de la página «Criterios de precio» guardada en la base del ERP (RENT_DATABASE_URL)")
     a = ap.parse_args(argv)
     crudo, salida = os.path.join(a.dir, "crudo"), os.path.join(a.dir, "salida")
-    if a.cmd == "smoke":
-        smoke(Extractor(Almacen(crudo)), a.cuentas[0])
-    elif a.cmd == "extraer":
-        from datetime import date
-        ext = Extractor(Almacen(crudo), hoy=date.fromisoformat(a.hoy) if a.hoy else None)
-        fallos = ext.todo(a.cuentas, a.pasos, a.estados)
-        print(f"Listo. Lotes con fallo: {fallos}" + (" (ver crudo/fallos.jsonl; volver a correr reintenta lo pendiente)" if fallos else ""))
+    if a.cmd in ("cuentas", "smoke", "extraer"):
+        return _con_tokens(a, crudo)
     elif a.cmd == "ecom-volcar":
         print(volcar_listings(os.path.join(crudo, "ecom_listings_crudo.jsonl")), "filas")
     elif a.cmd == "ecom-catalogo":

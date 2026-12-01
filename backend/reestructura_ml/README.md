@@ -5,6 +5,7 @@ Nada de este paquete modifica, pausa ni elimina nada en ML ni en Ecom. Todo son 
 ## Cómo correrlo (con las variables de ML del backend: `ML_TOKEN`, `ML_REFRESH_TOKEN`, `ML_APP_ID`, `ML_CLIENT_SECRET`, `ML_TOKEN_2`, `ML_REFRESH_TOKEN_2`)
 
 ```bash
+python -m reestructura_ml cuentas                              # 0) GET /users/me con cada token: user_id, nickname y cuál es IT / MT
 python -m reestructura_ml smoke --cuentas IT                 # 1) confirma la forma de cada endpoint con pocos datos
 python -m reestructura_ml extraer                              # 2) baja todo a reestructura_ml_datos/crudo (reanudable: si se corta, se vuelve a correr igual)
 python -m reestructura_ml ecom-catalogo                        # 3) costo USD + IVA por SKU, con el código del ERP (RENT_ECOM_EMAIL / RENT_ECOM_PASSWORD)
@@ -15,6 +16,16 @@ python -m reestructura_ml demo --dir /tmp/demo                 # sin credenciale
 
 Contrato de los archivos de Ecom (costo en **USD**, IVA, cantidad de packs): ver el docstring de `ecom.py`. `--competencia` (opcional) lee un CSV `sku, vendedores, precio_min` exportado de la Base de Competencia ML.
 Por defecto se bajan publicaciones `active, paused, under_review, inactive`; para incluir cerradas: `extraer --estados active paused under_review inactive closed`.
+
+## Tokens de ML (persistidos) y cuentas
+
+`ml_auth.py` guarda el refresh token rotado solo en `os.environ` (ML invalida el anterior al renovar). Dentro de `reestructura_ml`, `tokens.py` lo resuelve sin tocar `ml_auth.py` ni el resto del ERP:
+
+- Los tokens renovados se guardan en **`tokens_ml.json`** (carpeta desde donde se corre, o `--tokens RUTA`, o `REESTRUCTURA_TOKENS_ML`), con permisos 600 y en `.gitignore`. Se escribe ANTES de usar el access token nuevo.
+- En la corrida siguiente se lee **primero el archivo**; si la variable de entorno (`ML_REFRESH_TOKEN` / `ML_REFRESH_TOKEN_2`) cambió desde entonces (token nuevo generado a mano), gana la variable.
+- `cuentas` y, antes de empezar, `smoke` / `extraer` muestran qué cuenta es cada token (por `GET /users/me`, cruzado con IT 115764017 / MT 34801784). **No se asume cuál es cuál**: `--cuentas IT MT` usa ese mapeo, y si ninguno coincide con una cuenta pedida el comando se detiene.
+- Al terminar `cuentas`, `smoke` y `extraer` informan dónde quedó el token vigente de cada cuenta (ruta del archivo o variable de entorno). Nunca se imprimen tokens ni secrets.
+- **Ojo**: si el backend del ERP (Railway) usa estos MISMOS refresh tokens, renovarlos desde acá invalida los del backend. Conviene tokens propios para este proceso.
 
 ## Margen neto por publicación (replica la cuenta del ERP)
 

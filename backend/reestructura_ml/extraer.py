@@ -111,6 +111,7 @@ class Extractor:
         self._token = token_fn or token_de
         self.log = log
         self._tc_fn = tc_fn
+        self.cuentas = list(SELLERS)   # cuentas con las que se lee (las pide `todo`); catálogo/reputación usan solo estas
         meta = self.alm.leer_json("meta.json")
         if meta and not hoy:
             self.hoy = date.fromisoformat(meta["hoy"])
@@ -296,7 +297,7 @@ class Extractor:
         pend = sorted(g for g in gtins if g and g not in cache)
         self.log(f"catálogo: {len(pend)} GTIN por consultar")
         for g in pend:
-            d = self._intentar("catalogo", "IT", g, f"{API}/products/search", {"status": "active", "site_id": "MLA", "product_identifier": g})
+            d = self._intentar("catalogo", self.cuentas[0], g, f"{API}/products/search", {"status": "active", "site_id": "MLA", "product_identifier": g})
             if d is None:
                 continue
             cache[g] = [p.get("id") for p in (d.get("results") or []) if p.get("id")]
@@ -307,7 +308,8 @@ class Extractor:
 
     def reputacion(self) -> None:
         rep = self.alm.leer_json("reputacion.json", {})
-        for c, sid in SELLERS.items():
+        for c in self.cuentas:
+            sid = SELLERS[c]
             d = self._intentar("reputacion", c, sid, f"{API}/users/{sid}", {})
             if d:
                 rep[c] = d.get("seller_reputation") or {}
@@ -336,6 +338,7 @@ class Extractor:
 
     # ── todo ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
     def todo(self, cuentas: Iterable[str] = ("IT", "MT"), pasos: Iterable[str] | None = None, estados: Iterable[str] = ESTADOS_DEFECTO) -> int:
+        self.cuentas = list(cuentas)
         pasos = list(pasos or ["items", "ventas", "visitas", "categorias", "catalogo", "reputacion", "tc"])
         for c in cuentas:
             if "items" in pasos:
