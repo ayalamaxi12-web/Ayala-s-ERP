@@ -1,0 +1,351 @@
+"""Extracción SOLO LECTURA desde la API de Mercado Libre, con checkpoints en archivos para no repetir nada.
+
+Cada etapa escribe en la carpeta `crudo/` (JSONL/JSON) a medida que avanza; si se corta (cuota, red, Ctrl+C) y se vuelve a correr,
+retoma donde quedó. Todo son GET. Los lotes que ML rechaza (403) o no responde (429/503 tras reintentos) se anotan en `fallos.jsonl`
+y se informan al final: nunca se descartan en silencio.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from datetime import date, timedelta
+from typing import Callable, Iterable
+
+from ml_auth import SELLERS, token_de
+from ml_full import MLCuotaAgotada, MLSinAcceso, _get_real
+
+API = "https://api.mercadolibre.com"
+ESTADOS_DEFECTO = ("active", "paused", "under_review", "inactive")
+# Límites de los períodos (en días hacia atrás desde `hoy`): 0-90, 0-365, 365-455 (mismo período del año anterior), 365-730 (12-24 meses previos).
+BORDES_VISITAS = (0, 90, 182, 274, 365, 455, 547, 638, 730)
+DIAS_HISTORIA = 730
+VENTANA_ORDENES_DIAS = 7
+LIMITE_ORDENES_VENTANA = 4000   # si una ventana trae más órdenes que esto se parte a la mitad (ML limita el offset)
+ATRIBUTOS_ITEM = ("id,title,category_id,domain_id,price,original_price,currency_id,available_quantity,sold_quantity,status,sub_status,"
+                  "listing_type_id,buying_mode,condition,catalog_product_id,catalog_listing,seller_custom_field,attributes,variations,"
+                  "shipping,date_created,start_time,last_updated,health,tags,permalink,seller_id")
+ATRIBUTOS_UTILES = {"SELLER_SKU", "GTIN", "EAN", "BRAND", "MODEL", "COLOR", "SIZE"}
+
+GetFn = Callable[[str, dict, dict], object]
+
+
+class Almacen:
+    """Carpeta de checkpoints. Escritura atómica para JSON; JSONL se anexa línea a línea."""
+
+    def __init__(self, carpeta: str):
+        self.carpeta = carpeta
+        os.makedirs(carpeta, exist_ok=True)
+
+    def ruta(self, nombre: str) -> str:
+        return os.path.join(self.carpeta, nombre)
+
+    def existe(self, nombre: str) -> bool:
+        return os.path.exists(self.ruta(nombre))
+
+    def leer_json(self, nombre: str, defecto=None):
+        if not self.existe(nombre):
+            return defecto
+        with open(self.ruta(nombre), encoding="utf-8") as f:
+            return json.load(f)
+
+    def escribir_json(self, nombre: str, obj) -> None:
+        tmp = self.ruta(nombre) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, self.ruta(nombre))
+
+    def leer_jsonl(self, nombre: str) -> list[dict]:
+        if not self.existe(nombre):
+            return []
+        out = []
+        with open(self.ruta(nombre), encoding="utf-8") as f:
+            for linea in f:
+                linea = linea.strip()
+                if linea:
+                    try:
+                        out.append(json.loads(linea))
+                    except ValueError:
+                        pass  # última línea cortada por una interrupción: se vuelve a pedir
+        return out
+
+    def anexar(self, nombre: str, obj: dict) -> None:
+        with open(self.ruta(nombre), "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def _lotes(seq: list, n: int) -> Iterable[list]:
+    for i in range(0, len(seq), n):
+        yield seq[i:i + n]
+
+
+def _reducir_item(it: dict) -> dict:
+    """Deja solo lo que usa el análisis (el JSON completo de una publicación pesa mucho)."""
+    attrs = {a["id"]: a.get("value_name") for a in (it.get("attributes") or []) if a.get("id") in ATRIBUTOS_UTILES and a.get("value_name")}
+    variaciones = []
+    for v in it.get("variations") or []:
+        va = {a["id"]: a.get("value_name") for a in (v.get("attributes") or []) if a.get("id") in ATRIBUTOS_UTILES and a.get("value_name")}
+        variaciones.append({
+            "id": v.get("id"), "seller_custom_field": v.get("seller_custom_field"), "attributes": va,
+            "combinaciones": [{"name": c.get("name"), "value_name": c.get("value_name")} for c in (v.get("attribute_combinations") or [])],
+            "available_quantity": v.get("available_quantity"), "sold_quantity": v.get("sold_quantity"), "price": v.get("price"),
+        })
+    envio = it.get("shipping") or {}
+    return {
+        "id": it.get("id"), "title": it.get("title"), "category_id": it.get("category_id"), "domain_id": it.get("domain_id"),
+        "price": it.get("price"), "original_price": it.get("original_price"), "available_quantity": it.get("available_quantity"),
+        "sold_quantity": it.get("sold_quantity"), "status": it.get("status"), "sub_status": it.get("sub_status"),
+        "listing_type_id": it.get("listing_type_id"), "buying_mode": it.get("buying_mode"), "condition": it.get("condition"),
+        "catalog_product_id": it.get("catalog_product_id"), "catalog_listing": it.get("catalog_listing"),
+        "seller_custom_field": it.get("seller_custom_field"), "attributes": attrs, "variations": variaciones,
+        "logistic_type": envio.get("logistic_type"), "date_created": it.get("date_created"), "start_time": it.get("start_time"),
+        "last_updated": it.get("last_updated"), "tags": it.get("tags") or [], "permalink": it.get("permalink"),
+    }
+
+
+class Extractor:
+    def __init__(self, almacen: Almacen, get_fn: GetFn | None = None, token_fn: Callable[[str], str] | None = None,
+                 hoy: date | None = None, log: Callable[[str], None] = print):
+        self.alm = almacen
+        self._get = get_fn or _get_real
+        self._token = token_fn or token_de
+        self.log = log
+        meta = self.alm.leer_json("meta.json")
+        if meta and not hoy:
+            self.hoy = date.fromisoformat(meta["hoy"])
+        else:
+            self.hoy = hoy or date.today()
+            self.alm.escribir_json("meta.json", {"hoy": self.hoy.isoformat()})
+        self.fallos = 0
+
+    # ── utilidades ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def _headers(self, cuenta: str) -> dict:
+        return {"Authorization": f"Bearer {self._token(cuenta)}"}
+
+    def _intentar(self, etapa: str, cuenta: str, detalle: str, url: str, params: dict, headers: dict | None = None):
+        """GET tolerante: devuelve None (y anota el fallo) si ML rechaza (403) o no responde tras los reintentos."""
+        try:
+            return self._get(url, params, headers if headers is not None else self._headers(cuenta))
+        except (MLSinAcceso, MLCuotaAgotada) as e:
+            self.fallos += 1
+            self.alm.anexar("fallos.jsonl", {"etapa": etapa, "cuenta": cuenta, "detalle": detalle, "error": type(e).__name__})
+            self.log(f"  ! {etapa} {cuenta}: {type(e).__name__} en {detalle} (anotado en fallos.jsonl)")
+            return None
+
+    # ── 1. publicaciones ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def ids_publicaciones(self, cuenta: str, estados: Iterable[str] = ESTADOS_DEFECTO) -> list[str]:
+        """Todos los ids por estado con `search_type=scan` + `scroll_id` (el mismo mecanismo que usa `ml_full.items_activos`)."""
+        guardado = self.alm.leer_json(f"ids_{cuenta}.json", {})
+        for estado in estados:
+            if estado in guardado:
+                continue
+            ids: list[str] = []
+            params = {"search_type": "scan", "limit": 100, "status": estado}
+            completo = True
+            while True:
+                d = self._intentar("ids", cuenta, f"estado={estado}", f"{API}/users/{SELLERS[cuenta]}/items/search", params)
+                if d is None:
+                    completo = False
+                    break
+                res = d.get("results") or []
+                if not res:
+                    break
+                ids.extend(res)
+                if not d.get("scroll_id"):
+                    break
+                params = {**params, "scroll_id": d["scroll_id"]}
+            if completo:
+                guardado[estado] = list(dict.fromkeys(ids))
+                self.alm.escribir_json(f"ids_{cuenta}.json", guardado)
+                self.log(f"  {cuenta} {estado}: {len(guardado[estado])} publicaciones")
+        return [i for e in estados for i in guardado.get(e, [])]
+
+    def publicaciones(self, cuenta: str, estados: Iterable[str] = ESTADOS_DEFECTO) -> int:
+        ids = self.ids_publicaciones(cuenta, estados)
+        hechos = {r["id"] for r in self.alm.leer_jsonl(f"items_{cuenta}.jsonl")}
+        pend = [i for i in ids if i not in hechos]
+        self.log(f"{cuenta}: {len(ids)} publicaciones, {len(pend)} por bajar")
+        for lote in _lotes(pend, 20):
+            d = self._intentar("items", cuenta, f"{len(lote)} ids desde {lote[0]}", f"{API}/items", {"ids": ",".join(lote), "attributes": ATRIBUTOS_ITEM})
+            if d is None:
+                continue
+            for e in d:
+                body = e.get("body") if isinstance(e, dict) and "body" in e else e
+                if isinstance(e, dict) and e.get("code") not in (None, 200):
+                    self.fallos += 1
+                    self.alm.anexar("fallos.jsonl", {"etapa": "items", "cuenta": cuenta, "detalle": str((body or {}).get("id") or ""), "error": f"code {e.get('code')}"})
+                    continue
+                if body and body.get("id"):
+                    self.alm.anexar(f"items_{cuenta}.jsonl", _reducir_item(body))
+        return len(self.alm.leer_jsonl(f"items_{cuenta}.jsonl"))
+
+    # ── 2. ventas (órdenes pagas, por día) ──────────────────────────────────────────────────────────────────────────────────────────
+    def _ventana_ordenes(self, cuenta: str, desde: date, hasta: date) -> dict | None:
+        """Unidades y $ por publicación y día en [desde, hasta]. Si la ventana es muy grande se parte; None = no se pudo leer."""
+        base = {"seller": SELLERS[cuenta], "order.status": "paid", "order.date_closed.from": f"{desde.isoformat()}T00:00:00.000-03:00",
+                "order.date_closed.to": f"{hasta.isoformat()}T23:59:59.999-03:00", "limit": 50}
+        acum: dict[str, dict[str, list]] = {}
+        offset = 0
+        while True:
+            d = self._intentar("ventas", cuenta, f"{desde}..{hasta} offset {offset}", f"{API}/orders/search", {**base, "offset": offset})
+            if d is None:
+                return None
+            total = (d.get("paging") or {}).get("total", 0)
+            if offset == 0 and total > LIMITE_ORDENES_VENTANA and desde < hasta:
+                medio = desde + (hasta - desde) // 2
+                a = self._ventana_ordenes(cuenta, desde, medio)
+                b = self._ventana_ordenes(cuenta, medio + timedelta(days=1), hasta)
+                if a is None or b is None:
+                    return None
+                for parte in (a, b):
+                    for iid, dias in parte.items():
+                        for dia, (q, m) in dias.items():
+                            x = acum.setdefault(iid, {}).setdefault(dia, [0, 0.0])
+                            x[0] += q
+                            x[1] += m
+                return acum
+            res = d.get("results") or []
+            for o in res:
+                dia = (o.get("date_closed") or o.get("date_created") or "")[:10]
+                for oi in o.get("order_items") or []:
+                    iid = (oi.get("item") or {}).get("id")
+                    if not iid or not dia:
+                        continue
+                    q = oi.get("quantity") or 0
+                    x = acum.setdefault(iid, {}).setdefault(dia, [0, 0.0])
+                    x[0] += q
+                    x[1] += q * float(oi.get("unit_price") or 0)
+            offset += len(res)
+            if not res or offset >= total:
+                return acum
+
+    def ventas(self, cuenta: str) -> int:
+        """24 meses de ventas, en ventanas de 7 días. Cada ventana terminada queda en `ventas_<cuenta>.jsonl`."""
+        hechas = {(r["desde"], r["hasta"]) for r in self.alm.leer_jsonl(f"ventas_{cuenta}.jsonl")}
+        inicio = self.hoy - timedelta(days=DIAS_HISTORIA)
+        ventanas = []
+        d = inicio
+        while d <= self.hoy:
+            h = min(d + timedelta(days=VENTANA_ORDENES_DIAS - 1), self.hoy)
+            ventanas.append((d, h))
+            d = h + timedelta(days=1)
+        pend = [(a, b) for a, b in ventanas if (a.isoformat(), b.isoformat()) not in hechas]
+        self.log(f"{cuenta}: ventas, {len(pend)} de {len(ventanas)} ventanas por bajar")
+        for a, b in pend:
+            datos = self._ventana_ordenes(cuenta, a, b)
+            if datos is not None:
+                self.alm.anexar(f"ventas_{cuenta}.jsonl", {"desde": a.isoformat(), "hasta": b.isoformat(), "datos": datos})
+        return len(self.alm.leer_jsonl(f"ventas_{cuenta}.jsonl"))
+
+    # ── 3. visitas (por tramos de ~90 días) ─────────────────────────────────────────────────────────────────────────────────────────
+    @staticmethod
+    def _parsear_visitas(d) -> dict[str, int]:
+        """Acepta lista [{item_id,total_visits}] o dict {item_id: n} (la forma exacta se confirma con `smoke`)."""
+        if isinstance(d, dict):
+            if "results" in d and isinstance(d["results"], list):
+                d = d["results"]
+            else:
+                return {k: int(v) for k, v in d.items() if isinstance(v, (int, float))}
+        out = {}
+        for e in d or []:
+            if isinstance(e, dict) and e.get("item_id"):
+                out[e["item_id"]] = int(e.get("total_visits", e.get("visits", 0)) or 0)
+        return out
+
+    def visitas(self, cuenta: str) -> int:
+        ids = [r["id"] for r in self.alm.leer_jsonl(f"items_{cuenta}.jsonl")]
+        hechos = {(r["tramo"], i) for r in self.alm.leer_jsonl(f"visitas_{cuenta}.jsonl") for i in r["visitas"]}
+        for t in range(len(BORDES_VISITAS) - 1):
+            a, b = BORDES_VISITAS[t], BORDES_VISITAS[t + 1]
+            # El tramo t cubre los días «hace a» .. «hace b-1» (b-a días): el 0 es hoy. Mismo criterio que `analizar` para ventas.
+            desde = self.hoy - timedelta(days=b - 1)
+            hasta = self.hoy - timedelta(days=a)
+            pend = [i for i in ids if (t, i) not in hechos]
+            self.log(f"{cuenta}: visitas tramo {t} ({desde}..{hasta}), {len(pend)} publicaciones")
+            for lote in _lotes(pend, 50):
+                d = self._intentar("visitas", cuenta, f"tramo {t}, {len(lote)} ids", f"{API}/items/visits",
+                                   {"ids": ",".join(lote), "date_from": desde.isoformat(), "date_to": hasta.isoformat()})
+                if d is None:
+                    continue
+                v = self._parsear_visitas(d)
+                self.alm.anexar(f"visitas_{cuenta}.jsonl", {"tramo": t, "visitas": {i: v.get(i, 0) for i in lote}})
+        return len(self.alm.leer_jsonl(f"visitas_{cuenta}.jsonl"))
+
+    # ── 4. categorías, catálogo (por GTIN) y reputación ─────────────────────────────────────────────────────────────────────────────
+    def categorias(self) -> int:
+        nombres = self.alm.leer_json("categorias.json", {})
+        ids = {r.get("category_id") for c in SELLERS for r in self.alm.leer_jsonl(f"items_{c}.jsonl")} - {None}
+        for cid in sorted(ids - set(nombres)):
+            d = self._intentar("categorias", "IT", cid, f"{API}/categories/{cid}", {}, headers={})
+            if d:
+                nombres[cid] = {"name": d.get("name"), "ruta": " > ".join(p.get("name", "") for p in d.get("path_from_root") or [])}
+                self.alm.escribir_json("categorias.json", nombres)
+        return len(nombres)
+
+    def catalogo(self) -> int:
+        """Para publicaciones SIN producto de catálogo y con GTIN: ¿existe un producto de catálogo en ML para ese GTIN? (lectura)."""
+        cache = self.alm.leer_json("catalogo_gtin.json", {})
+        gtins = set()
+        for c in SELLERS:
+            for it in self.alm.leer_jsonl(f"items_{c}.jsonl"):
+                if it.get("catalog_product_id"):
+                    continue
+                cands = [it["attributes"].get("GTIN") or it["attributes"].get("EAN")] + [(v["attributes"].get("GTIN") or v["attributes"].get("EAN")) for v in it["variations"]]
+                gtins.update(re.sub(r"\D", "", g) for g in cands if g)
+        pend = sorted(g for g in gtins if g and g not in cache)
+        self.log(f"catálogo: {len(pend)} GTIN por consultar")
+        for g in pend:
+            d = self._intentar("catalogo", "IT", g, f"{API}/products/search", {"status": "active", "site_id": "MLA", "product_identifier": g})
+            if d is None:
+                continue
+            cache[g] = [p.get("id") for p in (d.get("results") or []) if p.get("id")]
+            if len(cache) % 50 == 0:
+                self.alm.escribir_json("catalogo_gtin.json", cache)
+        self.alm.escribir_json("catalogo_gtin.json", cache)
+        return len(cache)
+
+    def reputacion(self) -> None:
+        rep = self.alm.leer_json("reputacion.json", {})
+        for c, sid in SELLERS.items():
+            d = self._intentar("reputacion", c, sid, f"{API}/users/{sid}", {})
+            if d:
+                rep[c] = d.get("seller_reputation") or {}
+        self.alm.escribir_json("reputacion.json", rep)
+
+    # ── todo ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def todo(self, cuentas: Iterable[str] = ("IT", "MT"), pasos: Iterable[str] | None = None, estados: Iterable[str] = ESTADOS_DEFECTO) -> int:
+        pasos = list(pasos or ["items", "ventas", "visitas", "categorias", "catalogo", "reputacion"])
+        for c in cuentas:
+            if "items" in pasos:
+                self.publicaciones(c, estados)
+            if "ventas" in pasos:
+                self.ventas(c)
+            if "visitas" in pasos:
+                self.visitas(c)
+        if "categorias" in pasos:
+            self.categorias()
+        if "catalogo" in pasos:
+            self.catalogo()
+        if "reputacion" in pasos:
+            self.reputacion()
+        return self.fallos
+
+
+def smoke(ext: Extractor, cuenta: str) -> None:
+    """Prueba cada endpoint con muy pocos datos e imprime la forma de la respuesta: conviene correrlo ANTES de la extracción larga."""
+    sid = SELLERS[cuenta]
+    h = ext._headers(cuenta)
+    d = ext._get(f"{API}/users/{sid}/items/search", {"search_type": "scan", "limit": 5, "status": "active"}, h)
+    ids = d.get("results") or []
+    print("items/search (scan):", {k: (v if k != "results" else f"{len(v)} ids") for k, v in d.items() if k != "paging"}, "paging:", d.get("paging"))
+    if not ids:
+        return
+    it = ext._get(f"{API}/items", {"ids": ",".join(ids[:3]), "attributes": ATRIBUTOS_ITEM}, h)
+    print("items multiget -> claves de la 1.ª:", sorted((it[0].get("body") or {}).keys()))
+    hoy = ext.hoy
+    v = ext._get(f"{API}/items/visits", {"ids": ",".join(ids[:3]), "date_from": (hoy - timedelta(days=90)).isoformat(), "date_to": hoy.isoformat()}, h)
+    print("items/visits ->", json.dumps(v)[:300], "| parseado:", ext._parsear_visitas(v))
+    o = ext._get(f"{API}/orders/search", {"seller": sid, "order.status": "paid", "limit": 2, "order.date_closed.from": f"{(hoy - timedelta(days=7)).isoformat()}T00:00:00.000-03:00"}, h)
+    print("orders/search -> total", (o.get("paging") or {}).get("total"), "| claves de orden:", sorted((o.get("results") or [{}])[0].keys())[:12])
+    u = ext._get(f"{API}/users/{sid}", {}, h)
+    print("reputación ->", json.dumps(u.get("seller_reputation"))[:200])
