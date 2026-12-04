@@ -102,6 +102,13 @@ def _etiqueta_periodo(fecha: date | None) -> str | None:
     return periodo_de_rango(*ciclo_de(fecha)) if fecha else None
 
 
+def columnas_faltantes(hoja) -> list[str]:
+    """Títulos del reporte que la pestaña NO tiene. `HojaSheet.agregar` escribe solo las columnas que existen en la hoja: si falta alguna (p. ej. «Comision Venta SIN IVA»), esa
+    información se pierde sin avisar. Se informa en la revisión para que se agregue el encabezado antes de confirmar."""
+    presentes = {str(t).strip() for t in (getattr(hoja, "encabezados", None) or [])}
+    return [t for t, _ in COLUMNAS if t not in presentes] if presentes else []
+
+
 def es_fravega(v: VentaEcom) -> bool:
     return bool(v.origen_comision) and "FRAVEGA" in str(v.origen_comision).upper()
 
@@ -142,6 +149,7 @@ def comparar_y_aplicar(db: Session, frescas: list[VentaEcom], hoja, desde: date,
         "facturacion_faltante_sheet": float(sum((f.precio_final or 0) for f in faltan_sheet)),
         "rentabilidad_faltante_sheet": float(sum((f.rentabilidad or 0) for f in faltan_sheet)),
         "detalle": detalle[:MUESTRA], "detalle_total": len(detalle),
+        "columnas_faltantes_en_sheet": columnas_faltantes(hoja),
     }
     if ejecutar:
         for f in nuevas_db:

@@ -176,3 +176,12 @@ def test_revision_de_frávega_avisa_si_la_sesion_vencio_y_cuenta_cuantas_se_cier
     r2 = api._fravega_en_revision(True, [f1])
     assert not r2["ok"] and "cookies" in r2["error"]
     assert api._fravega_en_revision(False, [f1]) == {"pedido": False}
+
+
+def test_avisa_las_columnas_del_reporte_que_la_hoja_no_tiene():
+    from rentabilidad.rechequeo_ecom import columnas_faltantes
+    from rentabilidad.export_ventas_ecom import COLUMNAS
+    hoja = _Hoja([], encabezados=["Numero Orden", "Comision Venta"])
+    faltan = columnas_faltantes(hoja)
+    assert "Comision Venta SIN IVA" in faltan and "Criterio de cargos" in faltan and "Comision Venta" not in faltan
+    assert columnas_faltantes(_Hoja([], encabezados=[t for t, _ in COLUMNAS])) == []
