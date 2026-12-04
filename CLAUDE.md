@@ -44,9 +44,11 @@ page/endpoints manually.
 A single FastAPI app, organized into clearly delimited sections (look for the `# ══...` banner
 comments) rather than routers/modules:
 
-- **ML token** (`/ml/token`) — refreshes and caches MercadoLibre OAuth tokens for two seller
-  accounts ("IT" and "MT"), each with its own token/refresh-token/expiry cache (`_token_cache`,
-  `_token_cache_2`).
+- **ML token** (`/ml/token`, `backend/ml_auth.py`) — refreshes and caches MercadoLibre OAuth tokens for two seller
+  accounts ("IT" and "MT"). ML rotates the refresh token on every renewal, so the live pair is stored in Postgres
+  (`ml_token_cuenta`, one row per account, shared by backend and cron; row locked with `SELECT … FOR UPDATE` while renewing).
+  `ML_REFRESH_TOKEN[_2]` only seed the row. Re-authorize an account via `GET /ml/auth/login` + `POST /ml/exchange`
+  (stores the pair, returns no tokens); `GET /ml/auth/estado` shows status without secrets.
 - **ML proxy** (`/ml-proxy*`) — generic passthrough to `api.mercadolibre.com` so the frontend never
   holds API secrets directly; accepts a caller-supplied token via the `x-vk-token` header, falling
   back to the server's own token. Includes a paginated "fetch all active listing ids for a seller"

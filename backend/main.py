@@ -4,7 +4,7 @@ Ayala's ERP - Backend API
 from pydantic import BaseModel
 from fastapi import FastAPI, BackgroundTasks, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 import requests, re, time, os, gspread
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -19,6 +19,7 @@ import ml_ofertas
 import ayala_core
 import competencia_db
 from erp_auth import ClaveERPMiddleware
+import ml_auth
 from ml_auth import APP_ID, CLIENT_SECRET, ML_TOKEN, get_ml_token, get_ml_token_2, ml_headers
 from rentabilidad.adapters import CostoVigenteProvider, IvaProvider
 from rentabilidad import costos_ecom
@@ -384,8 +385,25 @@ async def ml_proxy_visits(ids: str, request: Request):
 # ML AUTH
 # ══════════════════════════════════════════════════════
 
+ML_REDIRECT_URI = "https://ayalamaxi12-web.github.io/Ayala-s-ERP/"
+
+@app.get("/ml/auth/login")
+async def ml_auth_login():
+    """Reautorizar una cuenta: abre la pantalla de autorización de ML (se entra con la cuenta IT o MT en el navegador). No expone secretos (el client_id va en cualquier URL de OAuth)."""
+    if not APP_ID:
+        raise HTTPException(status_code=500, detail="Falta ML_APP_ID en el backend")
+    from urllib.parse import urlencode
+    return RedirectResponse("https://auth.mercadolibre.com.ar/authorization?" + urlencode({"response_type": "code", "client_id": APP_ID, "redirect_uri": ML_REDIRECT_URI}))
+
+@app.get("/ml/auth/estado")
+async def ml_auth_estado():
+    """Estado de las dos cuentas (protegido con X-ERP-Key; sin tokens): si hay fila en la base, cuándo vence el access token, última renovación y último rechazo de ML."""
+    return {"cuentas": await run_in_threadpool(ml_auth.estado)}
+
 @app.post("/ml/exchange")
 async def ml_exchange(request: Request):
+    """Canjea el `code` de autorización de ML y guarda el par de tokens en la base (fila de la cuenta dueña del token, según el `user_id` que devuelve ML).
+    NO devuelve los tokens: la respuesta solo dice qué cuenta quedó autorizada."""
     body = await request.json()
     code = body.get("code", "")
     if not code:
@@ -394,11 +412,20 @@ async def ml_exchange(request: Request):
         r = requests.post("https://api.mercadolibre.com/oauth/token", data={
             "grant_type": "authorization_code", "client_id": APP_ID,
             "client_secret": CLIENT_SECRET, "code": code,
-            "redirect_uri": "https://ayalamaxi12-web.github.io/Ayala-s-ERP/",
+            "redirect_uri": ML_REDIRECT_URI,
         }, timeout=15)
-        return r.json()
+        d = r.json()
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=502, detail=f"No se pudo hablar con ML ({type(e).__name__})")
+    if r.status_code != 200:
+        raise HTTPException(status_code=400, detail=f"ML rechazó el código ({d.get('error') or r.status_code}): se usa una sola vez y vence en minutos; pedí uno nuevo")
+    try:
+        cuenta = await run_in_threadpool(ml_auth.guardar_autorizacion, d)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"ML autorizó pero no se pudo guardar en la base ({type(e).__name__}): repetí la autorización con un código nuevo")
+    return {"ok": True, "cuenta": cuenta, "seller_id": ml_auth.SELLERS[cuenta]}
 
 # ══════════════════════════════════════════════════════
 # ML TRACKER
