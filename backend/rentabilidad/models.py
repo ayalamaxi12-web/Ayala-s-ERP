@@ -16,7 +16,7 @@ import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, Enum, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Enum, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -700,3 +700,21 @@ class UsuarioErp(Base):
     version_sesion: Mapped[int] = mapped_column(Integer, default=1)                  # se sube al cambiar la clave o desactivar: invalida las sesiones abiertas
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ultimo_ingreso: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class MlTokenCuenta(Base):
+    """Credenciales OAuth vivas de una cuenta vendedora de Mercado Libre (IT / MT), UNA fila por cuenta.
+
+    ML rota el refresh token en cada renovación (el anterior queda inválido), así que el último tiene que vivir en un lugar compartido por el backend y el Cron
+    (ver `ml_auth.py`). Las variables de entorno `ML_REFRESH_TOKEN[_2]` solo siembran la fila la primera vez. La fila se bloquea (`SELECT … FOR UPDATE`) mientras se renueva."""
+
+    __tablename__ = "ml_token_cuenta"
+
+    cuenta: Mapped[str] = mapped_column(String(8), primary_key=True)                  # IT | MT
+    refresh_token: Mapped[str] = mapped_column(Text, default="")
+    access_token: Mapped[str] = mapped_column(Text, default="")
+    expira_en: Mapped[int] = mapped_column(BigInteger, default=0)                     # epoch (s) en que vence el access token
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)     # última vez que ML entregó un par nuevo (UTC)
+    origen: Mapped[str] = mapped_column(String(16), default="")                       # semilla | renovacion | reautorizacion
+    ultimo_error: Mapped[str] = mapped_column(Text, default="")                       # último rechazo de ML (ej. invalid_grant); se limpia al renovar
+    error_en: Mapped[int] = mapped_column(BigInteger, default=0)                      # epoch (s) de ese rechazo: evita golpear a ML en cada request
