@@ -10,3 +10,6 @@ dashboard_data*.json
 # Táctica pendientes: credenciales y resultados de exploración (nunca al repo)
 tactica_pendientes/.env
 tactica_exploracion_*.md
+
+# Reestructuración ML: ventas/costos reales de las cuentas (nunca al repo)
+reestructura_ml_datos/

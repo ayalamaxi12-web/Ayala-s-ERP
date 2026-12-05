@@ -1131,6 +1131,7 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
     <a href="#" class="sidebar-item" data-page="ofertas-margen" data-mod="ml" onclick="goPage('ofertas-margen',this);return false;"><span class="icon" data-ico="tag" aria-hidden="true"></span>Precios y ofertas ML</a>
     <a href="#" class="sidebar-item" data-page="campanas-ml" data-mod="ml" onclick="goPage('campanas-ml',this);return false;"><span class="icon" data-ico="megaphone" aria-hidden="true"></span>Campañas ML</a>
     <a href="#" class="sidebar-item" data-page="analisis-competencia" data-mod="ml" onclick="goPage('analisis-competencia',this);return false;"><span class="icon" data-ico="search" aria-hidden="true"></span>Análisis de Competencia</a>
+    <a href="#" class="sidebar-item" data-page="reestructura-ml" data-mod="ml" onclick="goPage('reestructura-ml',this);return false;"><span class="icon" data-ico="list" aria-hidden="true"></span>Reestructura ML</a>
   </div>
   <div class="sidebar-section">
     <div class="sidebar-section-label">Otros markets</div>
@@ -1933,6 +1934,19 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
 </div>
 
 <!-- POSVENTA ML: reclamos, cancelaciones y reputación desde la API (solo lectura) -->
+<div id="page-reestructura-ml" class="page">
+  <div class="cr-cab"><div><h2 class="cr-tit" style="color:var(--text)">Reestructura ML</h2><p class="cr-sub">Extracción de las publicaciones de las cuentas IT y MT (solo lectura sobre Mercado Libre). Corre en el servidor: podés cerrar la pantalla y volver, y si el servicio se reinicia retoma sola sin repetir lo ya bajado.</p></div></div>
+  <div class="card" style="margin-bottom:14px">
+    <div id="rml-estado" class="cr-sub">Cargando…</div>
+    <div style="height:10px;background:var(--zebra,#eee);border-radius:99px;margin:10px 0;overflow:hidden"><div id="rml-barra" style="height:100%;width:0;background:var(--mod-texto,#2563eb);transition:width .4s"></div></div>
+    <div id="rml-detalle" class="cr-sub"></div>
+    <div id="rml-fallos" class="cr-sub" style="margin-top:6px"></div>
+    <div id="rml-acciones" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
+      <button type="button" class="btn" id="rml-iniciar" onclick="rmlAccion('iniciar')">Iniciar extracción</button>
+      <button type="button" class="btn" id="rml-reanudar" onclick="rmlAccion('reanudar')" title="Si la extracción quedó trabada o en error: retoma sin repetir lo ya bajado">Reanudar</button>
+    </div>
+  </div>
+</div>
 <div id="page-posventa-ml" class="page">
   <div class="cr-cab"><div><h2 class="cr-tit" style="color:var(--text)">Posventa ML</h2><p class="cr-sub">Reclamos, mediaciones, devoluciones y cancelaciones tomados directo de la API de Mercado Libre, con el rango de fechas que elijas. Solo lectura.</p></div></div>
   <div class="card" style="margin-bottom:14px">
@@ -2619,7 +2633,7 @@ function ico(n,sz){sz=sz||16;return `<svg aria-hidden="true" focusable="false" w
 function icoHidratar(root){(root||document).querySelectorAll('[data-ico]').forEach(e=>{if(!e.firstChild)e.innerHTML=ico(e.getAttribute('data-ico'),parseInt(e.getAttribute('data-size'))||18);});}
 icoHidratar();
 const MODULO_MK={'verificar-ml':'ml','full-ml':'ml','ofertas-margen':'ml','ofertas-ml':'ml','campanas-ml':'ml','analisis-competencia':'ml','fravega':'fravega','megatone':'megatone','oncity':'oncity'};   // páginas de la sección Mercado Libre → tema ml (barra «GLOBAL × Mercado Libre», ítem activo, botones y encabezados en amarillo/azul de ML); los demás marketplaces, cuando existan sus módulos
-const PAGINAS_ESTILO_NUEVO=new Set(['ventas-hoy','ayala-core','pricing','verificar-ecom','verificar-tactica','dashboard','historico','cobranzas','brasil','fravega','megatone','oncity','analisis-competencia','verificar-ml','full-ml','ofertas-margen','ofertas-ml','campanas-ml','intel-entidades','intel-referencias','intel-mix','distribucion','proyeccion','config','reglas','mltools']);   // páginas con la capa de estilo compartida (body[data-nuevo]); el resto sigue con el estilo oscuro viejo hasta su PR
+const PAGINAS_ESTILO_NUEVO=new Set(['ventas-hoy','ayala-core','pricing','verificar-ecom','verificar-tactica','dashboard','historico','cobranzas','brasil','fravega','megatone','oncity','analisis-competencia','reestructura-ml','verificar-ml','full-ml','ofertas-margen','ofertas-ml','campanas-ml','intel-entidades','intel-referencias','intel-mix','distribucion','proyeccion','config','reglas','mltools']);   // páginas con la capa de estilo compartida (body[data-nuevo]); el resto sigue con el estilo oscuro viejo hasta su PR
 
 // Rename visual de cuentas -- pedido de Maxx 2026-09-17: "IT"/"MT" pasan a
 // verse como "Group"/"Arg" en pantalla. SOLO texto visible -- las claves
@@ -2901,6 +2915,32 @@ async function criteriosVolver(i){
 }
 const TB_MARCA={ml:['assets/logos/mercadolibre-isotipo.png','Mercado Libre',false],fravega:['assets/logos/fravega.svg','',true],oncity:['assets/logos/oncity-blanco.png','',false],megatone:['assets/logos/megatone.png','',true]};
 function tbMarcaMercado(mk){const m=TB_MARCA[mk];if(!m)return;const i=qs('tb-mk-img'),t=qs('tb-mk-txt'),c=qs('tb-mk');if(!i)return;i.src=m[0];i.alt=m[1]||mk;t.textContent=m[1];t.style.display=m[1]?'':'none';c.classList.toggle('tb-mk-pildora',m[2]);}
+// ══ REESTRUCTURA ML — etapa 1: solo el panel de la extracción (SOLO LECTURA sobre ML). Estado, progreso y fallos salen de GET /reestructura-ml/estado; iniciar/reanudar son solo del admin (el backend lo exige).
+let RML={timer:null,corrida:null};
+function rmlEsAdmin(){return !!(SESION&&SESION.usuario&&SESION.usuario.rol==='admin');}
+async function rmlLlamar(ruta,metodo){const bu=getBackendUrl();if(!bu)throw new Error('Falta la URL del backend en Configuración.');const r=await fetch(bu+'/reestructura-ml'+ruta,{method:metodo||'GET',headers:{'Content-Type':'application/json'},body:metodo==='POST'?'{}':undefined});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||('Error '+r.status));return d;}
+async function rmlEntrar(){clearTimeout(RML.timer);await rmlRefrescar();}
+async function rmlRefrescar(){
+  const pg=qs('page-reestructura-ml');if(!pg||!pg.classList.contains('active'))return;
+  try{
+    const c=(await rmlLlamar('/estado')).corrida;RML.corrida=c;
+    const ES={en_curso:'En curso',completa:'Completa',error:'Error',cancelada:'Cancelada'};
+    if(!c){qs('rml-estado').textContent='Todavía no se hizo ninguna extracción.';qs('rml-barra').style.width='0';qs('rml-detalle').textContent='';qs('rml-fallos').textContent='';}
+    else{
+      const pub=Object.entries(c.publicaciones||{}).map(([k,v])=>k+': '+v.toLocaleString('es-AR')).join(' · ');
+      qs('rml-estado').innerHTML='<b>'+ES[c.estado]+'</b>'+(c.estado==='en_curso'&&c.etapa?' — '+acEsc(c.etapa)+(c.cuenta_actual?' ('+acEsc(c.cuenta_actual)+')':''):'')+' · iniciada por '+acEsc(c.iniciado_por||'?')+' · corte '+acEsc(c.hoy);
+      const pct=c.estado==='completa'?100:(c.total?Math.round(100*c.hecho/c.total):0);qs('rml-barra').style.width=pct+'%';
+      qs('rml-detalle').textContent=(c.total?c.hecho.toLocaleString('es-AR')+' de '+c.total.toLocaleString('es-AR')+(c.detalle?' · '+c.detalle:''):c.detalle||'')+(pub?(c.total||c.detalle?' · ':'')+'Publicaciones bajadas → '+pub:'')+(c.estado==='en_curso'&&c.latido_hace_seg!=null&&c.latido_hace_seg>120?' · ⚠ sin latido hace '+c.latido_hace_seg+' s (se retoma sola; si no, «Reanudar»)':'');
+      qs('rml-fallos').innerHTML=c.fallos?'⚠ '+c.fallos+' lote(s) que ML rechazó o no respondió (los datos pueden estar incompletos): '+(c.fallos_detalle||[]).slice(0,5).map(f=>acEsc(f.etapa+' '+f.cuenta+' '+f.error)).join('; ')+'.':'';
+      if(c.estado==='error')qs('rml-fallos').innerHTML+=' <b>'+acEsc(c.error)+'</b>';
+    }
+    const adm=rmlEsAdmin(),run=c&&c.estado==='en_curso';
+    qs('rml-acciones').style.display=adm?'flex':'none';qs('rml-iniciar').disabled=!!run;qs('rml-reanudar').disabled=!(c&&(c.estado==='error'||run));
+  }catch(e){qs('rml-estado').textContent='No se pudo leer el estado: '+e.message;}
+  clearTimeout(RML.timer);RML.timer=setTimeout(rmlRefrescar,(RML.corrida&&RML.corrida.estado==='en_curso')?4000:15000);
+}
+async function rmlAccion(a){try{await rmlLlamar('/extraccion/'+a,'POST');toast(a==='iniciar'?'Extracción iniciada':'Extracción reanudada');}catch(e){toast(e.message,'error');}rmlRefrescar();}
+
 function goPage(page,el){
   // Módulos jubilados: el link viejo lleva a la pantalla nueva (Intel. Competitiva → Análisis de Competencia, vista Eventos).
   if(page==='intel-competitiva'){page='analisis-competencia';el=null;AC.modo='ev';}
@@ -2944,6 +2984,7 @@ function goPage(page,el){
   if(page==='intel-referencias'&&!referenciasPageLoaded)loadReferenciasPage();
   if(page==='full-ml')fullFotoCargar();
   if(page==='posventa-ml')posventaIniciar();
+  if(page==='reestructura-ml')rmlEntrar();
   if(page==='ofertas-ml'){ofertasTab('IT');if(ofertasData.IT.length||ofertasData.MT.length)ofertasRender();}
   if(page==='ofertas-margen'){ofmCfgLoad();if(ofmResult)ofmRender();cargarTablasML().then(()=>{if(ofmResult)ofmRender();});}
   if(page==='ayala-core'){if(!ayalaCoreLoaded)ayalaCoreLoad();ayalaCoreAutoRecalcularMontar();ayalaCoreSkuMontar();ayalaCoreMercadoMontar();acBloquesMontar();ayalaCoreTarifasCargar();}
