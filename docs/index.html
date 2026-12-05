@@ -2919,7 +2919,7 @@ function tbMarcaMercado(mk){const m=TB_MARCA[mk];if(!m)return;const i=qs('tb-mk-
 // ══ REESTRUCTURA ML — etapa 1: solo el panel de la extracción (SOLO LECTURA sobre ML). Estado, progreso y fallos salen de GET /reestructura-ml/estado; iniciar/reanudar son solo del admin (el backend lo exige).
 let RML={timer:null,corrida:null,fallos:0,n401:0};
 const RML_ESPERAS=[3000,6000,12000,30000];   // tras errores seguidos: espera creciente (3, 6, 12, 30 s); un 401 se reintenta una sola vez
-function rmlEsAdmin(){return !!(SESION&&SESION.usuario&&SESION.usuario.rol==='admin');}
+function rmlEsAdmin(){return !SESION||!!(SESION.usuario&&SESION.usuario.rol==='admin');}   // sin sesión = ERP abierto (sin usuarios): alcanza X-ERP-Key; con usuarios, solo admin (el backend lo exige)
 async function rmlLlamar(ruta,metodo){const bu=getBackendUrl();if(!bu)throw new Error('Falta la URL del backend en Configuración.');const r=await fetch(bu+'/reestructura-ml'+ruta,{method:metodo||'GET',headers:{'Content-Type':'application/json'},body:metodo==='POST'?'{}':undefined});const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(d.detail||('Error '+r.status));e.status=r.status;throw e;}return d;}
 async function rmlEntrar(){clearTimeout(RML.timer);RML.fallos=0;RML.n401=0;await rmlRefrescar();}
 async function rmlRefrescar(){
@@ -2937,7 +2937,7 @@ async function rmlRefrescar(){
       if(c.estado==='error')qs('rml-fallos').innerHTML+=' <b>'+acEsc(c.error)+'</b>';
     }
     const adm=rmlEsAdmin(),run=c&&c.estado==='en_curso';
-    qs('rml-acciones').style.display=adm?'flex':'none';{const av=qs('rml-aviso');if(av)av.textContent=adm?'':'Iniciar o reanudar la extracción es solo del administrador: ingresá con el usuario admin (si el ERP todavía no tiene usuarios, hay que crear el admin primero).';}qs('rml-iniciar').disabled=!!run;qs('rml-reanudar').disabled=!(c&&(c.estado==='error'||run));
+    qs('rml-acciones').style.display=adm?'flex':'none';{const av=qs('rml-aviso');if(av)av.textContent=adm?'':'Iniciar o reanudar la extracción es solo del administrador: ingresá con el usuario admin.';}qs('rml-iniciar').disabled=!!run;qs('rml-reanudar').disabled=!(c&&(c.estado==='error'||run));
   }catch(e){
     qs('rml-estado').textContent='No se pudo leer el estado: '+e.message;RML.fallos++;
     if(e.status===401&&++RML.n401>1){clearTimeout(RML.timer);return;}   // 401 repetido: no insiste (hay que ingresar de nuevo y reabrir la pantalla)

@@ -318,16 +318,20 @@ def abierto(sf, monkeypatch):
 HEADERS_PRODUCCION = {"X-Erp-Key": "k-prueba", "Content-Type": "application/json"}     # lo que muestra la pestaña Red: clave y content-type, SIN Authorization
 
 
-def test_erp_abierto_el_panel_lee_igual_que_las_otras_pantallas_y_las_acciones_piden_admin(abierto):
+def test_erp_abierto_se_puede_leer_iniciar_reanudar_y_cancelar_solo_con_x_erp_key_y_queda_sin_login(abierto):
     c, lanzadas = abierto
     assert c.get("/auth/estado").json() == {"login_requerido": False}
     assert c.get("/auth/yo").status_code == 401                                          # como en producción: /auth/yo no tiene a quién identificar
     r = c.get("/reestructura-ml/estado", headers=HEADERS_PRODUCCION)                     # esto devolvía 401 «La sesión venció» (el bug de producción)
     assert r.status_code == 200 and r.json() == {"corrida": None}
-    for ruta in ("iniciar", "reanudar", "cancelar"):                                     # sin identidad de admin no se ejecuta nada
-        r = c.post(f"/reestructura-ml/extraccion/{ruta}", headers=HEADERS_PRODUCCION, json={})
-        assert r.status_code == 403 and "administrador" in r.json()["detail"], ruta
-    assert lanzadas == [] and _cant_corridas(c) == 0
+    assert c.post("/reestructura-ml/extraccion/iniciar", headers={"Content-Type": "application/json"}, json={}).status_code == 401   # los POST siguen exigiendo X-ERP-Key
+    r = c.post("/reestructura-ml/extraccion/iniciar", headers=HEADERS_PRODUCCION, json={})
+    assert r.status_code == 200 and lanzadas == [r.json()["corrida"]]
+    e = c.get("/reestructura-ml/estado", headers=HEADERS_PRODUCCION).json()["corrida"]
+    assert e["estado"] == "en_curso" and e["iniciado_por"] == "sin login"               # en el historial: «sin login»
+    assert c.post("/reestructura-ml/extraccion/iniciar", headers=HEADERS_PRODUCCION, json={}).status_code == 409
+    assert c.post("/reestructura-ml/extraccion/cancelar", headers=HEADERS_PRODUCCION).json() == {"ok": True}
+    assert c.post("/reestructura-ml/extraccion/reanudar", headers=HEADERS_PRODUCCION).status_code == 404     # cancelada: no hay nada que reanudar
 
 
 def _cant_corridas(c):
@@ -350,3 +354,28 @@ def test_el_panel_espera_creciente_y_no_reintenta_un_401_mas_de_una_vez():
     i = src.index("async function rmlRefrescar")
     f = src[i:src.index("async function rmlAccion")]
     assert "e.status===401&&++RML.n401>1" in f and "RML_ESPERAS[Math.min(RML.fallos-1" in f and "classList.contains('active'))return" in f
+
+
+def test_en_cuanto_hay_usuarios_las_acciones_vuelven_a_requerir_admin_con_sesion(abierto, sf):
+    c, lanzadas = abierto
+    assert c.post("/reestructura-ml/extraccion/cancelar", headers=HEADERS_PRODUCCION).status_code == 200      # modo abierto
+    UE.crear(sf, "maxx", "Maxx", "ClaveSegura99", [], rol="admin")
+    UE.crear(sf, "natalia", "Natalia", "ClaveSegura99", ["reestructura-ml"])
+    assert c.get("/auth/estado").json() == {"login_requerido": True}
+    for ruta in ("iniciar", "reanudar", "cancelar"):                                                          # solo X-ERP-Key ya no alcanza
+        r = c.post(f"/reestructura-ml/extraccion/{ruta}", headers=HEADERS_PRODUCCION, json={})
+        assert r.status_code == 401 and r.json()["detail"].startswith("Falta la sesión"), ruta
+    assert c.get("/reestructura-ml/estado", headers=HEADERS_PRODUCCION).status_code == 401
+    tok = lambda u: {**HEADERS_PRODUCCION, "Authorization": "Bearer " + UE.login(sf, u, "ClaveSegura99")["token"]}  # noqa: E731
+    assert c.post("/reestructura-ml/extraccion/iniciar", headers=tok("natalia"), json={}).status_code == 403   # usuario común: no
+    r = c.post("/reestructura-ml/extraccion/iniciar", headers=tok("maxx"), json={})
+    assert r.status_code == 200 and c.get("/reestructura-ml/estado", headers=tok("maxx")).json()["corrida"]["iniciado_por"] == "maxx"
+
+
+def test_el_panel_muestra_los_botones_sin_sesion_y_con_admin_pero_no_con_usuario_comun():
+    import os, subprocess
+    from scripts.paridad_margenes import extraer_funcion
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "index.html"), encoding="utf-8").read()
+    js = "let SESION=null;" + extraer_funcion(src, "rmlEsAdmin") + """
+const r=[rmlEsAdmin()];SESION={usuario:{rol:'admin'}};r.push(rmlEsAdmin());SESION={usuario:{rol:'usuario'}};r.push(rmlEsAdmin());console.log(JSON.stringify(r));"""
+    assert subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout.strip() == "[true,true,false]"

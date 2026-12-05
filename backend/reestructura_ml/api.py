@@ -13,6 +13,7 @@ from fastapi.concurrency import run_in_threadpool
 from . import servicio
 
 MODULO = "reestructura-ml"
+USUARIO_SIN_LOGIN = "sin login"
 router = APIRouter(prefix="/reestructura-ml", tags=["reestructura-ml"])
 
 
@@ -20,8 +21,9 @@ def _usuario(request: Request, solo_admin: bool = False) -> dict:
     """Identidad igual que el resto del ERP (`/auth/yo`, `_auth` de main.py): el front agrega `Authorization: Bearer <token de sesión>` SOLO si hay una sesión abierta.
 
     - ERP con usuarios (`login_requerido` True): hace falta sesión; ver estado = módulo tildado (o admin); acciones = solo admin.
-    - ERP abierto (todavía no hay usuarios, `login_requerido` False — es como están las demás pantallas): el front no manda token, así que LEER alcanza con lo mismo
-      que las otras pantallas; las acciones (iniciar, reanudar, cancelar, parámetros, aprobar) se rechazan porque no hay identidad de admin: hay que crear el admin."""
+    - ERP abierto (todavía no hay usuarios, `login_requerido` False — es como están las demás pantallas): el front no manda token; leer y las acciones (iniciar, reanudar,
+      cancelar, editar decisiones) alcanzan con lo mismo que las otras pantallas (los POST exigen X-ERP-Key) y el usuario del historial es «sin login».
+      En cuanto el ERP tiene usuarios (`login_requerido` True) las acciones vuelven a requerir admin con sesión. Parámetros y aprobar ejecución (etapas siguientes) seguirán siendo solo admin con sesión."""
     import usuarios_erp as UE
     from rentabilidad import db as _db
     h = request.headers.get("authorization") or ""
@@ -30,9 +32,7 @@ def _usuario(request: Request, solo_admin: bool = False) -> dict:
         if not token:
             if UE.estado(_db.sesion)["login_requerido"]:
                 raise HTTPException(status_code=401, detail="Falta la sesión: la solicitud no trajo el encabezado «Authorization: Bearer …».")
-            if solo_admin:
-                raise HTTPException(status_code=403, detail="Esta acción es solo del administrador y el ERP no tiene usuarios: creá el admin (variables ERP_ADMIN_USER y ERP_ADMIN_PASSWORD) e ingresá con él.")
-            return {"usuario": "", "rol": "abierto", "modulos": [MODULO]}
+            return {"usuario": USUARIO_SIN_LOGIN, "rol": "abierto", "modulos": [MODULO]}   # ERP abierto: manda X-ERP-Key (los POST la exigen); el historial queda como «sin login»
         u = UE.exigir_admin(_db.sesion, token) if solo_admin else UE.usuario_de_token(_db.sesion, token)
     except UE.CredencialesInvalidas as ex:
         raise HTTPException(status_code=401, detail=str(ex))
