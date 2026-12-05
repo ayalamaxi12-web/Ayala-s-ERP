@@ -50,6 +50,8 @@ app.include_router(rentabilidad_router)
 app.include_router(proyeccion_router)
 app.include_router(ml_full_foto_router)
 app.include_router(ml_ofertas_foto.router)
+from reestructura_ml.api import router as reestructura_ml_router  # noqa: E402
+app.include_router(reestructura_ml_router)
 import fravega_api
 app.include_router(fravega_api.router)
 app.include_router(transito_router)
@@ -101,6 +103,13 @@ def _rentabilidad_startup():
     # (milisegundos) y, si no hay una foto de las últimas 24 h, se baja una nueva en este hilo aparte (~80 s).
     import threading
     threading.Thread(target=costos_ecom.precalentar, daemon=True).start()
+
+
+@app.on_event("startup")
+def _reestructura_ml_startup():
+    """Reestructura ML: si el servicio se reinició con una extracción en curso, un vigilante la retoma (lo ya bajado está en la base). Se apaga con RML_AUTO=0."""
+    from reestructura_ml import servicio as _rml
+    _rml.iniciar_vigilante()
 
 SPREADSHEET_ID = '15b9kMzQFHdBOE5_7vWgriiiulHI6Yc9upJBUBBiXepY'
 # "VENTAS POR CANALES MATIAS" -- Excel real de Matías donde vive el control
