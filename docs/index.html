@@ -1941,6 +1941,7 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
     <div style="height:10px;background:var(--zebra,#eee);border-radius:99px;margin:10px 0;overflow:hidden"><div id="rml-barra" style="height:100%;width:0;background:var(--mod-texto,#2563eb);transition:width .4s"></div></div>
     <div id="rml-detalle" class="cr-sub"></div>
     <div id="rml-fallos" class="cr-sub" style="margin-top:6px"></div>
+    <div id="rml-aviso" class="cr-sub" style="margin-top:6px"></div>
     <div id="rml-acciones" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
       <button type="button" class="btn" id="rml-iniciar" onclick="rmlAccion('iniciar')">Iniciar extracción</button>
       <button type="button" class="btn" id="rml-reanudar" onclick="rmlAccion('reanudar')" title="Si la extracción quedó trabada o en error: retoma sin repetir lo ya bajado">Reanudar</button>
@@ -2916,14 +2917,15 @@ async function criteriosVolver(i){
 const TB_MARCA={ml:['assets/logos/mercadolibre-isotipo.png','Mercado Libre',false],fravega:['assets/logos/fravega.svg','',true],oncity:['assets/logos/oncity-blanco.png','',false],megatone:['assets/logos/megatone.png','',true]};
 function tbMarcaMercado(mk){const m=TB_MARCA[mk];if(!m)return;const i=qs('tb-mk-img'),t=qs('tb-mk-txt'),c=qs('tb-mk');if(!i)return;i.src=m[0];i.alt=m[1]||mk;t.textContent=m[1];t.style.display=m[1]?'':'none';c.classList.toggle('tb-mk-pildora',m[2]);}
 // ══ REESTRUCTURA ML — etapa 1: solo el panel de la extracción (SOLO LECTURA sobre ML). Estado, progreso y fallos salen de GET /reestructura-ml/estado; iniciar/reanudar son solo del admin (el backend lo exige).
-let RML={timer:null,corrida:null};
+let RML={timer:null,corrida:null,fallos:0,n401:0};
+const RML_ESPERAS=[3000,6000,12000,30000];   // tras errores seguidos: espera creciente (3, 6, 12, 30 s); un 401 se reintenta una sola vez
 function rmlEsAdmin(){return !!(SESION&&SESION.usuario&&SESION.usuario.rol==='admin');}
-async function rmlLlamar(ruta,metodo){const bu=getBackendUrl();if(!bu)throw new Error('Falta la URL del backend en Configuración.');const r=await fetch(bu+'/reestructura-ml'+ruta,{method:metodo||'GET',headers:{'Content-Type':'application/json'},body:metodo==='POST'?'{}':undefined});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||('Error '+r.status));return d;}
-async function rmlEntrar(){clearTimeout(RML.timer);await rmlRefrescar();}
+async function rmlLlamar(ruta,metodo){const bu=getBackendUrl();if(!bu)throw new Error('Falta la URL del backend en Configuración.');const r=await fetch(bu+'/reestructura-ml'+ruta,{method:metodo||'GET',headers:{'Content-Type':'application/json'},body:metodo==='POST'?'{}':undefined});const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(d.detail||('Error '+r.status));e.status=r.status;throw e;}return d;}
+async function rmlEntrar(){clearTimeout(RML.timer);RML.fallos=0;RML.n401=0;await rmlRefrescar();}
 async function rmlRefrescar(){
   const pg=qs('page-reestructura-ml');if(!pg||!pg.classList.contains('active'))return;
   try{
-    const c=(await rmlLlamar('/estado')).corrida;RML.corrida=c;RML.fallo=false;
+    const c=(await rmlLlamar('/estado')).corrida;RML.corrida=c;RML.fallos=0;RML.n401=0;
     const ES={en_curso:'En curso',completa:'Completa',error:'Error',cancelada:'Cancelada'};
     if(!c){qs('rml-estado').textContent='Todavía no se hizo ninguna extracción.';qs('rml-barra').style.width='0';qs('rml-detalle').textContent='';qs('rml-fallos').textContent='';}
     else{
@@ -2935,9 +2937,13 @@ async function rmlRefrescar(){
       if(c.estado==='error')qs('rml-fallos').innerHTML+=' <b>'+acEsc(c.error)+'</b>';
     }
     const adm=rmlEsAdmin(),run=c&&c.estado==='en_curso';
-    qs('rml-acciones').style.display=adm?'flex':'none';qs('rml-iniciar').disabled=!!run;qs('rml-reanudar').disabled=!(c&&(c.estado==='error'||run));
-  }catch(e){qs('rml-estado').textContent='No se pudo leer el estado: '+e.message;RML.fallo=true;}
-  clearTimeout(RML.timer);RML.timer=setTimeout(rmlRefrescar,RML.fallo?3000:(RML.corrida&&RML.corrida.estado==='en_curso')?4000:15000);   // tras un error (ej. sesión todavía no abierta) reintenta enseguida: no queda el cartel 15 s
+    qs('rml-acciones').style.display=adm?'flex':'none';{const av=qs('rml-aviso');if(av)av.textContent=adm?'':'Iniciar o reanudar la extracción es solo del administrador: ingresá con el usuario admin (si el ERP todavía no tiene usuarios, hay que crear el admin primero).';}qs('rml-iniciar').disabled=!!run;qs('rml-reanudar').disabled=!(c&&(c.estado==='error'||run));
+  }catch(e){
+    qs('rml-estado').textContent='No se pudo leer el estado: '+e.message;RML.fallos++;
+    if(e.status===401&&++RML.n401>1){clearTimeout(RML.timer);return;}   // 401 repetido: no insiste (hay que ingresar de nuevo y reabrir la pantalla)
+  }
+  const pg2=qs('page-reestructura-ml');if(!pg2||!pg2.classList.contains('active'))return;   // solo con la pantalla abierta
+  clearTimeout(RML.timer);RML.timer=setTimeout(rmlRefrescar,RML.fallos?RML_ESPERAS[Math.min(RML.fallos-1,RML_ESPERAS.length-1)]:(RML.corrida&&RML.corrida.estado==='en_curso')?4000:15000);
 }
 async function rmlAccion(a){try{await rmlLlamar('/extraccion/'+a,'POST');toast(a==='iniciar'?'Extracción iniciada':'Extracción reanudada');}catch(e){toast(e.message,'error');}rmlRefrescar();}
 

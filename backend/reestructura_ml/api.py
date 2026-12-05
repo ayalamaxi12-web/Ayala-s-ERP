@@ -1,6 +1,6 @@
 """Rutas de «Reestructura ML» (`/reestructura-ml/*`). Se autentican con la SESIÓN del usuario (Authorization: Bearer, ver `usuarios_erp.py`):
 
-- ver el estado y editar lo editable: cualquier usuario con el módulo `reestructura-ml` tildado (el admin los tiene todos);
+- ver el estado y editar lo editable: cualquier usuario con el módulo `reestructura-ml` tildado (el admin los tiene todos) — o cualquiera mientras el ERP siga abierto, como las demás pantallas;
 - iniciar / reanudar / cancelar la extracción (y, en etapas siguientes, cambiar parámetros o aprobar ejecución): SOLO el administrador.
 
 Todo lo de esta etapa es SOLO LECTURA sobre Mercado Libre. Los POST además exigen `X-ERP-Key` como el resto de las escrituras del ERP.
@@ -17,13 +17,22 @@ router = APIRouter(prefix="/reestructura-ml", tags=["reestructura-ml"])
 
 
 def _usuario(request: Request, solo_admin: bool = False) -> dict:
+    """Identidad igual que el resto del ERP (`/auth/yo`, `_auth` de main.py): el front agrega `Authorization: Bearer <token de sesión>` SOLO si hay una sesión abierta.
+
+    - ERP con usuarios (`login_requerido` True): hace falta sesión; ver estado = módulo tildado (o admin); acciones = solo admin.
+    - ERP abierto (todavía no hay usuarios, `login_requerido` False — es como están las demás pantallas): el front no manda token, así que LEER alcanza con lo mismo
+      que las otras pantallas; las acciones (iniciar, reanudar, cancelar, parámetros, aprobar) se rechazan porque no hay identidad de admin: hay que crear el admin."""
     import usuarios_erp as UE
     from rentabilidad import db as _db
     h = request.headers.get("authorization") or ""
     token = h[7:].strip() if h.lower().startswith("bearer ") else ""
-    if not token:   # distinto de «sesión vencida»: acá el navegador no mandó (o mandó mal) el Authorization, y la pantalla lo dice
-        raise HTTPException(status_code=401, detail="Falta la sesión: la solicitud no trajo el encabezado «Authorization: Bearer …».")
     try:
+        if not token:
+            if UE.estado(_db.sesion)["login_requerido"]:
+                raise HTTPException(status_code=401, detail="Falta la sesión: la solicitud no trajo el encabezado «Authorization: Bearer …».")
+            if solo_admin:
+                raise HTTPException(status_code=403, detail="Esta acción es solo del administrador y el ERP no tiene usuarios: creá el admin (variables ERP_ADMIN_USER y ERP_ADMIN_PASSWORD) e ingresá con él.")
+            return {"usuario": "", "rol": "abierto", "modulos": [MODULO]}
         u = UE.exigir_admin(_db.sesion, token) if solo_admin else UE.usuario_de_token(_db.sesion, token)
     except UE.CredencialesInvalidas as ex:
         raise HTTPException(status_code=401, detail=str(ex))

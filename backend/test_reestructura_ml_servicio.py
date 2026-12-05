@@ -300,3 +300,53 @@ def test_el_panel_manda_la_sesion_con_el_fetch_global_como_las_otras_pantallas()
     f = src[i:src.index("\n", i)]
     assert "await fetch(" in f and "Authorization" not in f and "X-ERP-Key" not in f          # el Bearer y la clave los agregan los wrappers globales de fetch (igual que authLlamar)
     assert "const _f=window.fetch.bind(window);window.fetch=function(input,init){try{if(SESION&&SESION.token)" in src
+
+
+# ── ERP abierto (producción hoy: /auth/estado → login_requerido false, sin usuarios, el front no manda Authorization) ──
+@pytest.fixture
+def abierto(sf, monkeypatch):
+    monkeypatch.setenv("ERP_SESSION_SECRET", "secreto-de-prueba")
+    monkeypatch.setenv("ERP_API_KEY", "k-prueba")
+    monkeypatch.delenv("ERP_ADMIN_USER", raising=False)
+    monkeypatch.delenv("ERP_ADMIN_PASSWORD", raising=False)
+    monkeypatch.setattr(rdb, "sesion", sf)
+    lanzadas = []
+    monkeypatch.setattr(S, "lanzar", lambda cid, **kw: lanzadas.append(cid))
+    return TestClient(main.app), lanzadas
+
+
+HEADERS_PRODUCCION = {"X-Erp-Key": "k-prueba", "Content-Type": "application/json"}     # lo que muestra la pestaña Red: clave y content-type, SIN Authorization
+
+
+def test_erp_abierto_el_panel_lee_igual_que_las_otras_pantallas_y_las_acciones_piden_admin(abierto):
+    c, lanzadas = abierto
+    assert c.get("/auth/estado").json() == {"login_requerido": False}
+    assert c.get("/auth/yo").status_code == 401                                          # como en producción: /auth/yo no tiene a quién identificar
+    r = c.get("/reestructura-ml/estado", headers=HEADERS_PRODUCCION)                     # esto devolvía 401 «La sesión venció» (el bug de producción)
+    assert r.status_code == 200 and r.json() == {"corrida": None}
+    for ruta in ("iniciar", "reanudar", "cancelar"):                                     # sin identidad de admin no se ejecuta nada
+        r = c.post(f"/reestructura-ml/extraccion/{ruta}", headers=HEADERS_PRODUCCION, json={})
+        assert r.status_code == 403 and "administrador" in r.json()["detail"], ruta
+    assert lanzadas == [] and _cant_corridas(c) == 0
+
+
+def _cant_corridas(c):
+    return 0 if c.get("/reestructura-ml/estado").json()["corrida"] is None else 1
+
+
+def test_con_usuarios_sin_authorization_dice_falta_la_sesion_y_con_token_malo_sesion_vencida(cliente):
+    c, h, _ = cliente
+    sin = {k: v for k, v in h("natalia").items() if k != "Authorization"}
+    r = c.get("/reestructura-ml/estado", headers=sin)
+    assert r.status_code == 401 and r.json()["detail"].startswith("Falta la sesión")
+    r = c.get("/reestructura-ml/estado", headers={**sin, "Authorization": "Bearer x.y"})
+    assert r.status_code == 401 and r.json()["detail"] == "La sesión venció: ingresá de nuevo."
+
+
+def test_el_panel_espera_creciente_y_no_reintenta_un_401_mas_de_una_vez():
+    import os
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "index.html"), encoding="utf-8").read()
+    assert "const RML_ESPERAS=[3000,6000,12000,30000]" in src
+    i = src.index("async function rmlRefrescar")
+    f = src[i:src.index("async function rmlAccion")]
+    assert "e.status===401&&++RML.n401>1" in f and "RML_ESPERAS[Math.min(RML.fallos-1" in f and "classList.contains('active'))return" in f
