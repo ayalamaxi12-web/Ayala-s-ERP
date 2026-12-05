@@ -21,6 +21,8 @@ def _usuario(request: Request, solo_admin: bool = False) -> dict:
     from rentabilidad import db as _db
     h = request.headers.get("authorization") or ""
     token = h[7:].strip() if h.lower().startswith("bearer ") else ""
+    if not token:   # distinto de «sesión vencida»: acá el navegador no mandó (o mandó mal) el Authorization, y la pantalla lo dice
+        raise HTTPException(status_code=401, detail="Falta la sesión: la solicitud no trajo el encabezado «Authorization: Bearer …».")
     try:
         u = UE.exigir_admin(_db.sesion, token) if solo_admin else UE.usuario_de_token(_db.sesion, token)
     except UE.CredencialesInvalidas as ex:

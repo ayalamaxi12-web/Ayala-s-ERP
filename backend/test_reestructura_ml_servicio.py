@@ -284,9 +284,12 @@ def test_admin_con_sesion_valida_lee_el_estado_y_sin_sesion_recibe_sesion_vencid
     solo_bearer = {"Authorization": h("maxx")["Authorization"]}                       # el GET no exige X-ERP-Key: alcanza con la sesión, igual que /auth/yo
     assert c.get("/reestructura-ml/estado", headers=solo_bearer).status_code == 200
     esperado = c.get("/auth/yo")                                                       # sin sesión: el mismo rechazo que el resto del ERP
-    for hdr in ({}, {"Authorization": "Bearer "}, {"Authorization": "Bearer basura.firma"}, {"Authorization": "Basic abc"}):
+    for hdr in ({"Authorization": "Bearer basura.firma"}, {"Authorization": "Bearer a.b"}):    # token que llegó pero no vale = sesión vencida (igual que /auth/yo)
         r = c.get("/reestructura-ml/estado", headers=hdr)
-        assert r.status_code == 401 and r.json()["detail"] == "La sesión venció: ingresá de nuevo." and esperado.status_code == 401 and esperado.json() == r.json()
+        assert r.status_code == 401 and r.json()["detail"] == "La sesión venció: ingresá de nuevo." and c.get("/auth/yo", headers=hdr).json() == r.json()
+    for hdr in ({}, {"Authorization": "Bearer "}, {"Authorization": "Basic abc"}):             # no llegó el Bearer: el mensaje lo dice (así se distingue en la pestaña Red)
+        r = c.get("/reestructura-ml/estado", headers=hdr)
+        assert r.status_code == 401 and r.json()["detail"].startswith("Falta la sesión") and esperado.status_code == 401
     assert c.get("/auth/yo", headers=solo_bearer).json()["usuario"] == "maxx"          # y el token que /auth/yo acepta es el que acepta el panel
 
 
