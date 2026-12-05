@@ -284,9 +284,12 @@ def test_admin_con_sesion_valida_lee_el_estado_y_sin_sesion_recibe_sesion_vencid
     solo_bearer = {"Authorization": h("maxx")["Authorization"]}                       # el GET no exige X-ERP-Key: alcanza con la sesión, igual que /auth/yo
     assert c.get("/reestructura-ml/estado", headers=solo_bearer).status_code == 200
     esperado = c.get("/auth/yo")                                                       # sin sesión: el mismo rechazo que el resto del ERP
-    for hdr in ({}, {"Authorization": "Bearer "}, {"Authorization": "Bearer basura.firma"}, {"Authorization": "Basic abc"}):
+    for hdr in ({"Authorization": "Bearer basura.firma"}, {"Authorization": "Bearer a.b"}):    # token que llegó pero no vale = sesión vencida (igual que /auth/yo)
         r = c.get("/reestructura-ml/estado", headers=hdr)
-        assert r.status_code == 401 and r.json()["detail"] == "La sesión venció: ingresá de nuevo." and esperado.status_code == 401 and esperado.json() == r.json()
+        assert r.status_code == 401 and r.json()["detail"] == "La sesión venció: ingresá de nuevo." and c.get("/auth/yo", headers=hdr).json() == r.json()
+    for hdr in ({}, {"Authorization": "Bearer "}, {"Authorization": "Basic abc"}):             # no llegó el Bearer: el mensaje lo dice (así se distingue en la pestaña Red)
+        r = c.get("/reestructura-ml/estado", headers=hdr)
+        assert r.status_code == 401 and r.json()["detail"].startswith("Falta la sesión") and esperado.status_code == 401
     assert c.get("/auth/yo", headers=solo_bearer).json()["usuario"] == "maxx"          # y el token que /auth/yo acepta es el que acepta el panel
 
 
@@ -297,3 +300,82 @@ def test_el_panel_manda_la_sesion_con_el_fetch_global_como_las_otras_pantallas()
     f = src[i:src.index("\n", i)]
     assert "await fetch(" in f and "Authorization" not in f and "X-ERP-Key" not in f          # el Bearer y la clave los agregan los wrappers globales de fetch (igual que authLlamar)
     assert "const _f=window.fetch.bind(window);window.fetch=function(input,init){try{if(SESION&&SESION.token)" in src
+
+
+# ── ERP abierto (producción hoy: /auth/estado → login_requerido false, sin usuarios, el front no manda Authorization) ──
+@pytest.fixture
+def abierto(sf, monkeypatch):
+    monkeypatch.setenv("ERP_SESSION_SECRET", "secreto-de-prueba")
+    monkeypatch.setenv("ERP_API_KEY", "k-prueba")
+    monkeypatch.delenv("ERP_ADMIN_USER", raising=False)
+    monkeypatch.delenv("ERP_ADMIN_PASSWORD", raising=False)
+    monkeypatch.setattr(rdb, "sesion", sf)
+    lanzadas = []
+    monkeypatch.setattr(S, "lanzar", lambda cid, **kw: lanzadas.append(cid))
+    return TestClient(main.app), lanzadas
+
+
+HEADERS_PRODUCCION = {"X-Erp-Key": "k-prueba", "Content-Type": "application/json"}     # lo que muestra la pestaña Red: clave y content-type, SIN Authorization
+
+
+def test_erp_abierto_se_puede_leer_iniciar_reanudar_y_cancelar_solo_con_x_erp_key_y_queda_sin_login(abierto):
+    c, lanzadas = abierto
+    assert c.get("/auth/estado").json() == {"login_requerido": False}
+    assert c.get("/auth/yo").status_code == 401                                          # como en producción: /auth/yo no tiene a quién identificar
+    r = c.get("/reestructura-ml/estado", headers=HEADERS_PRODUCCION)                     # esto devolvía 401 «La sesión venció» (el bug de producción)
+    assert r.status_code == 200 and r.json() == {"corrida": None}
+    assert c.post("/reestructura-ml/extraccion/iniciar", headers={"Content-Type": "application/json"}, json={}).status_code == 401   # los POST siguen exigiendo X-ERP-Key
+    r = c.post("/reestructura-ml/extraccion/iniciar", headers=HEADERS_PRODUCCION, json={})
+    assert r.status_code == 200 and lanzadas == [r.json()["corrida"]]
+    e = c.get("/reestructura-ml/estado", headers=HEADERS_PRODUCCION).json()["corrida"]
+    assert e["estado"] == "en_curso" and e["iniciado_por"] == "sin login"               # en el historial: «sin login»
+    assert c.post("/reestructura-ml/extraccion/iniciar", headers=HEADERS_PRODUCCION, json={}).status_code == 409
+    assert c.post("/reestructura-ml/extraccion/cancelar", headers=HEADERS_PRODUCCION).json() == {"ok": True}
+    assert c.post("/reestructura-ml/extraccion/reanudar", headers=HEADERS_PRODUCCION).status_code == 404     # cancelada: no hay nada que reanudar
+
+
+def _cant_corridas(c):
+    return 0 if c.get("/reestructura-ml/estado").json()["corrida"] is None else 1
+
+
+def test_con_usuarios_sin_authorization_dice_falta_la_sesion_y_con_token_malo_sesion_vencida(cliente):
+    c, h, _ = cliente
+    sin = {k: v for k, v in h("natalia").items() if k != "Authorization"}
+    r = c.get("/reestructura-ml/estado", headers=sin)
+    assert r.status_code == 401 and r.json()["detail"].startswith("Falta la sesión")
+    r = c.get("/reestructura-ml/estado", headers={**sin, "Authorization": "Bearer x.y"})
+    assert r.status_code == 401 and r.json()["detail"] == "La sesión venció: ingresá de nuevo."
+
+
+def test_el_panel_espera_creciente_y_no_reintenta_un_401_mas_de_una_vez():
+    import os
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "index.html"), encoding="utf-8").read()
+    assert "const RML_ESPERAS=[3000,6000,12000,30000]" in src
+    i = src.index("async function rmlRefrescar")
+    f = src[i:src.index("async function rmlAccion")]
+    assert "e.status===401&&++RML.n401>1" in f and "RML_ESPERAS[Math.min(RML.fallos-1" in f and "classList.contains('active'))return" in f
+
+
+def test_en_cuanto_hay_usuarios_las_acciones_vuelven_a_requerir_admin_con_sesion(abierto, sf):
+    c, lanzadas = abierto
+    assert c.post("/reestructura-ml/extraccion/cancelar", headers=HEADERS_PRODUCCION).status_code == 200      # modo abierto
+    UE.crear(sf, "maxx", "Maxx", "ClaveSegura99", [], rol="admin")
+    UE.crear(sf, "natalia", "Natalia", "ClaveSegura99", ["reestructura-ml"])
+    assert c.get("/auth/estado").json() == {"login_requerido": True}
+    for ruta in ("iniciar", "reanudar", "cancelar"):                                                          # solo X-ERP-Key ya no alcanza
+        r = c.post(f"/reestructura-ml/extraccion/{ruta}", headers=HEADERS_PRODUCCION, json={})
+        assert r.status_code == 401 and r.json()["detail"].startswith("Falta la sesión"), ruta
+    assert c.get("/reestructura-ml/estado", headers=HEADERS_PRODUCCION).status_code == 401
+    tok = lambda u: {**HEADERS_PRODUCCION, "Authorization": "Bearer " + UE.login(sf, u, "ClaveSegura99")["token"]}  # noqa: E731
+    assert c.post("/reestructura-ml/extraccion/iniciar", headers=tok("natalia"), json={}).status_code == 403   # usuario común: no
+    r = c.post("/reestructura-ml/extraccion/iniciar", headers=tok("maxx"), json={})
+    assert r.status_code == 200 and c.get("/reestructura-ml/estado", headers=tok("maxx")).json()["corrida"]["iniciado_por"] == "maxx"
+
+
+def test_el_panel_muestra_los_botones_sin_sesion_y_con_admin_pero_no_con_usuario_comun():
+    import os, subprocess
+    from scripts.paridad_margenes import extraer_funcion
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "index.html"), encoding="utf-8").read()
+    js = "let SESION=null;" + extraer_funcion(src, "rmlEsAdmin") + """
+const r=[rmlEsAdmin()];SESION={usuario:{rol:'admin'}};r.push(rmlEsAdmin());SESION={usuario:{rol:'usuario'}};r.push(rmlEsAdmin());console.log(JSON.stringify(r));"""
+    assert subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout.strip() == "[true,true,false]"
