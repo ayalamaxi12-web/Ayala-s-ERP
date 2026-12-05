@@ -4,7 +4,7 @@ o exponen credenciales.
 Qué protege (ver `requiere_clave`):
   - todo POST / PUT / PATCH / DELETE (escrituras a ML, Ecom, Sheets, la base y
     los jobs que gastan recursos);
-  - `GET /ml/token` (devuelve el token OAuth vivo de ML) y `GET /ml/auth/estado` (estado de las credenciales de ML);
+  - `GET /ml/token` (devuelve el token OAuth vivo de ML), `GET /ml/auth/estado` (estado de las credenciales de ML) y `GET /ml/auth/token-lectura` (access token vigente para lectura);
   - `GET /ml-proxy` (lecturas con el token del servidor);
   - `GET /competencia/analisis` (datos de competencia: precios de rivales, no son públicos);
   - `GET /competencia/publicaciones-propias` (usa el token de nuestras cuentas de ML);
@@ -31,7 +31,7 @@ import os
 
 HEADER_CLAVE = "x-erp-key"
 
-_RUTAS_GET_PROTEGIDAS = ("/ml/token", "/ml/auth/estado", "/ml-proxy", "/competencia/analisis", "/competencia/publicaciones-propias", "/competencia/precio-ml", "/campanas/calendario", "/proyeccion-2027/dashboard", "/proyeccion-2027/versiones", "/proyeccion-2027/transito", "/fravega/catalogo", "/cyber/input/csv", "/cyber/input/reglas", "/cyber/input/descartadas", "/cyber/precios/otra-cuenta", "/cyber/monitoreo/dia", "/tactica/pedidos/explorar", "/tactica/pedidos/valores", "/tactica/pendientes/mail", "/tactica/pendientes/historial")
+_RUTAS_GET_PROTEGIDAS = ("/ml/token", "/ml/auth/estado", "/ml/auth/token-lectura", "/ml-proxy", "/competencia/analisis", "/competencia/publicaciones-propias", "/competencia/precio-ml", "/campanas/calendario", "/proyeccion-2027/dashboard", "/proyeccion-2027/versiones", "/proyeccion-2027/transito", "/fravega/catalogo", "/cyber/input/csv", "/cyber/input/reglas", "/cyber/input/descartadas", "/cyber/precios/otra-cuenta", "/cyber/monitoreo/dia", "/tactica/pedidos/explorar", "/tactica/pedidos/valores", "/tactica/pendientes/mail", "/tactica/pendientes/historial")
 RUTA_PICKING = "/picking/"
 RUTAS_SESION = ("/auth/login", "/auth/cambiar-clave", "/auth/usuarios")      # usuarios y accesos: se autentican con su propia sesión (Authorization: Bearer), no con X-ERP-Key. `/auth/check` (verifica la clave compartida) NO está acá
 _METODOS_ESCRITURA = ("POST", "PUT", "PATCH", "DELETE")

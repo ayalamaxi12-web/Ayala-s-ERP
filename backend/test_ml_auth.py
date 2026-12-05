@@ -229,3 +229,50 @@ def test_login_redirige_a_ml(cliente, monkeypatch):
     r = cliente.get("/ml/auth/login", follow_redirects=False)
     assert r.status_code in (302, 307)
     assert r.headers["location"].startswith("https://auth.mercadolibre.com.ar/authorization?") and "client_id=app123" in r.headers["location"]
+
+
+# ── GET /ml/auth/token-lectura (solo lectura, con clave) ──
+
+def test_token_lectura_exige_clave_y_valida_la_cuenta(base, ml, cliente, monkeypatch):
+    monkeypatch.setenv("ERP_API_KEY", "k-prueba")
+    assert cliente.get("/ml/auth/token-lectura?cuenta=IT").status_code == 401
+    h = {"X-ERP-Key": "k-prueba"}
+    assert cliente.get("/ml/auth/token-lectura?cuenta=XX", headers=h).status_code == 400
+    assert cliente.get("/ml/auth/token-lectura", headers=h).status_code == 422
+
+
+def test_token_lectura_devuelve_solo_el_access_token_y_los_segundos(base, ml, cliente, monkeypatch):
+    monkeypatch.setenv("ERP_API_KEY", "k-prueba")
+    r = cliente.get("/ml/auth/token-lectura?cuenta=it", headers={"X-ERP-Key": "k-prueba"})
+    j = r.json()
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+    assert set(j) == {"cuenta", "seller_id", "access_token", "expira_en_seg"} and j["cuenta"] == "IT" and j["seller_id"] == IT
+    assert j["access_token"] == "acceso-IT-1" and 21000 < j["expira_en_seg"] <= 21600
+    assert "refresh" not in r.text and "semilla" not in r.text            # el refresh token nunca sale
+    assert len(ml["llamadas"]) == 1                                       # una sola llamada a ML (la renovación inicial)
+    ml_auth.token_lectura("IT")
+    assert len(ml["llamadas"]) == 1                                       # con tiempo de sobra no vuelve a renovar
+
+
+def test_token_lectura_renueva_si_quedan_menos_de_10_minutos(base, ml):
+    assert ml_auth.token_lectura("IT")[0] == "acceso-IT-1"
+    with base() as db:
+        db.get(MlTokenCuenta, "IT").expira_en = int(time.time()) + 100    # le quedan ~7 min reales (la fila guarda el vencimiento menos 5 min de margen)
+    _borrar_cache()
+    tok, seg = ml_auth.token_lectura("IT")
+    assert tok == "acceso-IT-2" and seg > 21000
+    assert ml["llamadas"][1]["refresh_token"] == "refresh-IT-1"            # usó el refresh guardado en la base (lógica del ERP)
+    assert _fila(base, "IT").refresh_token == "refresh-IT-2"
+
+
+def test_token_lectura_no_gasta_el_refresh_si_otro_proceso_ya_renovo(base, ml):
+    ml_auth.token_lectura("IT")
+    _borrar_cache()
+    assert ml_auth.token_lectura("IT")[0] == "acceso-IT-1" and len(ml["llamadas"]) == 1
+
+
+def test_token_lectura_sin_access_vigente_da_503_sin_secretos(base, ml, cliente, monkeypatch):
+    monkeypatch.setenv("ERP_API_KEY", "k-prueba")
+    ml["validos"].clear()
+    r = cliente.get("/ml/auth/token-lectura?cuenta=MT", headers={"X-ERP-Key": "k-prueba"})
+    assert r.status_code == 503 and "reautorizar" in r.json()["detail"] and "semilla" not in r.text

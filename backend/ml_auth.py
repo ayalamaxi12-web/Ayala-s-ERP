@@ -86,8 +86,9 @@ def _tabla_ausente(e) -> bool:
     return 'no such table' in msg or ('ml_token_cuenta' in msg and 'does not exist' in msg)
 
 
-def _renovar_compartido(cuenta: str):
+def _renovar_compartido(cuenta: str, extra_seg: float = 0):
     """Renueva (o reutiliza) el access token de la cuenta con la fila bloqueada. Devuelve (token, vence) o None si ML rechazó.
+    `extra_seg`: el access token guardado se reutiliza solo si le queda más de eso (además del margen habitual); 0 = el comportamiento de siempre.
     Levanta `_SinBase` si no hay base utilizable."""
     from sqlalchemy import select, text
     from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -111,7 +112,7 @@ def _renovar_compartido(cuenta: str):
                     pass  # otro proceso la sembró en este instante
                 fila = db.execute(consulta).scalar_one()
             ahora = time.time()
-            if fila.access_token and fila.expira_en > ahora:
+            if fila.access_token and fila.expira_en > ahora + extra_seg:
                 return fila.access_token, float(fila.expira_en)  # otro proceso ya renovó (o reautorizaron): no se gasta el refresh token
             if fila.ultimo_error and ahora - fila.error_en < REINTENTO_ERROR_SEG:
                 return None
@@ -169,6 +170,31 @@ def _token(cuenta: str) -> str:
     except Exception as e:
         print(f"[ml_auth] {cuenta}: error al renovar ({type(e).__name__})")
     return cache['token']
+
+
+MINIMO_LECTURA_SEG = 600    # `token_lectura`: si al access token le quedan menos de 10 min se renueva antes de devolverlo
+
+
+def token_lectura(cuenta: str, minimo_seg: float = MINIMO_LECTURA_SEG):
+    """Access token vigente de la cuenta y cuántos segundos le quedan, para quien necesita leer con él un rato largo (`GET /ml/auth/token-lectura`).
+    Si le quedan menos de `minimo_seg` lo renueva con la misma lógica de siempre (fila compartida bloqueada, sin gastar el refresh token si otro proceso ya renovó).
+    NUNCA devuelve ni imprime el refresh token. Devuelve (access_token, segundos_restantes) o None si no hay un access token vigente."""
+    cache = _CACHES[cuenta]
+    ahora = time.time()
+    if cache['token'] and cache['expiry'] + MARGEN_SEG - ahora >= minimo_seg:
+        return cache['token'], int(cache['expiry'] + MARGEN_SEG - ahora)
+    try:
+        try:
+            r = _renovar_compartido(cuenta, extra_seg=minimo_seg - MARGEN_SEG)
+        except _SinBase as e:
+            print(f"[ml_auth] {cuenta}: base compartida no disponible, uso memoria ({e})")
+            r = _renovar_en_memoria(cuenta)
+        if r:
+            cache['token'], cache['expiry'] = r
+    except Exception as e:
+        print(f"[ml_auth] {cuenta}: error al renovar ({type(e).__name__})")
+    restante = int(cache['expiry'] + MARGEN_SEG - time.time()) if cache['token'] else 0
+    return (cache['token'], restante) if restante > 0 else None
 
 
 def get_ml_token():

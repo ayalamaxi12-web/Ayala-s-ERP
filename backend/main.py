@@ -400,6 +400,18 @@ async def ml_auth_estado():
     """Estado de las dos cuentas (protegido con X-ERP-Key; sin tokens): si hay fila en la base, cuándo vence el access token, última renovación y último rechazo de ML."""
     return {"cuentas": await run_in_threadpool(ml_auth.estado)}
 
+@app.get("/ml/auth/token-lectura")
+async def ml_auth_token_lectura(cuenta: str):
+    """Solo lectura, para procesos que leen de ML un rato largo (protegido con X-ERP-Key, igual que /ml/auth/estado): el access token vigente de la cuenta (IT | MT) y cuántos segundos le
+    quedan; si le quedan menos de 10 minutos lo renueva antes con la lógica del ERP. NUNCA devuelve ni registra el refresh token."""
+    c = (cuenta or "").upper()
+    if c not in ml_auth.SELLERS:
+        raise HTTPException(status_code=400, detail="cuenta debe ser IT o MT")
+    r = await run_in_threadpool(ml_auth.token_lectura, c)
+    if r is None:
+        raise HTTPException(status_code=503, detail=f"No hay un access token vigente para {c}: revisar /ml/auth/estado (puede requerir reautorizar).")
+    return JSONResponse({"cuenta": c, "seller_id": ml_auth.SELLERS[c], "access_token": r[0], "expira_en_seg": r[1]}, headers={"Cache-Control": "no-store"})
+
 @app.post("/ml/exchange")
 async def ml_exchange(request: Request):
     """Canjea el `code` de autorización de ML y guarda el par de tokens en la base (fila de la cuenta dueña del token, según el `user_id` que devuelve ML).
