@@ -2923,7 +2923,7 @@ async function rmlEntrar(){clearTimeout(RML.timer);await rmlRefrescar();}
 async function rmlRefrescar(){
   const pg=qs('page-reestructura-ml');if(!pg||!pg.classList.contains('active'))return;
   try{
-    const c=(await rmlLlamar('/estado')).corrida;RML.corrida=c;
+    const c=(await rmlLlamar('/estado')).corrida;RML.corrida=c;RML.fallo=false;
     const ES={en_curso:'En curso',completa:'Completa',error:'Error',cancelada:'Cancelada'};
     if(!c){qs('rml-estado').textContent='Todavía no se hizo ninguna extracción.';qs('rml-barra').style.width='0';qs('rml-detalle').textContent='';qs('rml-fallos').textContent='';}
     else{
@@ -2936,8 +2936,8 @@ async function rmlRefrescar(){
     }
     const adm=rmlEsAdmin(),run=c&&c.estado==='en_curso';
     qs('rml-acciones').style.display=adm?'flex':'none';qs('rml-iniciar').disabled=!!run;qs('rml-reanudar').disabled=!(c&&(c.estado==='error'||run));
-  }catch(e){qs('rml-estado').textContent='No se pudo leer el estado: '+e.message;}
-  clearTimeout(RML.timer);RML.timer=setTimeout(rmlRefrescar,(RML.corrida&&RML.corrida.estado==='en_curso')?4000:15000);
+  }catch(e){qs('rml-estado').textContent='No se pudo leer el estado: '+e.message;RML.fallo=true;}
+  clearTimeout(RML.timer);RML.timer=setTimeout(rmlRefrescar,RML.fallo?3000:(RML.corrida&&RML.corrida.estado==='en_curso')?4000:15000);   // tras un error (ej. sesión todavía no abierta) reintenta enseguida: no queda el cartel 15 s
 }
 async function rmlAccion(a){try{await rmlLlamar('/extraccion/'+a,'POST');toast(a==='iniciar'?'Extracción iniciada':'Extracción reanudada');}catch(e){toast(e.message,'error');}rmlRefrescar();}
 
