@@ -8509,6 +8509,7 @@ function onCmpDimChange(){
 function applyFilters(inst){
   inst=inst||'hist';const ids=_dashIds(inst);
   if(inst==='hist'){
+    SELPER=selPerDeCampos(SELPER,{desde:qs(ids.desde).value,hasta:qs(ids.hasta).value,desde2:qs('f-desde2').value,hasta2:qs('f-hasta2').value});   // lo escrito a mano también se sombrea
     activeFilters={desde:qs(ids.desde).value,hasta:qs(ids.hasta).value,desde2:qs('f-desde2').value,hasta2:qs('f-hasta2').value,canal:getMSValues(ids.canal),categoria:getMSValues(ids.categoria),pm:getMSValues(ids.pm),aging:DASH_SEG.hist.aging,resultado:DASH_SEG.hist.res,sistema:DASH_SEG.hist.sis,sku:qs(ids.sku).value.trim().toLowerCase()};
   }else{
     vivoFilters={desde:qs(ids.desde).value,hasta:qs(ids.hasta).value,canal:getMSValues(ids.canal),categoria:getMSValues(ids.categoria),pm:getMSValues(ids.pm),aging:DASH_SEG.vivo.aging,resultado:DASH_SEG.vivo.res,sku:qs(ids.sku).value.trim().toLowerCase()};
@@ -8522,7 +8523,7 @@ function resetFilters(inst){
   [ids.desde,ids.hasta,ids.sku].forEach(id=>{const el=qs(id);if(el)el.value='';});
   [ids.canal,ids.categoria,ids.pm].forEach(id=>clearMS(id));
   DASH_SEG[inst]={aging:'todos',res:'todos',sis:'todos'};dashSegPintar(inst);
-  if(inst==='hist'){qs('f-desde2').value='';qs('f-hasta2').value='';activeFilters={};}
+  if(inst==='hist'){qs('f-desde2').value='';qs('f-hasta2').value='';activeFilters={};SELPER=selPerNuevo();}
   else{const dsel=qs('cmp-dim-vivo');if(dsel)dsel.value='';onCmpDimChange();vivoFilters={};vivoCompare={};}
   renderDashboard(inst);
 }
@@ -8567,6 +8568,7 @@ function getFiltered(inst){
     return out;
   }
   let data1=base(data);
+  const dataGraf=inst==='hist'?base(data):null;   // «Facturación por Día»: todos los filtros MENOS Desde/Hasta/Desde 2/Hasta 2 (así se ve todo el período y se puede elegir otra fecha)
   if(f.desde)data1=data1.filter(d=>d.fechaStr>=f.desde);
   if(f.hasta)data1=data1.filter(d=>d.fechaStr<=f.hasta);
   let data2=null;
@@ -8591,7 +8593,7 @@ function getFiltered(inst){
     if(f.desde){data1=data1.filter(d=>d.fechaStr>=f.desde);if(data2)data2=data2.filter(d=>d.fechaStr>=f.desde);}
     if(f.hasta){data1=data1.filter(d=>d.fechaStr<=f.hasta);if(data2)data2=data2.filter(d=>d.fechaStr<=f.hasta);}
   }
-  return{data1,data2};
+  return{data1,data2,dataGraf};
 }
 
 // Predicción de SKU en el filtro de "Ventas & Rentabilidad" -- pedido de
@@ -8719,9 +8721,51 @@ function buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,ren
   return html;
 }
 
+// ══ «Facturación por Día» clickeable: elige el Período 1 / Período 2 con clicks en el gráfico. La lógica de selección es PURA (sin DOM ni Date: los días viajan como texto
+// AAAA-MM-DD tomado del propio eje, así «2/11» nunca se corre a 1/11 por la zona horaria). Los clicks solo cargan los campos Desde/Hasta (Período 1) o Desde 2/Hasta 2 (Período 2) y
+// llaman a applyFilters(): no hay otra vía de cálculo. p1/p2 = {d,h} ('' = abierto); act = período activo (1|2); pend = primer click esperando el segundo; prev = lo que había antes de ese click.
+function selPerNuevo(){return{act:1,pend:null,prev:null,p1:null,p2:null};}
+function selPerClick(s,dia){
+  const k='p'+s.act,n=Object.assign({},s);
+  if(!s.pend){n.prev=s[k];n.pend=dia;n[k]={d:dia,h:dia};return n;}          // 1.er click = ese día (ya se aplica) y queda esperando la fecha final
+  const a=s.pend<=dia?s.pend:dia,b=s.pend<=dia?dia:s.pend;                  // 2.º click = rango, ordenado aunque se haya clickeado al revés (mismo día = ese día solo)
+  n[k]={d:a,h:b};n.pend=null;n.prev=null;
+  if(s.act===1)n.act=2;                                                      // al completar el Período 1 pasa solo al 2; al completar el 2 no cambia
+  return n;
+}
+function selPerEsc(s){if(!s.pend)return s;const n=Object.assign({},s);n['p'+s.act]=s.prev;n.pend=null;n.prev=null;return n;}
+function selPerActivar(s,act){const n=selPerEsc(s);n.act=act;return n;}
+function selPerCampos(s){const a=s.p1||{},b=s.p2||{};return{desde:a.d||'',hasta:a.h||'',desde2:b.d||'',hasta2:b.h||''};}
+function selPerDeCampos(s,c){   // lo que el usuario escribió a mano manda: si no coincide con la selección, se reemplaza (y se cancela un click pendiente)
+  const x=selPerCampos(s);
+  if(x.desde===c.desde&&x.hasta===c.hasta&&x.desde2===c.desde2&&x.hasta2===c.hasta2)return s;
+  return{act:s.act,pend:null,prev:null,p1:(c.desde||c.hasta)?{d:c.desde,h:c.hasta}:null,p2:(c.desde2||c.hasta2)?{d:c.desde2,h:c.hasta2}:null};
+}
+function selPerLimpiar(){return selPerNuevo();}
+function selPerBanda(p,dias){   // índices [i0,i1] de los días del eje cubiertos por el período (extremos abiertos = hasta el borde); null si no cae ningún día
+  if(!p||!dias.length)return null;let i0=-1,i1=-1;
+  for(let i=0;i<dias.length;i++){if((!p.d||dias[i]>=p.d)&&(!p.h||dias[i]<=p.h)){if(i0<0)i0=i;i1=i;}}
+  return i0<0?null:[i0,i1];
+}
+let SELPER=selPerNuevo(),SELPER_DIAS=[];
+function selPerAplicar(){const c=selPerCampos(SELPER);qs('f-desde').value=c.desde;qs('f-hasta').value=c.hasta;qs('f-desde2').value=c.desde2;qs('f-hasta2').value=c.hasta2;applyFilters('hist');}
+function dashGrafClick(i){const dia=SELPER_DIAS[i];if(!dia)return;SELPER=selPerClick(SELPER,dia);setTimeout(selPerAplicar,0);}   // diferido: applyFilters destruye y recrea el gráfico, y no puede hacerse dentro de su propio evento
+function dashGrafPeriodo(n){SELPER=selPerActivar(SELPER,n);selPerAplicar();}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&SELPER.pend){SELPER=selPerEsc(SELPER);selPerAplicar();}});
+const SELPER_PLUGIN={id:'selPer',beforeDatasetsDraw(ch){
+  const x=ch.scales.x,a=ch.chartArea,n=SELPER_DIAS.length;if(!x||!n)return;const ctx=ch.ctx,paso=n>1?(x.getPixelForValue(1)-x.getPixelForValue(0)):a.width;
+  [[SELPER.p1,GRAF.c1],[SELPER.p2,GRAF.c5]].forEach(([p,col])=>{const b=selPerBanda(p,SELPER_DIAS);if(!b)return;const x0=x.getPixelForValue(b[0])-paso/2,x1=x.getPixelForValue(b[1])+paso/2;ctx.save();ctx.fillStyle=col+'30';ctx.fillRect(Math.max(a.left,x0),a.top,Math.min(a.right,x1)-Math.max(a.left,x0),a.height);ctx.restore();});
+  if(SELPER.pend){const i=SELPER_DIAS.indexOf(SELPER.pend);if(i>=0){ctx.save();ctx.strokeStyle=SELPER.act===1?GRAF.c1:GRAF.c5;ctx.lineWidth=2;ctx.setLineDash([4,3]);const px=x.getPixelForValue(i);ctx.beginPath();ctx.moveTo(px,a.top);ctx.lineTo(px,a.bottom);ctx.stroke();ctx.restore();}}
+}};
+function dashGrafChips(){
+  const f=s=>{const d=x=>{if(!x)return '';const[,m,dd]=x.split('-');return+dd+'/'+ +m;};return s?(s.d===s.h?d(s.d):(d(s.d)||'…')+' → '+(d(s.h)||'…')):'';};
+  const chip=(n,col,p)=>`<button type="button" class="btn-xs" onclick="dashGrafPeriodo(${n})" aria-pressed="${SELPER.act===n}" style="border-radius:var(--r-chip);border:2px solid ${col};${SELPER.act===n?`background:${col}30;`:'background:transparent;'}font-weight:${SELPER.act===n?700:500};cursor:pointer"><span style="color:${col}">●</span> Período ${n}${p?' · '+f(p):''}</button>`;
+  return `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">${chip(1,GRAF.c1,SELPER.p1)}${chip(2,GRAF.c5,SELPER.p2)}${SELPER.pend?'<span style="font-size:11px;font-weight:600">Elegí la fecha final <span style="font-weight:400;color:var(--text3)">(Esc cancela)</span></span>':'<span style="font-size:11px;color:var(--text3)">Clickeá un día (o dos, para un rango) en el gráfico</span>'}</div>`;
+}
+
 function renderDashboard(inst){
   inst=inst||'hist';
-  const{data1,data2}=getFiltered(inst);const data=data1;
+  const{data1,data2,dataGraf}=getFiltered(inst);const data=data1;
   const ids=_dashIds(inst);const charts=_dashCharts(inst);
   const pg=qs(ids.pg);
   if(!data.length){pg.innerHTML=`<div class="loading-block"><span>${inst==='vivo'?'Sin datos -- corré una consulta en la barra de arriba':'Sin datos para los filtros seleccionados'}</span></div>`;return;}
@@ -8752,7 +8796,10 @@ function renderDashboard(inst){
   const topCats=Object.entries(byCatCombinado).filter(([k])=>k!=='Sin categoría').sort((a,b)=>b[1]-a[1]).slice(0,10).map(([cat])=>[cat,byCat1[cat]||0]);
   const byDay1={};data.forEach(d=>{if(d.fechaStr)byDay1[d.fechaStr]=(byDay1[d.fechaStr]||0)+d.precioFinal;});
   const byDay2={};if(data2)data2.forEach(d=>{if(d.fechaStr)byDay2[d.fechaStr]=(byDay2[d.fechaStr]||0)+d.precioFinal;});
-  const chartDays=[...new Set([...Object.keys(byDay1),...Object.keys(byDay2)])].sort();
+  // hist: un solo eje con TODO el rango disponible (sin filtros de fecha) y los períodos sombreados; vivo: igual que antes (dos series por valor comparado).
+  const byDayG={};if(inst==='hist')dataGraf.forEach(d=>{if(d.fechaStr)byDayG[d.fechaStr]=(byDayG[d.fechaStr]||0)+d.precioFinal;});
+  const chartDays=inst==='hist'?Object.keys(byDayG).sort():[...new Set([...Object.keys(byDay1),...Object.keys(byDay2)])].sort();
+  if(inst==='hist')SELPER_DIAS=chartDays;
   const fmtDay=str=>{const[y,m,d]=str.split('-');return`${+d}/${+m}`;};
   const delta=(v1,v2)=>{if(!useComparison||!k2||!v2)return'';const pct=(v1-v2)/Math.abs(v2)*100;const up=pct>=0;return`<div style="font-size:9px;color:${up?'var(--green)':'var(--red)'};margin-top:3px;font-family:'DM Mono',monospace">${up?'↑':'↓'} ${Math.abs(pct).toFixed(1)}%</div>`;};
   let crossSection='';
@@ -8804,15 +8851,16 @@ function renderDashboard(inst){
       </div>
       <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;gap:8px;align-items:center"><button class="btn primary" onclick="pedirAnalisis('${inst}')" id="${btnAnalisisId}" style="font-size:11px">✦ Analizar con IA</button><span style="font-size:9px;color:var(--text3);font-family:'DM Mono',monospace">${compareNote}</span></div><div id="${aiAnalisisId}" style="margin-top:10px"></div></div>`;
     })()}
-    <div><div class="section-hdr">Evolución Diaria</div><div class="chart-card"><h3>Facturación por Día</h3><p>${useComparison?`<span style="color:var(--accent2)">●</span> ${label1} &nbsp; <span style="color:var(--accent3)">●</span> ${label2}`:`${Object.keys(byDay1).length} días con ventas`}</p><div style="position:relative;height:240px"><canvas id="${ids.diario}"></canvas></div></div></div>
+    <div><div class="section-hdr">Evolución Diaria</div><div class="chart-card"><h3>Facturación por Día</h3>${inst==='hist'?dashGrafChips()+`<p>${chartDays.length} días con ventas · el gráfico muestra todo el período</p>`:`<p>${useComparison?`<span style="color:var(--accent2)">●</span> ${label1} &nbsp; <span style="color:var(--accent3)">●</span> ${label2}`:`${Object.keys(byDay1).length} días con ventas`}</p>`}<div style="position:relative;height:240px"><canvas id="${ids.diario}"></canvas></div></div></div>
     <div class="charts-2"><div class="chart-card"><h3>Por Canal</h3><p>Precio Final en $</p><div style="position:relative;height:220px"><canvas id="${ids.canalChart}"></canvas></div></div><div class="chart-card"><h3>Mix de Canales</h3><p>Distribución %</p><div style="height:220px;display:flex;align-items:center;justify-content:center"><canvas id="${ids.donut}"></canvas></div></div></div>
     ${crossSection}
     ${buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,rentMap2,inst)}
   `;
-  const ds=[{label:label1,data:chartDays.map(d=>byDay1[d]??null),borderColor:GRAF.c1,backgroundColor:GRAF.c1+'15',borderWidth:2,pointRadius:3,tension:0.1,fill:!useComparison,spanGaps:false}];
-  if(useComparison)ds.push({label:label2,data:chartDays.map(d=>byDay2[d]??null),borderColor:GRAF.c5,backgroundColor:GRAF.c5+'15',borderWidth:2,pointRadius:3,tension:0.1,fill:false,spanGaps:false});
+  const ds=inst==='hist'?[{label:'Facturación',data:chartDays.map(d=>byDayG[d]??null),borderColor:GRAF.c1,backgroundColor:GRAF.c1+'15',borderWidth:2,pointRadius:3,pointHoverRadius:5,hitRadius:10,tension:0.1,fill:true,spanGaps:false}]:[{label:label1,data:chartDays.map(d=>byDay1[d]??null),borderColor:GRAF.c1,backgroundColor:GRAF.c1+'15',borderWidth:2,pointRadius:3,tension:0.1,fill:!useComparison,spanGaps:false}];
+  if(useComparison&&inst!=='hist')ds.push({label:label2,data:chartDays.map(d=>byDay2[d]??null),borderColor:GRAF.c5,backgroundColor:GRAF.c5+'15',borderWidth:2,pointRadius:3,tension:0.1,fill:false,spanGaps:false});
   const chartOpts={responsive:true,maintainAspectRatio:false,plugins:{legend:{display:useComparison,labels:{color:GRAF.texto,font:{family:GRAF.fuente,size:10},boxWidth:10}},tooltip:{callbacks:{title:ctx=>{const i=ctx[0].dataIndex;const[y,m,d]=chartDays[i].split('-');return`${+d}/${+m}/${y}`;},label:ctx=>ctx.raw!=null?` ${ctx.dataset.label}: ${fmt$(ctx.raw)}`:null}}},scales:{x:{grid:{color:GRAF.grilla},ticks:{color:GRAF.texto,font:{family:GRAF.fuente,size:9},maxTicksLimit:20}},y:{grid:{color:GRAF.grilla},ticks:{color:GRAF.texto,font:{family:GRAF.fuente,size:9},callback:v=>fmt$(v)}}}};
-  const newDiario=new Chart(qs(ids.diario),{type:'line',data:{labels:chartDays.map(fmtDay),datasets:ds},options:chartOpts});
+  if(inst==='hist'){chartOpts.plugins.legend.display=false;chartOpts.interaction={mode:'nearest',intersect:true};chartOpts.onClick=(e,els)=>{if(els.length)dashGrafClick(els[0].index);};chartOpts.onHover=(e,els)=>{const t=e.native&&e.native.target;if(t)t.style.cursor=els.length?'pointer':'default';};}
+  const newDiario=new Chart(qs(ids.diario),{type:'line',data:{labels:chartDays.map(fmtDay),datasets:ds},options:chartOpts,plugins:inst==='hist'?[SELPER_PLUGIN]:[]});
   const newCanal=new Chart(qs(ids.canalChart),{type:'bar',data:{labels:topCanal.map(([k])=>k),datasets:[{data:topCanal.map(([,v])=>v),backgroundColor:topCanal.map(([k])=>(canalColors[k]||GRAF.c1)+'bb'),borderColor:topCanal.map(([k])=>canalColors[k]||GRAF.c1),borderWidth:1,borderRadius:4,borderSkipped:false}]},options:{indexAxis:'y',responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},tooltip:{callbacks:{label:ctx=>` ${fmt$(ctx.raw)}`}}},scales:{x:{grid:{color:GRAF.grilla},ticks:{color:GRAF.texto,font:{family:GRAF.fuente,size:9},callback:v=>fmt$(v)}},y:{grid:{display:false},ticks:{color:GRAF.texto,font:{family:GRAF.fuente,size:9}}}}}});
   const dE=topCanal.filter(([,v])=>v>0);
   const newDonut=new Chart(qs(ids.donut),{type:'doughnut',data:{labels:dE.map(([k])=>k),datasets:[{data:dE.map(([,v])=>v),backgroundColor:dE.map(([k])=>canalColors[k]||GRAF.c1),borderColor:GRAF.fondo,borderWidth:3}]},options:{responsive:true,maintainAspectRatio:false,cutout:'60%',plugins:{legend:{position:'bottom',labels:{color:GRAF.texto,font:{family:GRAF.fuente,size:9},padding:8,boxWidth:10}},tooltip:{callbacks:{label:ctx=>` ${ctx.label}: ${fmt$(ctx.raw)} (${totalFact?(ctx.raw/totalFact*100).toFixed(1):0}%)`}}}}});
