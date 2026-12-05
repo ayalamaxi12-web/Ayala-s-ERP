@@ -1,5 +1,6 @@
 """CLI (correr desde `backend/`):  python -m reestructura_ml <comando> --help
 
+  autorizar    flujo OAuth de ML con la app propia (REESTRUCTURA_ML_APP_ID / _CLIENT_SECRET): `autorizar --cuenta IT|MT` guarda el refresh token en tokens_ml.json
   cuentas      GET /users/me con cada token: muestra user_id y nickname y cuál es IT / MT (smoke y extraer usan este mapeo)
   smoke        prueba cada endpoint de ML con pocos datos y muestra la forma de la respuesta (correr ANTES de extraer)
   extraer      baja a archivos publicaciones, ventas (24 m), visitas, categorías, catálogo y reputación; reanudable
@@ -66,6 +67,9 @@ def _con_tokens(a, crudo: str) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="reestructura_ml", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    pa = sub.add_parser("autorizar")
+    pa.add_argument("--cuenta", required=True, choices=["IT", "MT"])
+    pa.add_argument("--tokens", help="archivo donde se guardan los tokens (por defecto ./tokens_ml.json o REESTRUCTURA_TOKENS_ML)")
     for n in ("cuentas", "smoke", "extraer", "analizar", "demo", "ecom-volcar", "ecom-catalogo"):
         p = sub.add_parser(n)
         p.add_argument("--dir", default="reestructura_ml_datos", help="carpeta de trabajo (crudo/ y salida/)")
@@ -83,6 +87,9 @@ def main(argv=None) -> int:
             p.add_argument("--tc", type=float, help="TC a usar en lugar del consultado por `extraer`"), p.add_argument("--tc-fecha", help="fecha de referencia de ese TC")
             p.add_argument("--criterios-db", action="store_true", help="leer los criterios de ML de la página «Criterios de precio» guardada en la base del ERP (RENT_DATABASE_URL)")
     a = ap.parse_args(argv)
+    if a.cmd == "autorizar":
+        from .autorizar import autorizar
+        return autorizar(a.cuenta, GestorTokens(a.tokens))
     crudo, salida = os.path.join(a.dir, "crudo"), os.path.join(a.dir, "salida")
     if a.cmd in ("cuentas", "smoke", "extraer"):
         return _con_tokens(a, crudo)

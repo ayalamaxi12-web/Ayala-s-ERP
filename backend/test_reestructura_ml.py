@@ -508,3 +508,105 @@ def test_tokens_en_gitignore_y_ml_auth_intacto():
     raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     assert "tokens_ml.json" in open(raiz + "/.gitignore", encoding="utf-8").read().split()
     assert subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "backend/ml_auth.py"], cwd=raiz).returncode == 0
+
+
+# ── autorizar (OAuth con la app propia) ─────────────────────────────────────────────────────
+from reestructura_ml.autorizar import REDIRECT_DEFECTO, autorizar, extraer_code, url_autorizacion  # noqa: E402
+
+ENV_PROPIO = {"REESTRUCTURA_ML_APP_ID": "app-PROPIA-777", "REESTRUCTURA_ML_CLIENT_SECRET": "secretCANARY-PROPIO-555",
+              "ML_APP_ID": "app-ERP-123", "ML_CLIENT_SECRET": "secretCANARY-ERP-999"}
+
+
+class MLOAuthFalso(MLTokensFalso):
+    """Además del refresh, canjea `code` -> tokens de la cuenta con la que se inició sesión. Solo acepta las credenciales de la app propia."""
+
+    def __init__(self, codes: dict, validos=None):
+        super().__init__(validos or {})
+        self.codes, self.canjes = dict(codes), []
+
+    def post(self, url, data=None, timeout=None):
+        self.canjes.append(dict(data))
+        if data["client_id"] != ENV_PROPIO["REESTRUCTURA_ML_APP_ID"] or data["client_secret"] != ENV_PROPIO["REESTRUCTURA_ML_CLIENT_SECRET"]:
+            return self._R(401, {"error": "invalid_client"})
+        if data["grant_type"] == "authorization_code":
+            uid = self.codes.pop(data["code"], None)
+            if uid is None:
+                return self._R(400, {"error": "invalid_grant"})
+            self.n += 1
+            rt, acc = f"rtCANARY-oauth-{self.n:04d}", f"atCANARY-oauth-{self.n:04d}"
+            self.validos[rt], self.accesos[acc] = uid, uid
+            return self._R(200, {"access_token": acc, "refresh_token": rt, "expires_in": 21600, "user_id": int(uid)})
+        return super().post(url, data=data, timeout=timeout)
+
+
+def _correr_autorizar(tmp_path, srv, cuenta, pegado, env=None):
+    ruta, salida = tmp_path / "t.json", []
+    g = GestorTokens(str(ruta), post_fn=srv.post, get_fn=srv.get, env=dict(env or ENV_PROPIO))
+    rc = autorizar(cuenta, g, env=dict(env or ENV_PROPIO), leer=lambda _p: pegado, decir=salida.append, post_fn=srv.post, get_fn=srv.get, state="ST123")
+    return rc, "\n".join(salida), ruta, g
+
+
+def test_autorizar_guarda_la_cuenta_pedida_con_permisos_600_y_sin_imprimir_secretos(tmp_path):
+    srv = MLOAuthFalso({"TG-ok": SELLERS["IT"]})
+    rc, out, ruta, _g = _correr_autorizar(tmp_path, srv, "IT", f"{REDIRECT_DEFECTO}?code=TG-ok&state=ST123")
+    assert rc == 0 and "IT (GROUP) verificada" in out
+    guardado = __import__("json").loads(ruta.read_text())["REESTRUCTURA_IT"]
+    assert guardado["refresh_token"].startswith("rtCANARY-oauth") and guardado["app"] == "reestructura" and oct(os.stat(ruta).st_mode & 0o777) == "0o600"
+    assert "CANARY" not in out and "secretCANARY" not in out and "app-PROPIA-777" in out          # el App ID va en la URL (no es secreto); tokens y secret nunca
+    assert srv.canjes[0]["redirect_uri"] == REDIRECT_DEFECTO and "app-ERP-123" not in str(srv.canjes)   # usa SOLO las variables propias
+
+
+def test_autorizar_avisa_si_se_inicio_sesion_con_la_otra_cuenta_y_no_guarda(tmp_path):
+    srv = MLOAuthFalso({"TG-otra": SELLERS["MT"]})
+    rc, out, ruta, _g = _correr_autorizar(tmp_path, srv, "IT", "TG-otra")
+    assert rc == 1 and "OTRA cuenta (MT (ARG)" in out and "NO se guardó nada" in out and not ruta.exists()
+
+
+def test_autorizar_errores_claros_sin_secretos(tmp_path):
+    srv = MLOAuthFalso({})
+    rc, out, ruta, _g = _correr_autorizar(tmp_path, srv, "MT", "TG-vencido")
+    assert rc == 1 and "HTTP 400 invalid_grant" in out and not ruta.exists()
+    rc, out, _r, _g = _correr_autorizar(tmp_path, srv, "MT", "TG-x", env={"ML_APP_ID": "a", "ML_CLIENT_SECRET": "b"})
+    assert rc == 1 and "REESTRUCTURA_ML_APP_ID" in out and "ML_APP_ID" in out and not srv.canjes[1:]      # sin variables propias no se usan las del ERP
+    rc, out, _r, _g = _correr_autorizar(tmp_path, srv, "MT", "https://x/?code=TG-y&state=OTRO")
+    assert rc == 1 and "state" in out
+
+
+def test_extraer_code_acepta_code_suelto_o_url_y_la_url_lleva_los_datos_de_la_app():
+    assert extraer_code("TG-abc") == "TG-abc" and extraer_code(" 'https://localhost/?code=TG-abc&state=s' ", "s") == "TG-abc"
+    with pytest.raises(TokenError):
+        extraer_code("")
+    u = url_autorizacion("app-1", "https://localhost/", "s")
+    assert u.startswith("https://auth.mercadolibre.com.ar/authorization?") and "client_id=app-1" in u and "redirect_uri=https%3A%2F%2Flocalhost%2F" in u and "secret" not in u
+
+
+def test_token_propio_se_renueva_con_la_app_propia_y_las_variables_del_erp_no_se_tocan(tmp_path):
+    srv = MLOAuthFalso({"TG-it": SELLERS["IT"], "TG-mt": SELLERS["MT"]}, validos={"rtCANARY-ERP-1": SELLERS["IT"]})
+    for cta, code in (("IT", "TG-it"), ("MT", "TG-mt")):
+        assert _correr_autorizar(tmp_path, srv, cta, code)[0] == 0
+    env = dict(ENV_PROPIO, ML_REFRESH_TOKEN="rtCANARY-ERP-1", ML_REFRESH_TOKEN_2="rtCANARY-ERP-2")
+    g = GestorTokens(str(tmp_path / "t.json"), post_fn=srv.post, get_fn=srv.get, env=env, ahora=lambda: 10 ** 11)     # access vencido: renueva
+    assert g.resolver_cuentas() == {"IT": "REESTRUCTURA_IT", "MT": "REESTRUCTURA_MT"}
+    assert "rtCANARY-ERP-1" not in srv.refrescos_usados and "rtCANARY-ERP-1" in srv.validos               # el token del ERP quedó intacto (no se rotó)
+    assert all(c["client_id"] == "app-PROPIA-777" for c in srv.canjes)
+    assert any("REESTRUCTURA_IT" in x and "token vigente en" in x for x in g.informe())
+    otro = GestorTokens(str(tmp_path / "t.json"), post_fn=srv.post, get_fn=srv.get, env=env, ahora=lambda: 10 ** 11)
+    otro.estado["REESTRUCTURA_IT"].update(refresh_token="rtCANARY-muerto", expiry=0)
+    with pytest.raises(TokenError, match="autorizar --cuenta IT"):
+        otro.access("REESTRUCTURA_IT")
+
+
+def test_cli_autorizar_no_toca_ml_auth(tmp_path, monkeypatch, capsys):
+    from reestructura_ml.__main__ import main
+    srv = MLOAuthFalso({"TG-it": SELLERS["IT"]})
+    for k, v in ENV_PROPIO.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr("reestructura_ml.autorizar.requests.post", srv.post)
+    monkeypatch.setattr("reestructura_ml.autorizar.requests.get", srv.get)
+    monkeypatch.setattr("builtins.input", lambda _p="": "TG-it")
+    ruta = tmp_path / "tokens_ml.json"
+    assert main(["autorizar", "--cuenta", "IT", "--tokens", str(ruta)]) == 0
+    todo = capsys.readouterr().out
+    assert "CANARY" not in todo and ruta.exists()
+    raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    assert subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "backend/ml_auth.py"], cwd=raiz).returncode == 0

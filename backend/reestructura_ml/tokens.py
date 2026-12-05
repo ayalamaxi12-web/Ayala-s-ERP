@@ -26,6 +26,9 @@ from ml_auth import SELLERS
 
 API = "https://api.mercadolibre.com"
 SLOTS = ("ML_REFRESH_TOKEN", "ML_REFRESH_TOKEN_2")
+# Tokens de la app PROPIA de este proceso (`autorizar`): una entrada por cuenta en el archivo, renovados con REESTRUCTURA_ML_APP_ID / REESTRUCTURA_ML_CLIENT_SECRET (nunca con las del ERP).
+SLOTS_PROPIOS = {"IT": "REESTRUCTURA_IT", "MT": "REESTRUCTURA_MT"}
+ENV_APP_ID, ENV_SECRETO = "REESTRUCTURA_ML_APP_ID", "REESTRUCTURA_ML_CLIENT_SECRET"
 ACCESS_ENV = {"ML_REFRESH_TOKEN": "ML_TOKEN", "ML_REFRESH_TOKEN_2": "ML_TOKEN_2"}
 ARCHIVO_DEFECTO = "tokens_ml.json"
 NOMBRE_CUENTA = {"IT": "IT (GROUP)", "MT": "MT (ARG)"}
@@ -88,13 +91,14 @@ class GestorTokens:
             return ent["access_token"]
         rt = ent["refresh_token"] if ent else self._env.get(slot)
         if not rt:
-            fallback = self._env.get(ACCESS_ENV[slot])
+            fallback = self._env.get(ACCESS_ENV.get(slot, ""))
             if fallback:
                 return fallback   # sin refresh token: único recurso, el access token de la variable (puede estar vencido)
             raise TokenError(f"{slot}: no hay refresh token ni en {self.ruta} ni en la variable de entorno {slot}.")
-        app_id, secreto = self._env.get("ML_APP_ID"), self._env.get("ML_CLIENT_SECRET")
+        propio = slot in SLOTS_PROPIOS.values()
+        app_id, secreto = (self._env.get(ENV_APP_ID), self._env.get(ENV_SECRETO)) if propio else (self._env.get("ML_APP_ID"), self._env.get("ML_CLIENT_SECRET"))
         if not app_id or not secreto:
-            raise TokenError("Faltan ML_APP_ID / ML_CLIENT_SECRET para renovar el token.")
+            raise TokenError(f"Faltan {ENV_APP_ID} / {ENV_SECRETO} para renovar el token." if propio else "Faltan ML_APP_ID / ML_CLIENT_SECRET para renovar el token.")
         r = self._post(f"{API}/oauth/token", data={"grant_type": "refresh_token", "client_id": app_id, "client_secret": secreto, "refresh_token": rt}, timeout=20)
         if r.status_code != 200:
             try:
@@ -102,7 +106,7 @@ class GestorTokens:
             except ValueError:
                 motivo = ""
             raise TokenError(f"{slot}: ML rechazó la renovación (HTTP {r.status_code}{' ' + motivo if motivo else ''}). Si el backend u otro proceso ya renovó este token, el que hay acá quedó "
-                             f"invalidado: generar uno nuevo y cargarlo en la variable {slot} (o borrar {os.path.basename(self.ruta)}).")
+                             f"invalidado: " + (f"volver a correr `autorizar --cuenta {slot[-2:]}`." if propio else f"generar uno nuevo y cargarlo en la variable {slot} (o borrar {os.path.basename(self.ruta)})."))
         d = r.json()
         env_rt = self._env.get(slot)
         self.estado[slot] = {"refresh_token": d.get("refresh_token") or rt, "access_token": d["access_token"], "expiry": self._ahora() + int(d.get("expires_in", 21600)),
@@ -110,11 +114,23 @@ class GestorTokens:
         self._guardar()
         return d["access_token"]
 
+    def guardar_autorizado(self, cuenta: str, refresh_token: str, access_token: str, expires_in: int, user_id: str, nickname: str | None) -> None:
+        """Guarda los tokens que dejó `autorizar` para la cuenta (ya verificada), en el archivo con permisos 600. Nunca los imprime."""
+        slot = SLOTS_PROPIOS[cuenta]
+        self.estado[slot] = {"refresh_token": refresh_token, "access_token": access_token, "expiry": self._ahora() + int(expires_in or 21600),
+                             "actualizado": datetime.now(timezone.utc).isoformat(timespec="seconds"), "env_sha": None, "app": "reestructura", "user_id": str(user_id), "nickname": nickname}
+        self.mapa = None   # el mapeo se vuelve a resolver con el token nuevo
+        self._guardar()
+
     # ── cuentas ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
     def resolver_cuentas(self) -> dict[str, str]:
         """`GET /users/me` con el token de cada slot -> {"IT": slot, "MT": slot} según el user_id (no se asume cuál es cuál). `self.detalle` guarda user_id/nickname/errores."""
         self.mapa, self.detalle, self.duplicados = {}, {}, []
-        for slot in SLOTS:
+        propios = [s for s in SLOTS_PROPIOS.values() if (self.estado.get(s) or {}).get("refresh_token")]
+        # Si las dos cuentas ya tienen token propio no se tocan las variables del ERP (renovarlas invalidaría las del backend).
+        for slot in propios + list(SLOTS):
+            if slot in SLOTS and all(c in self.mapa for c in ("IT", "MT")):
+                break
             try:
                 tok = self.access(slot)
                 r = self._get(f"{API}/users/me", headers={"Authorization": f"Bearer {tok}"}, timeout=20)
@@ -125,7 +141,9 @@ class GestorTokens:
                 cuenta = next((c for c, sid in SELLERS.items() if sid == uid), None)
                 self.detalle[slot] = {"user_id": uid, "nickname": d.get("nickname"), "cuenta": cuenta, "error": None}
                 if cuenta:
-                    if cuenta in self.mapa:
+                    if cuenta in self.mapa and self.mapa[cuenta] in SLOTS_PROPIOS.values():
+                        pass   # la del ERP y la propia de la misma cuenta: es lo esperado, gana la propia
+                    elif cuenta in self.mapa:
                         self.duplicados.append(f"{slot} y {self.mapa[cuenta]} son de la misma cuenta ({cuenta})")
                     else:
                         self.mapa[cuenta] = slot
@@ -150,7 +168,7 @@ class GestorTokens:
         if self.mapa is None:
             self.resolver_cuentas()
         out = []
-        for slot in SLOTS:
+        for slot in self.detalle:
             d = self.detalle[slot]
             if d["error"]:
                 out.append(f"{slot}: NO se pudo leer la cuenta — {d['error']}")
@@ -168,7 +186,9 @@ class GestorTokens:
         """Dónde quedó el token vigente de cada cuenta (nunca el valor)."""
         cuenta_de = {slot: c for c, slot in (self.mapa or {}).items()}
         out = []
-        for slot in SLOTS:
+        for slot in [*SLOTS_PROPIOS.values(), *SLOTS]:
+            if slot in SLOTS_PROPIOS.values() and not self.estado.get(slot):
+                continue
             quien = f" [{NOMBRE_CUENTA[cuenta_de[slot]]}]" if slot in cuenta_de else ""
             if self._entrada(slot):
                 out.append(f"{slot}{quien}: token vigente en {self.ruta} (renovado {self.estado[slot].get('actualizado', '?')})")
@@ -180,8 +200,8 @@ class GestorTokens:
         return out
 
     def secretos(self) -> list[str]:
-        vals = [self._env.get(k) for k in (*SLOTS, *ACCESS_ENV.values(), "ML_CLIENT_SECRET")]
-        for slot in SLOTS:
+        vals = [self._env.get(k) for k in (*SLOTS, *ACCESS_ENV.values(), "ML_CLIENT_SECRET", ENV_SECRETO)]
+        for slot in (*SLOTS, *SLOTS_PROPIOS.values()):
             ent = self.estado.get(slot) or {}
             vals += [ent.get("refresh_token"), ent.get("access_token")]
         return [v for v in vals if v and len(v) >= 8]

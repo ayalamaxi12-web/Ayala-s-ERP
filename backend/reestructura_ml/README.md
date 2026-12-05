@@ -17,6 +17,19 @@ python -m reestructura_ml demo --dir /tmp/demo                 # sin credenciale
 Contrato de los archivos de Ecom (costo en **USD**, IVA, cantidad de packs): ver el docstring de `ecom.py`. `--competencia` (opcional) lee un CSV `sku, vendedores, precio_min` exportado de la Base de Competencia ML.
 Por defecto se bajan publicaciones `active, paused, under_review, inactive`; para incluir cerradas: `extraer --estados active paused under_review inactive closed`.
 
+## Autorizar las cuentas con la app PROPIA de ML (`autorizar`)
+
+La app de ML de este proceso es nueva y distinta de la del ERP: usa SUS variables (`REESTRUCTURA_ML_APP_ID`, `REESTRUCTURA_ML_CLIENT_SECRET`, y opcional `REESTRUCTURA_ML_REDIRECT_URI`); no lee `ML_APP_ID` / `ML_CLIENT_SECRET`.
+
+```bash
+python -m reestructura_ml autorizar --cuenta IT     # imprime la URL, pegás el code (o la URL de retorno), canjea, verifica con /users/me y guarda
+python -m reestructura_ml autorizar --cuenta MT
+python -m reestructura_ml cuentas                   # confirma el mapeo con los tokens guardados
+```
+
+- **redirect_uri a registrar en la app de ML:** `https://localhost/` (o la que pongas en `REESTRUCTURA_ML_REDIRECT_URI`): tiene que estar registrada IDÉNTICA. La página no necesita cargar: el `code` queda en la barra de direcciones. La app debe tener el permiso «offline access» para que ML entregue refresh token.
+- Si iniciás sesión con la otra cuenta, avisa y NO guarda nada. Los tokens quedan en `tokens_ml.json` (600, `.gitignore`) y se renuevan con las variables propias; si las dos cuentas tienen token propio, las variables del ERP ni se tocan.
+
 ## Tokens de ML (persistidos) y cuentas
 
 `ml_auth.py` guarda el refresh token rotado solo en `os.environ` (ML invalida el anterior al renovar). Dentro de `reestructura_ml`, `tokens.py` lo resuelve sin tocar `ml_auth.py` ni el resto del ERP:
