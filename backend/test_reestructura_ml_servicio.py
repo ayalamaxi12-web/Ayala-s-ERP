@@ -274,3 +274,26 @@ def test_migracion_crea_las_tablas_y_el_modelo_coincide(tmp_path, monkeypatch):
     for t, cols in (("rml_corrida", {"estado", "heartbeat", "dueno", "hechos"}), ("rml_publicacion", {"item_id", "corrida_id", "cuenta", "datos"}),
                     ("rml_checkpoint", {"nombre", "datos"}), ("rml_fallo", {"etapa", "error"})):
         assert cols <= {c["name"] for c in insp.get_columns(t)}
+
+
+# ── sesión del panel: mismo token y mismo header que el resto de las pantallas ─────────────────
+def test_admin_con_sesion_valida_lee_el_estado_y_sin_sesion_recibe_sesion_vencida(cliente, sf):
+    c, h, _ = cliente
+    ok = c.get("/reestructura-ml/estado", headers=h("maxx"))
+    assert ok.status_code == 200 and ok.json() == {"corrida": None}
+    solo_bearer = {"Authorization": h("maxx")["Authorization"]}                       # el GET no exige X-ERP-Key: alcanza con la sesión, igual que /auth/yo
+    assert c.get("/reestructura-ml/estado", headers=solo_bearer).status_code == 200
+    esperado = c.get("/auth/yo")                                                       # sin sesión: el mismo rechazo que el resto del ERP
+    for hdr in ({}, {"Authorization": "Bearer "}, {"Authorization": "Bearer basura.firma"}, {"Authorization": "Basic abc"}):
+        r = c.get("/reestructura-ml/estado", headers=hdr)
+        assert r.status_code == 401 and r.json()["detail"] == "La sesión venció: ingresá de nuevo." and esperado.status_code == 401 and esperado.json() == r.json()
+    assert c.get("/auth/yo", headers=solo_bearer).json()["usuario"] == "maxx"          # y el token que /auth/yo acepta es el que acepta el panel
+
+
+def test_el_panel_manda_la_sesion_con_el_fetch_global_como_las_otras_pantallas():
+    import os
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "index.html"), encoding="utf-8").read()
+    i = src.index("async function rmlLlamar")
+    f = src[i:src.index("\n", i)]
+    assert "await fetch(" in f and "Authorization" not in f and "X-ERP-Key" not in f          # el Bearer y la clave los agregan los wrappers globales de fetch (igual que authLlamar)
+    assert "const _f=window.fetch.bind(window);window.fetch=function(input,init){try{if(SESION&&SESION.token)" in src
