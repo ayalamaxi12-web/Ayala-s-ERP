@@ -493,21 +493,21 @@ def test_403_en_el_lote_se_aisla_item_por_item_y_se_baja_todo_lo_demas(sf, sim):
     r403 = [f for f in e["fallos_detalle"] if f["http_status"] == 403]
     assert r403 and all("Rechazado de prueba" in f["cuerpo"] for f in r403) and all(f["parametros"] for f in r403)
     assert TOKEN_FALSO not in _json.dumps(e)                                                 # ni el cuerpo ni nada de lo que ve el panel lleva el token
-    assert {x["parametros"] for x in e["fallos_resumen"]} >= {"una sola publicación, sin attributes"}
+    assert {x["parametros"] for x in e["fallos_resumen"]} >= {"una sola publicación"}
     with sf() as db:
         assert TOKEN_FALSO not in " ".join(r.cuerpo for r in db.execute(select(RmlFallo)).scalars())
 
 
-def test_403_por_attributes_se_detecta_y_el_resto_va_sin_attributes(sf, sim):
+def test_items_nunca_manda_attributes_y_hace_un_solo_pedido_por_lote(sf, sim):
+    """ML devuelve 403 ResourceDeprecated con `attributes`: la corrida no lo manda y no hay un primer intento que falle."""
     cid = _nueva(sf, pasos=("items",), cuentas=("IT",))
     pedidos = []
     g = _get_403(sim, set(), solo_con_attributes=True)
     S.ejecutar(sf, cid, get_fn=lambda u, p, h: (pedidos.append(dict(p)), g(u, p, h))[1], token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA)
     assert _cant(sf, RmlPublicacion, corrida_id=cid) == 12 and S.estado(sf, cid)["corrida"]["estado"] == "completa"
     multi = [p for p in pedidos if "ids" in p and "," in p["ids"]]
-    assert "attributes" in multi[0] and all("attributes" not in p for p in multi[2:])        # tras el primer rechazo, ya no los pide
-    assert AlmacenDB(sf, cid).leer_json("items_modo.json") == {"con_attributes": False}
-    assert _cant(sf, RmlFallo, corrida_id=cid) == 1                                          # un solo fallo anotado: el del lote con attributes
+    assert len(multi) == 1 and all("attributes" not in p for p in pedidos)                    # 12 publicaciones = 1 lote de 20 = 1 pedido
+    assert _cant(sf, RmlFallo, corrida_id=cid) == 0                                          # ningún fallo anotado
 
 
 def test_reanudar_no_vuelve_a_pedir_las_rechazadas_y_reintenta_las_que_no_respondieron(sf, sim):
@@ -534,7 +534,10 @@ def test_probar_conexion_muestra_cada_etapa_sin_tokens(sf, sim):
     assert {"ids", "items", "visitas", "categorias", "ventas", "reputacion", "tc", "ecom"} <= etapas
     por_pub = [f for f in r["filas"] if f["etapa"] == "items" and f["publicacion"]]
     assert len(por_pub) == 5 and sum(1 for f in por_pub if f["http"] == 403) == 1
-    assert any("sin attributes" in f["pedido"].lower() for f in r["filas"])
+    assert not any("attributes=" in f["pedido"] for f in r["filas"])                         # el pedido de lote ya no lleva attributes
+    vent = [f for f in r["filas"] if f["etapa"] == "visitas-ventana"]
+    assert {f["pedido"].split("?")[-1] for f in vent if "last=" in f["pedido"]} >= {"last=90&unit=day", "last=730&unit=day", "last=12&unit=month", "last=24&unit=month"}
+    assert any("CONTROL" in f["pedido"] for f in vent)
     assert r["ok"] is False and any("HTTP 403" in c for c in r["conclusion"]) and any("HTTP 404" in c and "alternativa" not in c for c in r["conclusion"])
     assert TOKEN_FALSO not in _json.dumps(r)
 
@@ -562,3 +565,12 @@ def test_el_panel_tiene_probar_conexion_solo_dentro_de_las_acciones_del_admin_y_
     js = js.replace("function ", "async function ")                                          # extraer_funcion descarta el `async`
     r = subprocess.run(["node", "-e", f"new (async()=>{{}}).constructor({_json.dumps(js)});"], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[:300]                                                 # sintaxis válida
+
+
+def test_describir_ventana_time_window_con_la_forma_real_informada():
+    from reestructura_ml.prueba import _describir_ventana
+    d = {"date_from": "2025-12-07", "date_to": "2026-12-07", "item_id": "MLA1", "last": 2, "results": [{"date": "2026-11-01", "total": 5}, {"date": "2026-12-01", "total": 7}], "total_visits": 12, "unit": "month"}
+    t = _describir_ventana(d)
+    assert "results: 2 elementos" in t and "coincide" in t and "NO coincide" not in t
+    assert "NO coincide" in _describir_ventana({**d, "total_visits": 99})
+    assert "results: None" in _describir_ventana({"total_visits": 3})
