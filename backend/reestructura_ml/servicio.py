@@ -16,7 +16,7 @@ from typing import Callable
 
 from sqlalchemy import func, select, update
 
-from rentabilidad.models import RmlCorrida, RmlFallo, RmlPublicacion
+from rentabilidad.models import RmlCheckpoint, RmlCorrida, RmlFallo, RmlPublicacion
 
 from .db_almacen import AlmacenDB
 from .extraer import ENFRIAMIENTO_429_SEG, ESTADOS_DEFECTO, PAUSA_EXTRACCION_SEG, Extractor, Interrumpida
@@ -69,9 +69,28 @@ def estado(sesion_fn=None, corrida_id: str | None = None) -> dict:
             return {"corrida": None}
         pubs = dict(db.execute(select(RmlPublicacion.cuenta, func.count()).where(RmlPublicacion.corrida_id == c.id).group_by(RmlPublicacion.cuenta)).all())
         out = vista(c, pubs)
-        out["fallos_detalle"] = [{"etapa": f.etapa, "cuenta": f.cuenta, "detalle": f.detalle, "error": f.error}
+        out["fallos_detalle"] = [{"etapa": f.etapa, "cuenta": f.cuenta, "detalle": f.detalle, "error": f.error, "http_status": f.http_status, "cuerpo": f.cuerpo or "", "parametros": f.parametros or ""}
                                  for f in db.execute(select(RmlFallo).where(RmlFallo.corrida_id == c.id).order_by(RmlFallo.id.desc()).limit(50)).scalars()]
+        # Fallos agrupados por tipo (etapa, cuenta, código HTTP, pedido): «cuántos de cada tipo» sin recorrer miles de filas.
+        out["fallos_resumen"] = [{"etapa": e, "cuenta": cu, "http_status": h, "error": er, "parametros": pa, "cantidad": n, "ejemplo": ej or ""}
+                                 for e, cu, h, er, pa, n, ej in db.execute(
+                                     select(RmlFallo.etapa, RmlFallo.cuenta, RmlFallo.http_status, RmlFallo.error, RmlFallo.parametros, func.count(), func.min(RmlFallo.cuerpo))
+                                     .where(RmlFallo.corrida_id == c.id).group_by(RmlFallo.etapa, RmlFallo.cuenta, RmlFallo.http_status, RmlFallo.error, RmlFallo.parametros)
+                                     .order_by(func.count().desc())).all()]
+        out["rechazos"] = _rechazos(db, c.id, json.loads(c.cuentas or "[]"))
     return {"corrida": out}
+
+
+def _rechazos(db, corrida_id: str, cuentas) -> list[dict]:
+    """Publicaciones que ML rechazó de forma definitiva (403/404…) al bajarlas, contadas por cuenta, estado de la publicación, código y motivo."""
+    from collections import Counter
+    cnt: Counter = Counter()
+    for cu in cuentas:
+        d = db.execute(select(RmlCheckpoint.datos).where(RmlCheckpoint.corrida_id == corrida_id, RmlCheckpoint.nombre == f"items_rechazados_{cu}.json")
+                       .order_by(RmlCheckpoint.id.desc()).limit(1)).scalar()
+        for r in (json.loads(d) if d else {}).values():
+            cnt[(cu, r.get("estado") or "?", r.get("http"), r.get("motivo") or "")] += 1
+    return [{"cuenta": cu, "estado": es, "http_status": h, "motivo": m, "cantidad": n} for (cu, es, h, m), n in cnt.most_common()]
 
 
 def crear(sesion_fn, usuario: str, cuentas=CUENTAS_DEFECTO, pasos=PASOS_DEFECTO, estados=ESTADOS_DEFECTO, hoy: date | None = None) -> str:
@@ -129,13 +148,21 @@ def ejecutar(sesion_fn, corrida_id: str, get_fn=None, token_fn=None, pausa: floa
                     pausa=pausa, enfriamiento=enfriamiento, dormir=dormir, control=control, progreso=progreso)
     ext.cuentas = list(cuentas)
 
+    incompletas: list[str] = []
+
     def paso(nombre: str, cuenta: str, fn):
         clave = f"{nombre}:{cuenta}"
         if nombre not in pasos or clave in hechos:
             return
         progreso(nombre, cuenta, 0, 0)
+        ext.pendiente = 0
+        ext._seguidos.clear()
         fn()
-        hechos.add(clave)
+        if ext.pendiente:
+            # ML no respondió algunos pedidos (429/503/timeout): la etapa NO se da por hecha. «Reanudar» la repite pidiendo solo lo que falta (lo ya bajado está en la base).
+            incompletas.append(f"{nombre}{' ' + cuenta if cuenta else ''} ({ext.pendiente} pedidos sin respuesta)")
+        elif not incompletas:
+            hechos.add(clave)   # tras una etapa incompleta tampoco se marcan las siguientes: dependen de lo que falta, y repasarlas solo pide lo pendiente
         n = len(alm.leer_jsonl("fallos.jsonl"))
         if not _set(hechos=json.dumps(sorted(hechos)), fallos=n):
             raise Interrumpida()
@@ -156,6 +183,10 @@ def ejecutar(sesion_fn, corrida_id: str, get_fn=None, token_fn=None, pausa: floa
         _set(estado="error", error=f"{type(e).__name__}: {str(e)[:400]}", terminado=_ahora())
         return "error"
     n = len(alm.leer_jsonl("fallos.jsonl"))
+    if incompletas:
+        _set(estado="error", etapa="", cuenta_actual="", fallos=n, terminado=_ahora(), hecho=0, total=0,
+             error="Quedaron etapas incompletas porque ML no respondió: " + "; ".join(incompletas)[:330] + ". Usá «Reanudar»: pide solo lo que falta.")
+        return "error"
     _set(estado="completa", etapa="", cuenta_actual="", detalle="", fallos=n, terminado=_ahora(), hecho=0, total=0)
     return "completa"
 

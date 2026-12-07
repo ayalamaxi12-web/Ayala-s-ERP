@@ -176,11 +176,16 @@ def test_pausa_entre_pedidos_y_enfriamiento_ante_429_sin_perder_el_lote(sf, sim)
             estado["fallar"] -= 1
             raise MLCuotaAgotada("429 tras reintentos")
         return sim(url, params, headers)
-    assert S.ejecutar(sf, cid, get_fn=get, token_fn=lambda c: "x", pausa=0.5, enfriamiento=45, dormir=dormidas.append, log=NADA) == "completa"
+    corre = lambda i: S.ejecutar(sf, i, get_fn=get, token_fn=lambda c: "x", pausa=0.5, enfriamiento=45, dormir=dormidas.append, log=NADA)  # noqa: E731
+    assert corre(cid) == "error"                                                             # un pedido sin respuesta deja la etapa incompleta: NO se da por completa
     assert 45 in dormidas and dormidas.count(0.5) >= 3                                       # esperó tras el 429 y entre pedidos
     f = S.estado(sf, cid)["corrida"]
-    assert f["fallos"] == 1                                                                  # el lote rechazado queda anotado, no se pierde en silencio
-    assert _cant(sf, RmlFallo, corrida_id=cid) == 1
+    assert f["fallos"] == 1 and "items IT" in f["error"] and "Reanudar" in f["error"]
+    assert _cant(sf, RmlFallo, corrida_id=cid) == 1                                          # el lote rechazado queda anotado, no se pierde en silencio
+    antes = _cant(sf, RmlPublicacion, corrida_id=cid)
+    assert S.reanudar(sf, cid, lanzar_fn=lambda i: corre(i)) == cid                          # «Reanudar» reintenta la etapa fallida pidiendo solo lo que falta
+    assert S.estado(sf, cid)["corrida"]["estado"] == "completa"
+    assert antes == 0 and _cant(sf, RmlPublicacion, corrida_id=cid) == 12                   # el lote que faltaba se bajó al reanudar (12 publicaciones simuladas)
     assert S.PAUSA_EXTRACCION_SEG >= 0.3 and S.ENFRIAMIENTO_429_SEG >= 30                   # valores de producción: más lentos que ml_full (0.15 s)
 
 
@@ -262,7 +267,7 @@ def test_migracion_crea_las_tablas_y_el_modelo_coincide(tmp_path, monkeypatch):
     cfg = Config(str(main.__file__).replace("main.py", "rentabilidad/alembic.ini"))
     cfg.set_main_option("script_location", str(main.__file__).replace("main.py", "rentabilidad/migrations"))
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert heads == ["o9d0e1f2a3b4"]
+    assert heads == ["p0e1f2a3b4c5"]
     url = f"sqlite:///{tmp_path / 'm.db'}"
     monkeypatch.setattr("rentabilidad.config.DATABASE_URL", url, raising=False)
     monkeypatch.setenv("RENT_DATABASE_URL", url)
@@ -272,7 +277,7 @@ def test_migracion_crea_las_tablas_y_el_modelo_coincide(tmp_path, monkeypatch):
         pytest.skip(f"la cadena completa no corre en SQLite: {e}")
     insp = sa_inspect(create_engine(url))
     for t, cols in (("rml_corrida", {"estado", "heartbeat", "dueno", "hechos"}), ("rml_publicacion", {"item_id", "corrida_id", "cuenta", "datos"}),
-                    ("rml_checkpoint", {"nombre", "datos"}), ("rml_fallo", {"etapa", "error"})):
+                    ("rml_checkpoint", {"nombre", "datos"}), ("rml_fallo", {"etapa", "error", "http_status", "cuerpo", "parametros"})):
         assert cols <= {c["name"] for c in insp.get_columns(t)}
 
 
@@ -379,3 +384,181 @@ def test_el_panel_muestra_los_botones_sin_sesion_y_con_admin_pero_no_con_usuario
     js = "let SESION=null;" + extraer_funcion(src, "rmlEsAdmin") + """
 const r=[rmlEsAdmin()];SESION={usuario:{rol:'admin'}};r.push(rmlEsAdmin());SESION={usuario:{rol:'usuario'}};r.push(rmlEsAdmin());console.log(JSON.stringify(r));"""
     assert subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout.strip() == "[true,true,false]"
+
+
+
+# ── Primera extracción real: visitas de un ítem por pedido, 403 aislado, código y cuerpo de ML en rml_fallo, «Probar conexión» ──────────────────────────────────────────────────
+import json as _json
+import re
+import requests as _rq
+from ml_full import MLSinAcceso
+from reestructura_ml.extraer import API, EtapaCortada
+from reestructura_ml.http_ml import limpiar
+
+TOKEN_FALSO = "APP_USR-1234567890123456-120700-abcdef0123456789abcdef0123456789-115764017"
+
+
+class _R:
+    def __init__(self, status, texto):
+        self.status_code, self.text, self.headers = status, texto, {}
+
+    def json(self):
+        return _json.loads(self.text)
+
+
+def _ids_it(sim):
+    d, ids, p = None, [], {"search_type": "scan", "limit": 100, "status": "active"}
+    d = sim(f"{API}/users/115764017/items/search", p, {})
+    return d.get("results") or []
+
+
+def test_limpiar_borra_tokens_y_secrets_de_cualquier_texto():
+    t = limpiar(f'{{"message":"x","access_token":"{TOKEN_FALSO}"}} Authorization: Bearer {TOKEN_FALSO} client_secret=abcdefghijk1234 {TOKEN_FALSO}')
+    assert TOKEN_FALSO not in t and "abcdefghijk1234" not in t and "APP_USR-123" not in t and "***" in t
+
+
+def test_visitas_un_item_por_pedido_y_el_400_de_ml_no_tumba_la_corrida(sf, sim):
+    """ML: «maximum amount of items to query is 1». Un pedido por publicación; nunca más de un id; y se guarda de verdad cada número (no un 0)."""
+    pedidos = []
+
+    def get(url, params, headers):
+        if url.endswith("/items/visits"):
+            pedidos.append(params["ids"])
+            if "," in params["ids"]:
+                raise _rq.HTTPError("400", response=_R(400, '{"message":"maximum amount of items to query is 1","error":"bad_request","status":400}'))
+        return sim(url, params, headers)
+    cid = _nueva(sf, pasos=("items", "visitas"), cuentas=("IT",))
+    assert S.ejecutar(sf, cid, get_fn=get, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA) == "completa"
+    assert pedidos and all("," not in i for i in pedidos)
+    assert len(pedidos) == 12 * (len(__import__("reestructura_ml.extraer", fromlist=["x"]).BORDES_VISITAS) - 1)
+    with sf() as db:
+        n = db.execute(select(func.count()).select_from(RmlCheckpoint).where(RmlCheckpoint.corrida_id == cid, RmlCheckpoint.nombre == "visitas_IT.jsonl")).scalar()
+    assert n >= 8                                                                            # un registro por grupo y tramo (8 tramos)
+
+
+def test_400_sistematico_corta_la_etapa_con_el_motivo_de_ml_sin_anotar_miles_de_filas(sf, sim):
+    def get(url, params, headers):
+        if url.endswith("/items/visits"):
+            raise _rq.HTTPError("400", response=_R(400, '{"message":"maximum amount of items to query is 1","status":400}'))
+        return sim(url, params, headers)
+    big = MLSimulado(n_por_cuenta=60, semilla=3)
+    cid = _nueva(sf, pasos=("items", "visitas"), cuentas=("IT",))
+    assert S.ejecutar(sf, cid, get_fn=lambda u, p, h: (get(u, p, h) if u.endswith("/items/visits") else big(u, p, h)), token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA) == "error"
+    e = S.estado(sf, cid)["corrida"]
+    assert "EtapaCortada" in e["error"] and "maximum amount of items" in e["error"] and "Probar conexión" in e["error"]
+    assert _cant(sf, RmlFallo, corrida_id=cid) == 30                                         # se cortó a los 30, no a los miles
+    f = S.estado(sf, cid)["corrida"]["fallos_detalle"][0]
+    assert f["http_status"] == 400 and "maximum amount" in f["cuerpo"] and f["etapa"] == "visitas"
+    assert "items" in e["hechos"][0]                                                         # lo ya bajado (publicaciones) quedó guardado y marcado
+
+
+def test_visitas_forma_desconocida_se_anota_y_no_guarda_ceros(sf, sim):
+    def get(url, params, headers):
+        if url.endswith("/items/visits"):
+            return {"algo": "raro"}
+        return sim(url, params, headers)
+    cid = _nueva(sf, pasos=("items", "visitas"), cuentas=("IT",))
+    S.ejecutar(sf, cid, get_fn=get, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA)
+    with sf() as db:
+        assert db.execute(select(func.count()).select_from(RmlCheckpoint).where(RmlCheckpoint.nombre == "visitas_IT.jsonl")).scalar() == 0
+    assert S.estado(sf, cid)["corrida"]["fallos_detalle"][0]["error"] == "FormaInesperada"
+
+
+def _get_403(sim, malos, solo_con_attributes=False):
+    """ML simulado que rechaza con 403: los lotes que traen algún id malo; o, si `solo_con_attributes`, cualquier lote que pida `attributes`."""
+    cuerpo = '{"message":"Rechazado de prueba","error":"forbidden","status":403,"token":"%s"}' % TOKEN_FALSO
+
+    def get(url, params, headers):
+        if url.endswith("/items") and "ids" in params:
+            ids = params["ids"].split(",")
+            if (solo_con_attributes and "attributes" in params) or (not solo_con_attributes and any(i in malos for i in ids)):
+                raise MLSinAcceso(url, _R(403, cuerpo))
+        if re.search(r"/items/[A-Z]{3}\d+$", url):                   # `/items/{id}` suelto: el simulador solo tiene el multiget; ML devuelve el cuerpo directo
+            iid = url.rsplit("/", 1)[-1]
+            if iid in malos:
+                raise MLSinAcceso(url, _R(403, cuerpo))
+            return sim(f"{API}/items", {"ids": iid}, headers)[0]["body"]
+        return sim(url, params, headers)
+    return get
+
+
+def test_403_en_el_lote_se_aisla_item_por_item_y_se_baja_todo_lo_demas(sf, sim):
+    ids = _ids_it(sim)
+    malos = {ids[3], ids[7]}
+    cid = _nueva(sf, pasos=("items",), cuentas=("IT",))
+    assert S.ejecutar(sf, cid, get_fn=_get_403(sim, malos), token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA) == "completa"   # un rechazo definitivo no deja la etapa en error
+    assert _cant(sf, RmlPublicacion, corrida_id=cid) == 12 - 2                              # todo lo que ML sí entrega, bajado
+    e = S.estado(sf, cid)["corrida"]
+    assert sum(r["cantidad"] for r in e["rechazos"]) == 2 and e["rechazos"][0]["http_status"] == 403 and e["rechazos"][0]["estado"] in ("active", "paused", "under_review", "inactive")
+    r403 = [f for f in e["fallos_detalle"] if f["http_status"] == 403]
+    assert r403 and all("Rechazado de prueba" in f["cuerpo"] for f in r403) and all(f["parametros"] for f in r403)
+    assert TOKEN_FALSO not in _json.dumps(e)                                                 # ni el cuerpo ni nada de lo que ve el panel lleva el token
+    assert {x["parametros"] for x in e["fallos_resumen"]} >= {"una sola publicación, sin attributes"}
+    with sf() as db:
+        assert TOKEN_FALSO not in " ".join(r.cuerpo for r in db.execute(select(RmlFallo)).scalars())
+
+
+def test_403_por_attributes_se_detecta_y_el_resto_va_sin_attributes(sf, sim):
+    cid = _nueva(sf, pasos=("items",), cuentas=("IT",))
+    pedidos = []
+    g = _get_403(sim, set(), solo_con_attributes=True)
+    S.ejecutar(sf, cid, get_fn=lambda u, p, h: (pedidos.append(dict(p)), g(u, p, h))[1], token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA)
+    assert _cant(sf, RmlPublicacion, corrida_id=cid) == 12 and S.estado(sf, cid)["corrida"]["estado"] == "completa"
+    multi = [p for p in pedidos if "ids" in p and "," in p["ids"]]
+    assert "attributes" in multi[0] and all("attributes" not in p for p in multi[2:])        # tras el primer rechazo, ya no los pide
+    assert AlmacenDB(sf, cid).leer_json("items_modo.json") == {"con_attributes": False}
+    assert _cant(sf, RmlFallo, corrida_id=cid) == 1                                          # un solo fallo anotado: el del lote con attributes
+
+
+def test_reanudar_no_vuelve_a_pedir_las_rechazadas_y_reintenta_las_que_no_respondieron(sf, sim):
+    ids = _ids_it(sim)
+    cid = _nueva(sf, pasos=("items",), cuentas=("IT",))
+    S.ejecutar(sf, cid, get_fn=_get_403(sim, {ids[0]}), token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA)
+    pedidos = []
+    ext = Extractor(AlmacenDB(sf, cid), get_fn=lambda u, p, h: (pedidos.append(u), sim(u, p, h))[1], token_fn=lambda c: "x", hoy=HOY, log=NADA)
+    ext.publicaciones("IT")
+    assert not [u for u in pedidos if u.endswith("/items") or "/items/MLA" in u]            # nada por bajar: ni las bajadas ni la rechazada se piden de nuevo
+
+
+def test_probar_conexion_muestra_cada_etapa_sin_tokens(sf, sim):
+    from reestructura_ml.prueba import probar
+    ids = _ids_it(sim)
+    g = _get_403(sim, {ids[1]})
+
+    def get(u, p, h):
+        if "time_window" in u:
+            raise _rq.HTTPError("404", response=_R(404, '{"message":"no existe de prueba"}'))
+        return g(u, p, h)
+    r = probar(("IT",), get_fn=get, token_fn=lambda c: TOKEN_FALSO, ecom_fn=lambda: {"costos": {"a": 1}}, tc_fn=TC_FN, hoy=HOY)
+    etapas = {f["etapa"] for f in r["filas"]}
+    assert {"ids", "items", "visitas", "categorias", "ventas", "reputacion", "tc", "ecom"} <= etapas
+    por_pub = [f for f in r["filas"] if f["etapa"] == "items" and f["publicacion"]]
+    assert len(por_pub) == 5 and sum(1 for f in por_pub if f["http"] == 403) == 1
+    assert any("sin attributes" in f["pedido"].lower() for f in r["filas"])
+    assert r["ok"] is False and any("HTTP 403" in c for c in r["conclusion"]) and any("HTTP 404" in c and "alternativa" not in c for c in r["conclusion"])
+    assert TOKEN_FALSO not in _json.dumps(r)
+
+
+def test_probar_conexion_endpoint_es_solo_admin_y_solo_lectura(cliente, monkeypatch):
+    import reestructura_ml.prueba as P
+    c, h, _ = cliente
+    monkeypatch.setattr(P, "probar", lambda cuentas: {"ok": True, "filas": [], "conclusion": [], "muestra": 5, "cuentas": cuentas})
+    assert c.post("/reestructura-ml/probar-conexion", json={}).status_code in (401, 403)                      # sin sesión
+    assert c.post("/reestructura-ml/probar-conexion", json={}, headers=h("natalia")).status_code == 403       # con el módulo pero sin ser admin
+    r = c.post("/reestructura-ml/probar-conexion", json={"cuentas": ["IT"]}, headers=h("maxx"))
+    assert r.status_code == 200 and r.json()["cuentas"] == ["IT"]
+    src = open(P.__file__, encoding="utf-8").read()
+    assert "requests.post" not in src and "requests.put" not in src and "requests.delete" not in src and "requests.patch" not in src
+
+
+def test_el_panel_tiene_probar_conexion_solo_dentro_de_las_acciones_del_admin_y_el_js_compila():
+    import os, subprocess
+    from scripts.paridad_margenes import extraer_funcion
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "index.html"), encoding="utf-8").read()
+    acciones = src[src.index('id="rml-acciones"'):src.index('id="rml-prueba"')]
+    assert 'id="rml-probar"' in acciones                                                     # dentro del bloque que el panel muestra solo al admin
+    assert "/probar-conexion" in extraer_funcion(src, "rmlProbar") and "'POST'" in extraer_funcion(src, "rmlProbar")
+    js = "".join(extraer_funcion(src, f) for f in ("rmlProbar", "rmlRefrescar", "rmlAccion"))
+    js = js.replace("function ", "async function ")                                          # extraer_funcion descarta el `async`
+    r = subprocess.run(["node", "-e", f"new (async()=>{{}}).constructor({_json.dumps(js)});"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[:300]                                                 # sintaxis válida

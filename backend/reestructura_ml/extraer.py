@@ -13,8 +13,12 @@ import time
 from datetime import date, timedelta
 from typing import Callable, Iterable
 
+import requests
+
 from ml_auth import SELLERS, token_de
 from ml_full import MLCuotaAgotada, MLSinAcceso, _get_real
+
+from .http_ml import describir, limpiar, motivo
 
 API = "https://api.mercadolibre.com"
 ESTADOS_DEFECTO = ("active", "paused", "under_review", "inactive")
@@ -33,6 +37,13 @@ GetFn = Callable[[str, dict, dict], object]
 
 class Interrumpida(Exception):
     """La corrida debe cortarse (otra instancia la tomó o se canceló). No es un fallo de ML: no se anota ni se traga."""
+
+
+class EtapaCortada(RuntimeError):
+    """ML rechazó `LIMITE_SEGUIDOS` pedidos seguidos de una etapa sin aceptar ninguno: algo es sistemático (parámetro, permiso, token). Se corta para no anotar miles de fallos iguales."""
+
+
+LIMITE_SEGUIDOS = 30
 
 
 # Ritmo propio de la extracción dentro del servicio de producción: comparte token y cuota de ML con los demás módulos, así que va más lento que `ml_full`.
@@ -134,6 +145,9 @@ class Extractor:
             self.hoy = hoy or date.today()
             self.alm.escribir_json("meta.json", {"hoy": self.hoy.isoformat()})
         self.fallos = 0
+        self.pendiente = 0            # fallos TRANSITORIOS (429/503/timeout) desde que se puso en 0: la etapa quedó incompleta y «Reanudar» tiene que reintentarla
+        self._seguidos: dict[str, int] = {}
+        self.con_attributes = (self.alm.leer_json("items_modo.json", {}) or {}).get("con_attributes", True)   # False = ML rechazó el pedido con `attributes` y aceptó sin él
 
     # ── utilidades ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
     def _get(self, url: str, params: dict, headers: dict):
@@ -151,15 +165,33 @@ class Extractor:
     def _headers(self, cuenta: str) -> dict:
         return {"Authorization": f"Bearer {self._token(cuenta)}"}
 
-    def _intentar(self, etapa: str, cuenta: str, detalle: str, url: str, params: dict, headers: dict | None = None):
-        """GET tolerante: devuelve None (y anota el fallo) si ML rechaza (403) o no responde tras los reintentos."""
+    def _pedir(self, etapa: str, cuenta: str, detalle: str, url: str, params: dict, headers: dict | None = None, parametros: str = "", corte: bool = True):
+        """GET tolerante. Devuelve `(datos, None)` si ML respondió bien, o `(None, info)` con `info = {status, cuerpo, transitorio}` si no.
+        Todo fallo queda en `fallos.jsonl` / `rml_fallo` con el código HTTP, el cuerpo de ML (sin tokens) y los parámetros del pedido. Si `corte`, `LIMITE_SEGUIDOS` fallos
+        seguidos de la etapa sin ningún pedido bueno levantan `EtapaCortada`."""
         try:
-            return self._get(url, params, headers if headers is not None else self._headers(cuenta))
-        except (MLSinAcceso, MLCuotaAgotada) as e:
+            d = self._get(url, params, headers if headers is not None else self._headers(cuenta))
+        except (MLSinAcceso, MLCuotaAgotada, requests.RequestException) as e:
+            status, cuerpo, trans = describir(e)
+            cuerpo = limpiar(cuerpo)
             self.fallos += 1
-            self.alm.anexar("fallos.jsonl", {"etapa": etapa, "cuenta": cuenta, "detalle": detalle, "error": type(e).__name__})
-            self.log(f"  ! {etapa} {cuenta}: {type(e).__name__} en {detalle} (anotado en fallos.jsonl)")
-            return None
+            if trans:
+                self.pendiente += 1
+            self.alm.anexar("fallos.jsonl", {"etapa": etapa, "cuenta": cuenta, "detalle": detalle, "error": type(e).__name__, "http_status": status, "cuerpo": cuerpo, "parametros": parametros})
+            self.log(f"  ! {etapa} {cuenta}: {type(e).__name__} HTTP {status} en {detalle} (anotado en fallos)")
+            if corte:
+                self._seguidos[etapa] = self._seguidos.get(etapa, 0) + 1
+                if self._seguidos[etapa] >= LIMITE_SEGUIDOS:
+                    raise EtapaCortada(f"{etapa} {cuenta}: ML rechazó {LIMITE_SEGUIDOS} pedidos seguidos sin aceptar ninguno (último: HTTP {status} {motivo(cuerpo) or 'sin cuerpo'}; pedido: {parametros or detalle}). "
+                                       "Es algo sistemático: usá «Probar conexión» para ver qué responde ML antes de reanudar.") from e
+            return None, {"status": status, "cuerpo": cuerpo, "transitorio": trans}
+        if corte:
+            self._seguidos[etapa] = 0
+        return d, None
+
+    def _intentar(self, etapa: str, cuenta: str, detalle: str, url: str, params: dict, headers: dict | None = None, parametros: str = ""):
+        """GET tolerante: devuelve None (y anota el fallo con código y cuerpo) si ML rechaza o no responde tras los reintentos."""
+        return self._pedir(etapa, cuenta, detalle, url, params, headers, parametros)[0]
 
     # ── 1. publicaciones ────────────────────────────────────────────────────────────────────────────────────────────────────────────
     def ids_publicaciones(self, cuenta: str, estados: Iterable[str] = ESTADOS_DEFECTO) -> list[str]:
@@ -189,24 +221,67 @@ class Extractor:
                 self.log(f"  {cuenta} {estado}: {len(guardado[estado])} publicaciones")
         return [i for e in estados for i in guardado.get(e, [])]
 
+    def _guardar_rechazo(self, cuenta: str, iid: str, status, cuerpo: str, estado: str | None) -> None:
+        """Publicación que ML rechaza de forma definitiva (403/404…): queda en `items_rechazados_<cuenta>.json` con el motivo y NO se vuelve a pedir en cada reanudación."""
+        rech = self.alm.leer_json(f"items_rechazados_{cuenta}.json", {})
+        rech[iid] = {"http": status, "motivo": motivo(cuerpo), "estado": estado}
+        self.alm.escribir_json(f"items_rechazados_{cuenta}.json", rech)
+
+    def _items_de_respuesta(self, cuenta: str, d, estado_de: dict) -> list[dict]:
+        """Procesa un multiget: devuelve los cuerpos buenos; los ítems que ML contesta con otro código se anotan (los definitivos quedan como rechazados)."""
+        buenos = []
+        for e in d if isinstance(d, list) else [d]:
+            body = e.get("body") if isinstance(e, dict) and "body" in e else e
+            code = e.get("code") if isinstance(e, dict) else None
+            if code not in (None, 200):
+                iid = str((body or {}).get("id") or "")
+                cuerpo = limpiar(json.dumps(body, ensure_ascii=False) if body else "")[:600]
+                self.fallos += 1
+                self.alm.anexar("fallos.jsonl", {"etapa": "items", "cuenta": cuenta, "detalle": iid, "error": f"code {code}", "http_status": code, "cuerpo": cuerpo, "parametros": "respuesta de un ítem dentro del lote"})
+                if isinstance(code, int) and code >= 500:
+                    self.pendiente += 1
+                elif iid:
+                    self._guardar_rechazo(cuenta, iid, code, cuerpo, estado_de.get(iid))
+                continue
+            if body and body.get("id"):
+                buenos.append(body)
+        return buenos
+
+    def _bajar_lote_items(self, cuenta: str, lote: list[str], estado_de: dict) -> list[dict]:
+        """Un lote de `/items`. Si ML lo rechaza con 403/400 se prueba (1) el mismo lote SIN `attributes` y, si también falla, (2) ÍTEM POR ÍTEM: así se aísla qué publicaciones
+        o qué parámetro disparan el rechazo, se baja todo lo que ML sí entrega y cada rechazo definitivo queda con su código y cuerpo."""
+        for con in ([True, False] if self.con_attributes else [False]):
+            params = {"ids": ",".join(lote)}
+            if con:
+                params["attributes"] = ATRIBUTOS_ITEM
+            d, info = self._pedir("items", cuenta, f"{len(lote)} ids desde {lote[0]}", f"{API}/items", params, parametros=f"lote de {len(lote)} publicaciones, {'con' if con else 'sin'} attributes")
+            if info is None:
+                if not con and self.con_attributes:
+                    self.con_attributes = False
+                    self.alm.escribir_json("items_modo.json", {"con_attributes": False})
+                    self.log("  ML aceptó el lote SIN `attributes` después de rechazarlo con ellos: el resto va sin `attributes`")
+                return self._items_de_respuesta(cuenta, d, estado_de)
+            if info["transitorio"]:
+                return []                 # 429/503/timeout: queda sin bajar y «Reanudar» lo reintenta
+        buenos = []
+        for iid in lote:
+            d, info = self._pedir("items", cuenta, iid, f"{API}/items/{iid}", {}, parametros="una sola publicación, sin attributes", corte=False)
+            if info is None:
+                buenos += self._items_de_respuesta(cuenta, d, estado_de)
+            elif not info["transitorio"]:
+                self._guardar_rechazo(cuenta, iid, info["status"], info["cuerpo"], estado_de.get(iid))
+        return buenos
+
     def publicaciones(self, cuenta: str, estados: Iterable[str] = ESTADOS_DEFECTO) -> int:
         ids = self.ids_publicaciones(cuenta, estados)
-        hechos = {r["id"] for r in self.alm.leer_jsonl(f"items_{cuenta}.jsonl")}
+        estado_de = {i: e for e, lista in (self.alm.leer_json(f"ids_{cuenta}.json", {}) or {}).items() for i in lista}
+        hechos = {r["id"] for r in self.alm.leer_jsonl(f"items_{cuenta}.jsonl")} | set(self.alm.leer_json(f"items_rechazados_{cuenta}.json", {}) or {})
         pend = [i for i in ids if i not in hechos]
         self.log(f"{cuenta}: {len(ids)} publicaciones, {len(pend)} por bajar")
         for k, lote in enumerate(_lotes(pend, 20)):
             self.progreso("items", cuenta, k * 20, len(pend))
-            d = self._intentar("items", cuenta, f"{len(lote)} ids desde {lote[0]}", f"{API}/items", {"ids": ",".join(lote), "attributes": ATRIBUTOS_ITEM})
-            if d is None:
-                continue
-            for e in d:
-                body = e.get("body") if isinstance(e, dict) and "body" in e else e
-                if isinstance(e, dict) and e.get("code") not in (None, 200):
-                    self.fallos += 1
-                    self.alm.anexar("fallos.jsonl", {"etapa": "items", "cuenta": cuenta, "detalle": str((body or {}).get("id") or ""), "error": f"code {e.get('code')}"})
-                    continue
-                if body and body.get("id"):
-                    self.alm.anexar(f"items_{cuenta}.jsonl", _reducir_item(body))
+            for body in self._bajar_lote_items(cuenta, lote, estado_de):
+                self.alm.anexar(f"items_{cuenta}.jsonl", _reducir_item(body))
         return len(self.alm.leer_jsonl(f"items_{cuenta}.jsonl"))
 
     # ── 2. ventas (órdenes pagas, por día) ──────────────────────────────────────────────────────────────────────────────────────────
@@ -271,19 +346,21 @@ class Extractor:
     # ── 3. visitas (por tramos de ~90 días) ─────────────────────────────────────────────────────────────────────────────────────────
     @staticmethod
     def _parsear_visitas(d) -> dict[str, int]:
-        """Acepta lista [{item_id,total_visits}] o dict {item_id: n} (la forma exacta se confirma con `smoke`)."""
+        """Visitas por publicación a partir de lo que devuelve ML. Reconoce: un objeto `{item_id, total_visits}`, una lista de ellos o un dict `{MLA…: n}`.
+        Si la forma es otra devuelve {} (el llamador lo anota como fallo: NO se guarda un 0 inventado)."""
         if isinstance(d, dict):
-            if "results" in d and isinstance(d["results"], list):
-                d = d["results"]
-            else:
-                return {k: int(v) for k, v in d.items() if isinstance(v, (int, float))}
+            if d.get("item_id") is not None and ("total_visits" in d or "visits" in d):
+                return {str(d["item_id"]): int(d.get("total_visits", d.get("visits", 0)) or 0)}
+            return {k: int(v) for k, v in d.items() if re.match(r"^[A-Z]{3}\d+$", str(k)) and isinstance(v, (int, float))}
         out = {}
-        for e in d or []:
+        for e in d if isinstance(d, list) else []:
             if isinstance(e, dict) and e.get("item_id"):
                 out[e["item_id"]] = int(e.get("total_visits", e.get("visits", 0)) or 0)
         return out
 
     def visitas(self, cuenta: str) -> int:
+        """`/items/visits` acepta UN solo ítem por pedido (ML: «maximum amount of items to query is 1»): un pedido por publicación y tramo, guardado de a 50 para no perder
+        nada si se corta. Una respuesta que no se reconoce o un rechazo se anota con código y cuerpo; nunca se guarda un 0 por las dudas."""
         ids = [r["id"] for r in self.alm.leer_jsonl(f"items_{cuenta}.jsonl")]
         hechos = {(r["tramo"], i) for r in self.alm.leer_jsonl(f"visitas_{cuenta}.jsonl") for i in r["visitas"]}
         for t in range(len(BORDES_VISITAS) - 1):
@@ -293,14 +370,26 @@ class Extractor:
             hasta = self.hoy - timedelta(days=a)
             pend = [i for i in ids if (t, i) not in hechos]
             self.log(f"{cuenta}: visitas tramo {t} ({desde}..{hasta}), {len(pend)} publicaciones")
-            for k, lote in enumerate(_lotes(pend, 50)):
+            for k, grupo in enumerate(_lotes(pend, 50)):
                 self.progreso("visitas", cuenta, k * 50, len(pend), f"tramo {t + 1} de {len(BORDES_VISITAS) - 1}")
-                d = self._intentar("visitas", cuenta, f"tramo {t}, {len(lote)} ids", f"{API}/items/visits",
-                                   {"ids": ",".join(lote), "date_from": desde.isoformat(), "date_to": hasta.isoformat()})
-                if d is None:
-                    continue
-                v = self._parsear_visitas(d)
-                self.alm.anexar(f"visitas_{cuenta}.jsonl", {"tramo": t, "visitas": {i: v.get(i, 0) for i in lote}})
+                bajadas: dict[str, int] = {}
+                for iid in grupo:
+                    d, info = self._pedir("visitas", cuenta, f"tramo {t}, {iid}", f"{API}/items/visits", {"ids": iid, "date_from": desde.isoformat(), "date_to": hasta.isoformat()},
+                                          parametros="un ítem por pedido")
+                    if info is not None:
+                        continue
+                    v = self._parsear_visitas(d)
+                    if iid not in v:
+                        self.fallos += 1
+                        self.alm.anexar("fallos.jsonl", {"etapa": "visitas", "cuenta": cuenta, "detalle": f"tramo {t}, {iid}", "error": "FormaInesperada", "http_status": 200,
+                                                          "cuerpo": limpiar(json.dumps(d, ensure_ascii=False))[:600], "parametros": "un ítem por pedido"})
+                        self._seguidos["visitas"] = self._seguidos.get("visitas", 0) + 1
+                        if self._seguidos["visitas"] >= LIMITE_SEGUIDOS:
+                            raise EtapaCortada(f"visitas {cuenta}: ML contestó {LIMITE_SEGUIDOS} veces seguidas con una forma que no se reconoce (ver el cuerpo en los fallos); usá «Probar conexión».")
+                        continue
+                    bajadas[iid] = v[iid]
+                if bajadas:
+                    self.alm.anexar(f"visitas_{cuenta}.jsonl", {"tramo": t, "visitas": bajadas})
         return len(self.alm.leer_jsonl(f"visitas_{cuenta}.jsonl"))
 
     # ── 4. categorías, catálogo (por GTIN) y reputación ─────────────────────────────────────────────────────────────────────────────
@@ -400,7 +489,7 @@ def smoke(ext: Extractor, cuenta: str) -> None:
     it = ext._get(f"{API}/items", {"ids": ",".join(ids[:3]), "attributes": ATRIBUTOS_ITEM}, h)
     print("items multiget -> claves de la 1.ª:", sorted((it[0].get("body") or {}).keys()))
     hoy = ext.hoy
-    v = ext._get(f"{API}/items/visits", {"ids": ",".join(ids[:3]), "date_from": (hoy - timedelta(days=90)).isoformat(), "date_to": hoy.isoformat()}, h)
+    v = ext._get(f"{API}/items/visits", {"ids": ids[0], "date_from": (hoy - timedelta(days=90)).isoformat(), "date_to": hoy.isoformat()}, h)
     print("items/visits ->", json.dumps(v)[:300], "| parseado:", ext._parsear_visitas(v))
     o = ext._get(f"{API}/orders/search", {"seller": sid, "order.status": "paid", "limit": 2, "order.date_closed.from": f"{(hoy - timedelta(days=7)).isoformat()}T00:00:00.000-03:00"}, h)
     print("orders/search -> total", (o.get("paging") or {}).get("total"), "| claves de orden:", sorted((o.get("results") or [{}])[0].keys())[:12])

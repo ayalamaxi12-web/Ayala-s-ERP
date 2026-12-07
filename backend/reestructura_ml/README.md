@@ -44,7 +44,7 @@ No hay fórmulas propias: `margen.py` llama a `rentabilidad.motor_precios.precio
 
 ## Qué hay que confirmar contra la API real (no se pudo probar sin credenciales)
 
-1. **`GET /items/visits?ids=..&date_from=..&date_to=..`** (visitas por lote): forma de la respuesta y tope de ids/rango. `smoke` lo imprime; si difiere, se ajusta `Extractor._parsear_visitas` / el tamaño de lote.
+1. **`GET /items/visits?ids=<UN id>&date_from=..&date_to=..`**: ML acepta **un solo ítem por pedido** (error real: «maximum amount of items to query is 1»), así que la extracción hace un pedido por publicación y tramo. La forma exacta de la respuesta se confirma con «Probar conexión» (muestra qué devuelve para 5 publicaciones, incluida la alternativa `/items/{id}/visits/time_window`); si difiere, se ajusta `Extractor._parsear_visitas`. Una forma no reconocida se anota como fallo (`FormaInesperada`), nunca como 0.
 2. **`GET /products/search?product_identifier=<GTIN>`** (¿existe producto de catálogo para ese GTIN?).
 3. **Ecom**: el repo no documenta el esquema de inventario ni cómo viene el SKU en `/api/mt_listings`; por eso el cruce con Ecom lee CSV con contrato fijo.
 
@@ -54,3 +54,12 @@ No hay fórmulas propias: `margen.py` llama a `rentabilidad.motor_precios.precio
 - **Margen**: proyectado (precio publicado hoy × costo vigente × TC de hoy); ver sección «Margen neto» arriba.
 - **Reputación** es por cuenta (no por categoría). **Posicionamiento** no se mide: se muestra la participación en ventas $ por cuenta.
 - La **decisión** propuesta es un snapshot con los cortes de arranque; la **clase** en la planilla es una fórmula viva sobre «Parámetros».
+
+
+## Fallos de ML, «Probar conexión» y «Reanudar»
+
+- Todo pedido que falla queda en `rml_fallo` con **código HTTP**, **cuerpo de la respuesta de ML** (sin tokens: `http_ml.limpiar`) y los **parámetros del pedido** («lote de 20, con attributes», «una sola publicación», «un ítem por pedido»). El panel los agrupa por tipo.
+- Un lote de `/items` rechazado con 403/400 se reintenta **sin `attributes`** (si así entra, el resto de la corrida va sin ellos) y, si sigue fallando, **publicación por publicación**: se baja todo lo que ML entrega y cada rechazo definitivo queda en `items_rechazados_<cuenta>` con estado de la publicación, código y motivo (no se vuelve a pedir en cada reanudación).
+- Si ML rechaza 30 pedidos seguidos de una etapa sin aceptar ninguno, la etapa se corta con el motivo (algo sistemático) en vez de anotar miles de fallos iguales.
+- Una etapa con pedidos **sin respuesta** (429/503/timeout) no se da por hecha: la corrida termina en «Error» y **Reanudar** la repite pidiendo solo lo que falta.
+- **Probar conexión** (solo admin, `POST /reestructura-ml/probar-conexion`): 5 publicaciones por cuenta, una fila por pedido de cada etapa. Solo GET.

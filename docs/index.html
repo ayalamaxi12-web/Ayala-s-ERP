@@ -1945,7 +1945,9 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
     <div id="rml-acciones" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
       <button type="button" class="btn" id="rml-iniciar" onclick="rmlAccion('iniciar')">Iniciar extracción</button>
       <button type="button" class="btn" id="rml-reanudar" onclick="rmlAccion('reanudar')" title="Si la extracción quedó trabada o en error: retoma sin repetir lo ya bajado">Reanudar</button>
+      <button type="button" class="btn" id="rml-probar" onclick="rmlProbar()" title="Pide 5 publicaciones por cuenta a Mercado Libre, etapa por etapa, y muestra qué responde cada pedido (solo lectura). Conviene antes de la corrida larga.">Probar conexión</button>
     </div>
+    <div id="rml-prueba" style="margin-top:12px"></div>
   </div>
 </div>
 <div id="page-posventa-ml" class="page">
@@ -2933,7 +2935,8 @@ async function rmlRefrescar(){
       qs('rml-estado').innerHTML='<b>'+ES[c.estado]+'</b>'+(c.estado==='en_curso'&&c.etapa?' — '+acEsc(c.etapa)+(c.cuenta_actual?' ('+acEsc(c.cuenta_actual)+')':''):'')+' · iniciada por '+acEsc(c.iniciado_por||'?')+' · corte '+acEsc(c.hoy);
       const pct=c.estado==='completa'?100:(c.total?Math.round(100*c.hecho/c.total):0);qs('rml-barra').style.width=pct+'%';
       qs('rml-detalle').textContent=(c.total?c.hecho.toLocaleString('es-AR')+' de '+c.total.toLocaleString('es-AR')+(c.detalle?' · '+c.detalle:''):c.detalle||'')+(pub?(c.total||c.detalle?' · ':'')+'Publicaciones bajadas → '+pub:'')+(c.estado==='en_curso'&&c.latido_hace_seg!=null&&c.latido_hace_seg>120?' · ⚠ sin latido hace '+c.latido_hace_seg+' s (se retoma sola; si no, «Reanudar»)':'');
-      qs('rml-fallos').innerHTML=c.fallos?'⚠ '+c.fallos+' lote(s) que ML rechazó o no respondió (los datos pueden estar incompletos): '+(c.fallos_detalle||[]).slice(0,5).map(f=>acEsc(f.etapa+' '+f.cuenta+' '+f.error)).join('; ')+'.':'';
+      qs('rml-fallos').innerHTML=c.fallos?'⚠ '+c.fallos+' pedido(s) que ML rechazó o no respondió (los datos pueden estar incompletos). Por tipo: '+(c.fallos_resumen||[]).slice(0,6).map(f=>'<b>'+acEsc(f.etapa+(f.cuenta?' '+f.cuenta:''))+'</b> · HTTP '+(f.http_status==null?'sin respuesta':f.http_status)+' · '+f.cantidad+' × ('+acEsc(f.parametros||f.error)+')'+(f.ejemplo?' — ML dijo: «'+acEsc(f.ejemplo.slice(0,110))+'»':'')).join('<br>')+'.':'';
+      if((c.rechazos||[]).length)qs('rml-fallos').innerHTML+='<br>Publicaciones que ML rechaza de forma definitiva al bajarlas: '+c.rechazos.map(r=>acEsc(r.cuenta)+' · '+acEsc(r.estado)+' · HTTP '+r.http_status+' · '+r.cantidad+(r.motivo?' ('+acEsc(r.motivo)+')':'')).join('; ')+'.';
       if(c.estado==='error')qs('rml-fallos').innerHTML+=' <b>'+acEsc(c.error)+'</b>';
     }
     const adm=rmlEsAdmin(),run=c&&c.estado==='en_curso';
@@ -2944,6 +2947,15 @@ async function rmlRefrescar(){
   }
   const pg2=qs('page-reestructura-ml');if(!pg2||!pg2.classList.contains('active'))return;   // solo con la pantalla abierta
   clearTimeout(RML.timer);RML.timer=setTimeout(rmlRefrescar,RML.fallos?RML_ESPERAS[Math.min(RML.fallos-1,RML_ESPERAS.length-1)]:(RML.corrida&&RML.corrida.estado==='en_curso')?4000:15000);
+}
+async function rmlProbar(){
+  const b=qs('rml-probar'),out=qs('rml-prueba');b.disabled=true;out.innerHTML='<span class="cr-sub">Probando con 5 publicaciones por cuenta, etapa por etapa… puede tardar un minuto.</span>';
+  try{
+    const r=await rmlLlamar('/probar-conexion','POST');
+    const fila=f=>'<tr style="'+(f.ok===false?'color:#b91c1c':f.ok===null?'color:#a16207':'')+'"><td>'+acEsc(f.etapa)+'</td><td>'+acEsc(f.cuenta||'—')+'</td><td>'+acEsc(f.publicacion||'')+'</td><td>'+acEsc(f.pedido)+'</td><td>'+(f.http==null?'—':f.http)+'</td><td>'+acEsc(f.resultado)+(f.cuerpo?'<br><small>ML: '+acEsc(f.cuerpo)+'</small>':'')+'</td></tr>';
+    out.innerHTML='<div class="cr-sub" style="margin-bottom:6px"><b>'+(r.ok?'✔ Todos los pedidos de la muestra respondieron bien.':'✖ Hay pedidos que ML rechazó:')+'</b>'+(r.conclusion||[]).map(x=>'<br>• '+acEsc(x)).join('')+'</div><div style="overflow:auto;max-height:420px"><table class="tabla-compacta" style="width:100%;font-size:12px"><thead><tr><th>Etapa</th><th>Cuenta</th><th>Publicación</th><th>Pedido</th><th>HTTP</th><th>Qué respondió</th></tr></thead><tbody>'+(r.filas||[]).map(fila).join('')+'</tbody></table></div>';
+  }catch(e){out.innerHTML='<span class="cr-sub" style="color:#b91c1c">No se pudo probar: '+acEsc(e.message)+'</span>';}
+  b.disabled=false;
 }
 async function rmlAccion(a){try{await rmlLlamar('/extraccion/'+a,'POST');toast(a==='iniciar'?'Extracción iniciada':'Extracción reanudada');}catch(e){toast(e.message,'error');}rmlRefrescar();}
 

@@ -782,4 +782,7 @@ class RmlFallo(Base):
     cuenta: Mapped[str] = mapped_column(String(8), default="")
     detalle: Mapped[str] = mapped_column(String(300), default="")
     error: Mapped[str] = mapped_column(String(120), default="")
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)       # código HTTP que devolvió ML (None si no hubo respuesta: timeout, corte de red)
+    cuerpo: Mapped[str] = mapped_column(String(600), default="")                   # cuerpo de la respuesta de ML, sin tokens (`ml_http.limpiar`)
+    parametros: Mapped[str] = mapped_column(String(200), default="")               # qué se pidió (p. ej. «con attributes», «un solo ítem»): para saber qué dispara el rechazo
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

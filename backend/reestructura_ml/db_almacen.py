@@ -56,7 +56,7 @@ class AlmacenDB:
                                    .order_by(RmlPublicacion.item_id)).scalars().all()
                 return [json.loads(x) for x in filas]
             if nombre == "fallos.jsonl":
-                return [{"etapa": r.etapa, "cuenta": r.cuenta, "detalle": r.detalle, "error": r.error}
+                return [{"etapa": r.etapa, "cuenta": r.cuenta, "detalle": r.detalle, "error": r.error, "http_status": r.http_status, "cuerpo": r.cuerpo or "", "parametros": r.parametros or ""}
                         for r in db.execute(select(RmlFallo).where(RmlFallo.corrida_id == self.corrida).order_by(RmlFallo.id)).scalars()]
             filas = db.execute(select(RmlCheckpoint.datos).where(RmlCheckpoint.corrida_id == self.corrida, RmlCheckpoint.nombre == nombre)
                                .order_by(RmlCheckpoint.id)).scalars().all()
@@ -73,7 +73,9 @@ class AlmacenDB:
                     fila.corrida_id, fila.cuenta, fila.datos, fila.actualizado = self.corrida, m.group(1), json.dumps(obj, ensure_ascii=False), _ahora()
             elif nombre == "fallos.jsonl":
                 db.add(RmlFallo(corrida_id=self.corrida, etapa=str(obj.get("etapa", ""))[:24], cuenta=str(obj.get("cuenta", ""))[:8],
-                                detalle=str(obj.get("detalle", ""))[:300], error=str(obj.get("error", ""))[:120], creado=_ahora()))
+                                detalle=str(obj.get("detalle", ""))[:300], error=str(obj.get("error", ""))[:120], creado=_ahora(),
+                                http_status=obj.get("http_status") if isinstance(obj.get("http_status"), int) else None,
+                                cuerpo=str(obj.get("cuerpo", ""))[:600], parametros=str(obj.get("parametros", ""))[:200]))
             else:
                 db.add(RmlCheckpoint(corrida_id=self.corrida, nombre=nombre, datos=json.dumps(obj, ensure_ascii=False)))
 

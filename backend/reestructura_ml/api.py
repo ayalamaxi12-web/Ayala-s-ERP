@@ -90,3 +90,16 @@ async def cancelar(request: Request):
     _usuario(request, solo_admin=True)
     from rentabilidad import db as _db
     return {"ok": await run_in_threadpool(lambda: servicio.cancelar(_db.sesion))}
+
+
+@router.post("/probar-conexion")
+async def probar_conexion(request: Request):
+    """Muestra chica (5 publicaciones por cuenta) contra la API real de ML, etapa por etapa: qué responde cada pedido, con código HTTP y cuerpo (sin tokens). Solo lectura. Solo admin."""
+    _usuario(request, solo_admin=True)
+    try:
+        b = await request.json()
+    except ValueError:
+        b = {}
+    cuentas = [c for c in ((b or {}).get("cuentas") or servicio.CUENTAS_DEFECTO) if c in servicio.CUENTAS_DEFECTO] if isinstance(b, dict) else list(servicio.CUENTAS_DEFECTO)
+    from .prueba import probar
+    return await run_in_threadpool(lambda: probar(cuentas or servicio.CUENTAS_DEFECTO))
