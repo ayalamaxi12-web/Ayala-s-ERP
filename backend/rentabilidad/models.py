@@ -16,7 +16,7 @@ import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, Enum, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Boolean, Date, DateTime, Enum, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -700,3 +700,89 @@ class UsuarioErp(Base):
     version_sesion: Mapped[int] = mapped_column(Integer, default=1)                  # se sube al cambiar la clave o desactivar: invalida las sesiones abiertas
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ultimo_ingreso: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class MlTokenCuenta(Base):
+    """Credenciales OAuth vivas de una cuenta vendedora de Mercado Libre (IT / MT), UNA fila por cuenta.
+
+    ML rota el refresh token en cada renovación (el anterior queda inválido), así que el último tiene que vivir en un lugar compartido por el backend y el Cron
+    (ver `ml_auth.py`). Las variables de entorno `ML_REFRESH_TOKEN[_2]` solo siembran la fila la primera vez. La fila se bloquea (`SELECT … FOR UPDATE`) mientras se renueva."""
+
+    __tablename__ = "ml_token_cuenta"
+
+    cuenta: Mapped[str] = mapped_column(String(8), primary_key=True)                  # IT | MT
+    refresh_token: Mapped[str] = mapped_column(Text, default="")
+    access_token: Mapped[str] = mapped_column(Text, default="")
+    expira_en: Mapped[int] = mapped_column(BigInteger, default=0)                     # epoch (s) en que vence el access token
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)     # última vez que ML entregó un par nuevo (UTC)
+    origen: Mapped[str] = mapped_column(String(16), default="")                       # semilla | renovacion | reautorizacion
+    ultimo_error: Mapped[str] = mapped_column(Text, default="")                       # último rechazo de ML (ej. invalid_grant); se limpia al renovar
+    error_en: Mapped[int] = mapped_column(BigInteger, default=0)                      # epoch (s) de ese rechazo: evita golpear a ML en cada request
+
+
+# ── Reestructura ML (ver `reestructura_ml/`): extracción SOLO LECTURA de las publicaciones de ML, guardada en la base (el disco de Railway es efímero) ──
+class RmlCorrida(Base):
+    """Una corrida de extracción. Mientras está `en_curso` un hilo del servicio la avanza; `heartbeat`/`dueno` permiten que otra instancia la retome si la que la corría murió (deploy)."""
+
+    __tablename__ = "rml_corrida"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    estado: Mapped[str] = mapped_column(String(16), default="en_curso", index=True)   # en_curso | completa | error | cancelada
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    terminado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    heartbeat: Mapped[int] = mapped_column(BigInteger, default=0)                      # epoch (s) del último latido del hilo que la corre
+    dueno: Mapped[str] = mapped_column(String(64), default="")                         # instancia/hilo que la corre ahora
+    iniciado_por: Mapped[str] = mapped_column(String(40), default="")                  # usuario de la sesión
+    hoy: Mapped[str] = mapped_column(String(10), default="")                           # fecha de corte AAAA-MM-DD (fija para toda la corrida)
+    cuentas: Mapped[str] = mapped_column(Text, default="[]")                           # JSON: ["IT","MT"]
+    pasos: Mapped[str] = mapped_column(Text, default="[]")                             # JSON: etapas pedidas
+    estados: Mapped[str] = mapped_column(Text, default="[]")                           # JSON: estados de publicación a bajar
+    hechos: Mapped[str] = mapped_column(Text, default="[]")                            # JSON: "paso:cuenta" ya terminados (al reanudar no se repiten)
+    etapa: Mapped[str] = mapped_column(String(24), default="")
+    cuenta_actual: Mapped[str] = mapped_column(String(8), default="")
+    hecho: Mapped[int] = mapped_column(Integer, default=0)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    detalle: Mapped[str] = mapped_column(String(200), default="")
+    fallos: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+
+
+class RmlPublicacion(Base):
+    """Una publicación de ML ya reducida a lo que usa el análisis. Clave única = id de ML (se actualiza, no se duplica); `corrida_id` = la última corrida que la bajó."""
+
+    __tablename__ = "rml_publicacion"
+
+    item_id: Mapped[str] = mapped_column(String(24), primary_key=True)
+    corrida_id: Mapped[str] = mapped_column(String(36), index=True)
+    cuenta: Mapped[str] = mapped_column(String(8), index=True)
+    datos: Mapped[str] = mapped_column(Text)                                           # JSON de la publicación reducida
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class RmlCheckpoint(Base):
+    """Avance de las demás etapas (ids, ventanas de ventas, tramos de visitas, categorías, catálogo por GTIN, reputación, TC, costos de Ecom). Una fila por registro."""
+
+    __tablename__ = "rml_checkpoint"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    corrida_id: Mapped[str] = mapped_column(String(36), index=True)
+    nombre: Mapped[str] = mapped_column(String(80), index=True)                        # ej. ventas_IT.jsonl, categorias.json
+    datos: Mapped[str] = mapped_column(Text)
+
+
+class RmlFallo(Base):
+    """Lote que ML rechazó o no respondió tras los reintentos: nunca se descarta en silencio, la pantalla lo muestra."""
+
+    __tablename__ = "rml_fallo"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    corrida_id: Mapped[str] = mapped_column(String(36), index=True)
+    etapa: Mapped[str] = mapped_column(String(24), default="")
+    cuenta: Mapped[str] = mapped_column(String(8), default="")
+    detalle: Mapped[str] = mapped_column(String(300), default="")
+    error: Mapped[str] = mapped_column(String(120), default="")
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)       # código HTTP que devolvió ML (None si no hubo respuesta: timeout, corte de red)
+    cuerpo: Mapped[str] = mapped_column(String(600), default="")                   # cuerpo de la respuesta de ML, sin tokens (`ml_http.limpiar`)
+    parametros: Mapped[str] = mapped_column(String(200), default="")               # qué se pidió (p. ej. «con attributes», «un solo ítem»): para saber qué dispara el rechazo
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -1131,6 +1131,7 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
     <a href="#" class="sidebar-item" data-page="ofertas-margen" data-mod="ml" onclick="goPage('ofertas-margen',this);return false;"><span class="icon" data-ico="tag" aria-hidden="true"></span>Precios y ofertas ML</a>
     <a href="#" class="sidebar-item" data-page="campanas-ml" data-mod="ml" onclick="goPage('campanas-ml',this);return false;"><span class="icon" data-ico="megaphone" aria-hidden="true"></span>Campañas ML</a>
     <a href="#" class="sidebar-item" data-page="analisis-competencia" data-mod="ml" onclick="goPage('analisis-competencia',this);return false;"><span class="icon" data-ico="search" aria-hidden="true"></span>Análisis de Competencia</a>
+    <a href="#" class="sidebar-item" data-page="reestructura-ml" data-mod="ml" onclick="goPage('reestructura-ml',this);return false;"><span class="icon" data-ico="list" aria-hidden="true"></span>Reestructura ML</a>
   </div>
   <div class="sidebar-section">
     <div class="sidebar-section-label">Otros markets</div>
@@ -1933,6 +1934,22 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
 </div>
 
 <!-- POSVENTA ML: reclamos, cancelaciones y reputación desde la API (solo lectura) -->
+<div id="page-reestructura-ml" class="page">
+  <div class="cr-cab"><div><h2 class="cr-tit" style="color:var(--text)">Reestructura ML</h2><p class="cr-sub">Extracción de las publicaciones de las cuentas IT y MT (solo lectura sobre Mercado Libre). Corre en el servidor: podés cerrar la pantalla y volver, y si el servicio se reinicia retoma sola sin repetir lo ya bajado.</p></div></div>
+  <div class="card" style="margin-bottom:14px">
+    <div id="rml-estado" class="cr-sub">Cargando…</div>
+    <div style="height:10px;background:var(--zebra,#eee);border-radius:99px;margin:10px 0;overflow:hidden"><div id="rml-barra" style="height:100%;width:0;background:var(--mod-texto,#2563eb);transition:width .4s"></div></div>
+    <div id="rml-detalle" class="cr-sub"></div>
+    <div id="rml-fallos" class="cr-sub" style="margin-top:6px"></div>
+    <div id="rml-aviso" class="cr-sub" style="margin-top:6px"></div>
+    <div id="rml-acciones" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
+      <button type="button" class="btn" id="rml-iniciar" onclick="rmlAccion('iniciar')">Iniciar extracción</button>
+      <button type="button" class="btn" id="rml-reanudar" onclick="rmlAccion('reanudar')" title="Si la extracción quedó trabada o en error: retoma sin repetir lo ya bajado">Reanudar</button>
+      <button type="button" class="btn" id="rml-probar" onclick="rmlProbar()" title="Pide 5 publicaciones por cuenta a Mercado Libre, etapa por etapa, y muestra qué responde cada pedido (solo lectura). Conviene antes de la corrida larga.">Probar conexión</button>
+    </div>
+    <div id="rml-prueba" style="margin-top:12px"></div>
+  </div>
+</div>
 <div id="page-posventa-ml" class="page">
   <div class="cr-cab"><div><h2 class="cr-tit" style="color:var(--text)">Posventa ML</h2><p class="cr-sub">Reclamos, mediaciones, devoluciones y cancelaciones tomados directo de la API de Mercado Libre, con el rango de fechas que elijas. Solo lectura.</p></div></div>
   <div class="card" style="margin-bottom:14px">
@@ -2619,7 +2636,7 @@ function ico(n,sz){sz=sz||16;return `<svg aria-hidden="true" focusable="false" w
 function icoHidratar(root){(root||document).querySelectorAll('[data-ico]').forEach(e=>{if(!e.firstChild)e.innerHTML=ico(e.getAttribute('data-ico'),parseInt(e.getAttribute('data-size'))||18);});}
 icoHidratar();
 const MODULO_MK={'verificar-ml':'ml','full-ml':'ml','ofertas-margen':'ml','ofertas-ml':'ml','campanas-ml':'ml','analisis-competencia':'ml','fravega':'fravega','megatone':'megatone','oncity':'oncity'};   // páginas de la sección Mercado Libre → tema ml (barra «GLOBAL × Mercado Libre», ítem activo, botones y encabezados en amarillo/azul de ML); los demás marketplaces, cuando existan sus módulos
-const PAGINAS_ESTILO_NUEVO=new Set(['ventas-hoy','ayala-core','pricing','verificar-ecom','verificar-tactica','dashboard','historico','cobranzas','brasil','fravega','megatone','oncity','analisis-competencia','verificar-ml','full-ml','ofertas-margen','ofertas-ml','campanas-ml','intel-entidades','intel-referencias','intel-mix','distribucion','proyeccion','config','reglas','mltools']);   // páginas con la capa de estilo compartida (body[data-nuevo]); el resto sigue con el estilo oscuro viejo hasta su PR
+const PAGINAS_ESTILO_NUEVO=new Set(['ventas-hoy','ayala-core','pricing','verificar-ecom','verificar-tactica','dashboard','historico','cobranzas','brasil','fravega','megatone','oncity','analisis-competencia','reestructura-ml','verificar-ml','full-ml','ofertas-margen','ofertas-ml','campanas-ml','intel-entidades','intel-referencias','intel-mix','distribucion','proyeccion','config','reglas','mltools']);   // páginas con la capa de estilo compartida (body[data-nuevo]); el resto sigue con el estilo oscuro viejo hasta su PR
 
 // Rename visual de cuentas -- pedido de Maxx 2026-09-17: "IT"/"MT" pasan a
 // verse como "Group"/"Arg" en pantalla. SOLO texto visible -- las claves
@@ -2901,6 +2918,47 @@ async function criteriosVolver(i){
 }
 const TB_MARCA={ml:['assets/logos/mercadolibre-isotipo.png','Mercado Libre',false],fravega:['assets/logos/fravega.svg','',true],oncity:['assets/logos/oncity-blanco.png','',false],megatone:['assets/logos/megatone.png','',true]};
 function tbMarcaMercado(mk){const m=TB_MARCA[mk];if(!m)return;const i=qs('tb-mk-img'),t=qs('tb-mk-txt'),c=qs('tb-mk');if(!i)return;i.src=m[0];i.alt=m[1]||mk;t.textContent=m[1];t.style.display=m[1]?'':'none';c.classList.toggle('tb-mk-pildora',m[2]);}
+// ══ REESTRUCTURA ML — etapa 1: solo el panel de la extracción (SOLO LECTURA sobre ML). Estado, progreso y fallos salen de GET /reestructura-ml/estado; iniciar/reanudar son solo del admin (el backend lo exige).
+let RML={timer:null,corrida:null,fallos:0,n401:0};
+const RML_ESPERAS=[3000,6000,12000,30000];   // tras errores seguidos: espera creciente (3, 6, 12, 30 s); un 401 se reintenta una sola vez
+function rmlEsAdmin(){return !SESION||!!(SESION.usuario&&SESION.usuario.rol==='admin');}   // sin sesión = ERP abierto (sin usuarios): alcanza X-ERP-Key; con usuarios, solo admin (el backend lo exige)
+async function rmlLlamar(ruta,metodo){const bu=getBackendUrl();if(!bu)throw new Error('Falta la URL del backend en Configuración.');const r=await fetch(bu+'/reestructura-ml'+ruta,{method:metodo||'GET',headers:{'Content-Type':'application/json'},body:metodo==='POST'?'{}':undefined});const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(d.detail||('Error '+r.status));e.status=r.status;throw e;}return d;}
+async function rmlEntrar(){clearTimeout(RML.timer);RML.fallos=0;RML.n401=0;await rmlRefrescar();}
+async function rmlRefrescar(){
+  const pg=qs('page-reestructura-ml');if(!pg||!pg.classList.contains('active'))return;
+  try{
+    const c=(await rmlLlamar('/estado')).corrida;RML.corrida=c;RML.fallos=0;RML.n401=0;
+    const ES={en_curso:'En curso',completa:'Completa',error:'Error',cancelada:'Cancelada'};
+    if(!c){qs('rml-estado').textContent='Todavía no se hizo ninguna extracción.';qs('rml-barra').style.width='0';qs('rml-detalle').textContent='';qs('rml-fallos').textContent='';}
+    else{
+      const pub=Object.entries(c.publicaciones||{}).map(([k,v])=>k+': '+v.toLocaleString('es-AR')).join(' · ');
+      qs('rml-estado').innerHTML='<b>'+ES[c.estado]+'</b>'+(c.estado==='en_curso'&&c.etapa?' — '+acEsc(c.etapa)+(c.cuenta_actual?' ('+acEsc(c.cuenta_actual)+')':''):'')+' · iniciada por '+acEsc(c.iniciado_por||'?')+' · corte '+acEsc(c.hoy);
+      const pct=c.estado==='completa'?100:(c.total?Math.round(100*c.hecho/c.total):0);qs('rml-barra').style.width=pct+'%';
+      qs('rml-detalle').textContent=(c.total?c.hecho.toLocaleString('es-AR')+' de '+c.total.toLocaleString('es-AR')+(c.detalle?' · '+c.detalle:''):c.detalle||'')+(pub?(c.total||c.detalle?' · ':'')+'Publicaciones bajadas → '+pub:'')+(c.estado==='en_curso'&&c.latido_hace_seg!=null&&c.latido_hace_seg>120?' · ⚠ sin latido hace '+c.latido_hace_seg+' s (se retoma sola; si no, «Reanudar»)':'');
+      qs('rml-fallos').innerHTML=c.fallos?'⚠ '+c.fallos+' pedido(s) que ML rechazó o no respondió (los datos pueden estar incompletos). Por tipo: '+(c.fallos_resumen||[]).slice(0,6).map(f=>'<b>'+acEsc(f.etapa+(f.cuenta?' '+f.cuenta:''))+'</b> · HTTP '+(f.http_status==null?'sin respuesta':f.http_status)+' · '+f.cantidad+' × ('+acEsc(f.parametros||f.error)+')'+(f.ejemplo?' — ML dijo: «'+acEsc(f.ejemplo.slice(0,110))+'»':'')).join('<br>')+'.':'';
+      if((c.rechazos||[]).length)qs('rml-fallos').innerHTML+='<br>Publicaciones que ML rechaza de forma definitiva al bajarlas: '+c.rechazos.map(r=>acEsc(r.cuenta)+' · '+acEsc(r.estado)+' · HTTP '+r.http_status+' · '+r.cantidad+(r.motivo?' ('+acEsc(r.motivo)+')':'')).join('; ')+'.';
+      if(c.estado==='error')qs('rml-fallos').innerHTML+=' <b>'+acEsc(c.error)+'</b>';
+    }
+    const adm=rmlEsAdmin(),run=c&&c.estado==='en_curso';
+    qs('rml-acciones').style.display=adm?'flex':'none';{const av=qs('rml-aviso');if(av)av.textContent=adm?'':'Iniciar o reanudar la extracción es solo del administrador: ingresá con el usuario admin.';}qs('rml-iniciar').disabled=!!run;qs('rml-reanudar').disabled=!(c&&(c.estado==='error'||run));
+  }catch(e){
+    qs('rml-estado').textContent='No se pudo leer el estado: '+e.message;RML.fallos++;
+    if(e.status===401&&++RML.n401>1){clearTimeout(RML.timer);return;}   // 401 repetido: no insiste (hay que ingresar de nuevo y reabrir la pantalla)
+  }
+  const pg2=qs('page-reestructura-ml');if(!pg2||!pg2.classList.contains('active'))return;   // solo con la pantalla abierta
+  clearTimeout(RML.timer);RML.timer=setTimeout(rmlRefrescar,RML.fallos?RML_ESPERAS[Math.min(RML.fallos-1,RML_ESPERAS.length-1)]:(RML.corrida&&RML.corrida.estado==='en_curso')?4000:15000);
+}
+async function rmlProbar(){
+  const b=qs('rml-probar'),out=qs('rml-prueba');b.disabled=true;out.innerHTML='<span class="cr-sub">Probando con 5 publicaciones por cuenta, etapa por etapa… puede tardar un minuto.</span>';
+  try{
+    const r=await rmlLlamar('/probar-conexion','POST');
+    const fila=f=>'<tr style="'+(f.ok===false?'color:#b91c1c':f.ok===null?'color:#a16207':'')+'"><td>'+acEsc(f.etapa)+'</td><td>'+acEsc(f.cuenta||'—')+'</td><td>'+acEsc(f.publicacion||'')+'</td><td>'+acEsc(f.pedido)+'</td><td>'+(f.http==null?'—':f.http)+'</td><td>'+acEsc(f.resultado)+(f.cuerpo?'<br><small>ML: '+acEsc(f.cuerpo)+'</small>':'')+'</td></tr>';
+    out.innerHTML='<div class="cr-sub" style="margin-bottom:6px"><b>'+(r.ok?'✔ Todos los pedidos de la muestra respondieron bien.':'✖ Hay pedidos que ML rechazó:')+'</b>'+(r.conclusion||[]).map(x=>'<br>• '+acEsc(x)).join('')+'</div><div style="overflow:auto;max-height:420px"><table class="tabla-compacta" style="width:100%;font-size:12px"><thead><tr><th>Etapa</th><th>Cuenta</th><th>Publicación</th><th>Pedido</th><th>HTTP</th><th>Qué respondió</th></tr></thead><tbody>'+(r.filas||[]).map(fila).join('')+'</tbody></table></div>';
+  }catch(e){out.innerHTML='<span class="cr-sub" style="color:#b91c1c">No se pudo probar: '+acEsc(e.message)+'</span>';}
+  b.disabled=false;
+}
+async function rmlAccion(a){try{await rmlLlamar('/extraccion/'+a,'POST');toast(a==='iniciar'?'Extracción iniciada':'Extracción reanudada');}catch(e){toast(e.message,'error');}rmlRefrescar();}
+
 function goPage(page,el){
   // Módulos jubilados: el link viejo lleva a la pantalla nueva (Intel. Competitiva → Análisis de Competencia, vista Eventos).
   if(page==='intel-competitiva'){page='analisis-competencia';el=null;AC.modo='ev';}
@@ -2944,6 +3002,7 @@ function goPage(page,el){
   if(page==='intel-referencias'&&!referenciasPageLoaded)loadReferenciasPage();
   if(page==='full-ml')fullFotoCargar();
   if(page==='posventa-ml')posventaIniciar();
+  if(page==='reestructura-ml')rmlEntrar();
   if(page==='ofertas-ml'){ofertasTab('IT');if(ofertasData.IT.length||ofertasData.MT.length)ofertasRender();}
   if(page==='ofertas-margen'){ofmCfgLoad();if(ofmResult)ofmRender();cargarTablasML().then(()=>{if(ofmResult)ofmRender();});}
   if(page==='ayala-core'){if(!ayalaCoreLoaded)ayalaCoreLoad();ayalaCoreAutoRecalcularMontar();ayalaCoreSkuMontar();ayalaCoreMercadoMontar();acBloquesMontar();ayalaCoreTarifasCargar();}
@@ -5603,6 +5662,7 @@ function rechequeoPintar(r){
   const k=(t,v,sub)=>`<div class="card" style="min-width:150px;flex:1;margin:0"><div class="ofx-nota">${t}</div><div style="font-size:22px;font-weight:700">${v}</div>${sub?`<div class="ofx-nota">${sub}</div>`:''}</div>`;
   qs('rq-res').innerHTML=`<div style="display:flex;gap:10px;flex-wrap:wrap;margin:10px 0">${k('Órdenes en Ecom',r.en_ecom,r.cobradas+' cobradas · '+r.sin_cobrar_excluidas+' sin cobrar ('+rechequeoMon(r.facturacion_sin_cobrar)+')')}${k('Faltan en el ERP',r.faltan_en_erp,r.reactivadas_en_erp?r.reactivadas_en_erp+' estaban sin cobrar y ahora están cobradas':'')}${k('Faltan en el Sheet',r.faltan_en_sheet,'pestaña «'+acEsc(r.pestana)+'» · '+rechequeoMon(r.facturacion_faltante_sheet)+' facturados · rentabilidad '+rechequeoMon(r.rentabilidad_faltante_sheet))}</div>
   ${rechequeoFravegaHtml(r)}
+  ${(r.columnas_faltantes_en_sheet||[]).length?`<p class="ofx-nota" style="color:var(--warn-texto,#b45309)">⚠ <b>Al Sheet le faltan estas columnas</b> y esa información NO se va a escribir: ${r.columnas_faltantes_en_sheet.map(acEsc).join(' · ')}. Agregá el encabezado (fila 1) antes de confirmar.</p>`:''}
   ${r.costo_cero?`<p class="ofx-nota">⚠ ${r.costo_cero} órdenes con costo 0 (probable SKU madre): entran sin calcular, revisalas a mano.</p>`:''}
   ${r.ejecutado?`<p class="ofx-nota" style="color:var(--ok-texto)"><b>Listo: se agregaron ${r.agregadas_a_erp} al ERP y ${r.agregadas_al_sheet} al Sheet.</b> Recargá la página (Ctrl+F5) para ver los números nuevos.</p>`
    :falta?`<div class="ofx-fila"><button type="button" class="btn primary" id="rq-confirmar" onclick="rechequeoConfirmar()">Agregar las que faltan (${r.faltan_en_erp+r.reactivadas_en_erp} al ERP · ${r.faltan_en_sheet} al Sheet)</button></div>`:'<p class="ofx-nota">✅ No falta ninguna: el ERP y el Sheet ya tienen todas las órdenes cobradas de este período.</p>'}
@@ -8508,6 +8568,7 @@ function onCmpDimChange(){
 function applyFilters(inst){
   inst=inst||'hist';const ids=_dashIds(inst);
   if(inst==='hist'){
+    SELPER=selPerDeCampos(SELPER,{desde:qs(ids.desde).value,hasta:qs(ids.hasta).value,desde2:qs('f-desde2').value,hasta2:qs('f-hasta2').value});   // lo escrito a mano también se sombrea
     activeFilters={desde:qs(ids.desde).value,hasta:qs(ids.hasta).value,desde2:qs('f-desde2').value,hasta2:qs('f-hasta2').value,canal:getMSValues(ids.canal),categoria:getMSValues(ids.categoria),pm:getMSValues(ids.pm),aging:DASH_SEG.hist.aging,resultado:DASH_SEG.hist.res,sistema:DASH_SEG.hist.sis,sku:qs(ids.sku).value.trim().toLowerCase()};
   }else{
     vivoFilters={desde:qs(ids.desde).value,hasta:qs(ids.hasta).value,canal:getMSValues(ids.canal),categoria:getMSValues(ids.categoria),pm:getMSValues(ids.pm),aging:DASH_SEG.vivo.aging,resultado:DASH_SEG.vivo.res,sku:qs(ids.sku).value.trim().toLowerCase()};
@@ -8521,7 +8582,7 @@ function resetFilters(inst){
   [ids.desde,ids.hasta,ids.sku].forEach(id=>{const el=qs(id);if(el)el.value='';});
   [ids.canal,ids.categoria,ids.pm].forEach(id=>clearMS(id));
   DASH_SEG[inst]={aging:'todos',res:'todos',sis:'todos'};dashSegPintar(inst);
-  if(inst==='hist'){qs('f-desde2').value='';qs('f-hasta2').value='';activeFilters={};}
+  if(inst==='hist'){qs('f-desde2').value='';qs('f-hasta2').value='';activeFilters={};SELPER=selPerNuevo();}
   else{const dsel=qs('cmp-dim-vivo');if(dsel)dsel.value='';onCmpDimChange();vivoFilters={};vivoCompare={};}
   renderDashboard(inst);
 }
@@ -8566,6 +8627,7 @@ function getFiltered(inst){
     return out;
   }
   let data1=base(data);
+  const dataGraf=inst==='hist'?base(data):null;   // «Facturación por Día»: todos los filtros MENOS Desde/Hasta/Desde 2/Hasta 2 (así se ve todo el período y se puede elegir otra fecha)
   if(f.desde)data1=data1.filter(d=>d.fechaStr>=f.desde);
   if(f.hasta)data1=data1.filter(d=>d.fechaStr<=f.hasta);
   let data2=null;
@@ -8590,7 +8652,7 @@ function getFiltered(inst){
     if(f.desde){data1=data1.filter(d=>d.fechaStr>=f.desde);if(data2)data2=data2.filter(d=>d.fechaStr>=f.desde);}
     if(f.hasta){data1=data1.filter(d=>d.fechaStr<=f.hasta);if(data2)data2=data2.filter(d=>d.fechaStr<=f.hasta);}
   }
-  return{data1,data2};
+  return{data1,data2,dataGraf};
 }
 
 // Predicción de SKU en el filtro de "Ventas & Rentabilidad" -- pedido de
@@ -8718,9 +8780,51 @@ function buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,ren
   return html;
 }
 
+// ══ «Facturación por Día» clickeable: elige el Período 1 / Período 2 con clicks en el gráfico. La lógica de selección es PURA (sin DOM ni Date: los días viajan como texto
+// AAAA-MM-DD tomado del propio eje, así «2/11» nunca se corre a 1/11 por la zona horaria). Los clicks solo cargan los campos Desde/Hasta (Período 1) o Desde 2/Hasta 2 (Período 2) y
+// llaman a applyFilters(): no hay otra vía de cálculo. p1/p2 = {d,h} ('' = abierto); act = período activo (1|2); pend = primer click esperando el segundo; prev = lo que había antes de ese click.
+function selPerNuevo(){return{act:1,pend:null,prev:null,p1:null,p2:null};}
+function selPerClick(s,dia){
+  const k='p'+s.act,n=Object.assign({},s);
+  if(!s.pend){n.prev=s[k];n.pend=dia;n[k]={d:dia,h:dia};return n;}          // 1.er click = ese día (ya se aplica) y queda esperando la fecha final
+  const a=s.pend<=dia?s.pend:dia,b=s.pend<=dia?dia:s.pend;                  // 2.º click = rango, ordenado aunque se haya clickeado al revés (mismo día = ese día solo)
+  n[k]={d:a,h:b};n.pend=null;n.prev=null;
+  if(s.act===1)n.act=2;                                                      // al completar el Período 1 pasa solo al 2; al completar el 2 no cambia
+  return n;
+}
+function selPerEsc(s){if(!s.pend)return s;const n=Object.assign({},s);n['p'+s.act]=s.prev;n.pend=null;n.prev=null;return n;}
+function selPerActivar(s,act){const n=selPerEsc(s);n.act=act;return n;}
+function selPerCampos(s){const a=s.p1||{},b=s.p2||{};return{desde:a.d||'',hasta:a.h||'',desde2:b.d||'',hasta2:b.h||''};}
+function selPerDeCampos(s,c){   // lo que el usuario escribió a mano manda: si no coincide con la selección, se reemplaza (y se cancela un click pendiente)
+  const x=selPerCampos(s);
+  if(x.desde===c.desde&&x.hasta===c.hasta&&x.desde2===c.desde2&&x.hasta2===c.hasta2)return s;
+  return{act:s.act,pend:null,prev:null,p1:(c.desde||c.hasta)?{d:c.desde,h:c.hasta}:null,p2:(c.desde2||c.hasta2)?{d:c.desde2,h:c.hasta2}:null};
+}
+function selPerLimpiar(){return selPerNuevo();}
+function selPerBanda(p,dias){   // índices [i0,i1] de los días del eje cubiertos por el período (extremos abiertos = hasta el borde); null si no cae ningún día
+  if(!p||!dias.length)return null;let i0=-1,i1=-1;
+  for(let i=0;i<dias.length;i++){if((!p.d||dias[i]>=p.d)&&(!p.h||dias[i]<=p.h)){if(i0<0)i0=i;i1=i;}}
+  return i0<0?null:[i0,i1];
+}
+let SELPER=selPerNuevo(),SELPER_DIAS=[];
+function selPerAplicar(){const c=selPerCampos(SELPER);qs('f-desde').value=c.desde;qs('f-hasta').value=c.hasta;qs('f-desde2').value=c.desde2;qs('f-hasta2').value=c.hasta2;applyFilters('hist');}
+function dashGrafClick(i){const dia=SELPER_DIAS[i];if(!dia)return;SELPER=selPerClick(SELPER,dia);setTimeout(selPerAplicar,0);}   // diferido: applyFilters destruye y recrea el gráfico, y no puede hacerse dentro de su propio evento
+function dashGrafPeriodo(n){SELPER=selPerActivar(SELPER,n);selPerAplicar();}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&SELPER.pend){SELPER=selPerEsc(SELPER);selPerAplicar();}});
+const SELPER_PLUGIN={id:'selPer',beforeDatasetsDraw(ch){
+  const x=ch.scales.x,a=ch.chartArea,n=SELPER_DIAS.length;if(!x||!n)return;const ctx=ch.ctx,paso=n>1?(x.getPixelForValue(1)-x.getPixelForValue(0)):a.width;
+  [[SELPER.p1,GRAF.c1],[SELPER.p2,GRAF.c5]].forEach(([p,col])=>{const b=selPerBanda(p,SELPER_DIAS);if(!b)return;const x0=x.getPixelForValue(b[0])-paso/2,x1=x.getPixelForValue(b[1])+paso/2;ctx.save();ctx.fillStyle=col+'30';ctx.fillRect(Math.max(a.left,x0),a.top,Math.min(a.right,x1)-Math.max(a.left,x0),a.height);ctx.restore();});
+  if(SELPER.pend){const i=SELPER_DIAS.indexOf(SELPER.pend);if(i>=0){ctx.save();ctx.strokeStyle=SELPER.act===1?GRAF.c1:GRAF.c5;ctx.lineWidth=2;ctx.setLineDash([4,3]);const px=x.getPixelForValue(i);ctx.beginPath();ctx.moveTo(px,a.top);ctx.lineTo(px,a.bottom);ctx.stroke();ctx.restore();}}
+}};
+function dashGrafChips(){
+  const f=s=>{const d=x=>{if(!x)return '';const[,m,dd]=x.split('-');return+dd+'/'+ +m;};return s?(s.d===s.h?d(s.d):(d(s.d)||'…')+' → '+(d(s.h)||'…')):'';};
+  const chip=(n,col,p)=>`<button type="button" class="btn-xs" onclick="dashGrafPeriodo(${n})" aria-pressed="${SELPER.act===n}" style="border-radius:var(--r-chip);border:2px solid ${col};${SELPER.act===n?`background:${col}30;`:'background:transparent;'}font-weight:${SELPER.act===n?700:500};cursor:pointer"><span style="color:${col}">●</span> Período ${n}${p?' · '+f(p):''}</button>`;
+  return `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">${chip(1,GRAF.c1,SELPER.p1)}${chip(2,GRAF.c5,SELPER.p2)}${SELPER.pend?'<span style="font-size:11px;font-weight:600">Elegí la fecha final <span style="font-weight:400;color:var(--text3)">(Esc cancela)</span></span>':'<span style="font-size:11px;color:var(--text3)">Clickeá un día (o dos, para un rango) en el gráfico</span>'}</div>`;
+}
+
 function renderDashboard(inst){
   inst=inst||'hist';
-  const{data1,data2}=getFiltered(inst);const data=data1;
+  const{data1,data2,dataGraf}=getFiltered(inst);const data=data1;
   const ids=_dashIds(inst);const charts=_dashCharts(inst);
   const pg=qs(ids.pg);
   if(!data.length){pg.innerHTML=`<div class="loading-block"><span>${inst==='vivo'?'Sin datos -- corré una consulta en la barra de arriba':'Sin datos para los filtros seleccionados'}</span></div>`;return;}
@@ -8751,7 +8855,10 @@ function renderDashboard(inst){
   const topCats=Object.entries(byCatCombinado).filter(([k])=>k!=='Sin categoría').sort((a,b)=>b[1]-a[1]).slice(0,10).map(([cat])=>[cat,byCat1[cat]||0]);
   const byDay1={};data.forEach(d=>{if(d.fechaStr)byDay1[d.fechaStr]=(byDay1[d.fechaStr]||0)+d.precioFinal;});
   const byDay2={};if(data2)data2.forEach(d=>{if(d.fechaStr)byDay2[d.fechaStr]=(byDay2[d.fechaStr]||0)+d.precioFinal;});
-  const chartDays=[...new Set([...Object.keys(byDay1),...Object.keys(byDay2)])].sort();
+  // hist: un solo eje con TODO el rango disponible (sin filtros de fecha) y los períodos sombreados; vivo: igual que antes (dos series por valor comparado).
+  const byDayG={};if(inst==='hist')dataGraf.forEach(d=>{if(d.fechaStr)byDayG[d.fechaStr]=(byDayG[d.fechaStr]||0)+d.precioFinal;});
+  const chartDays=inst==='hist'?Object.keys(byDayG).sort():[...new Set([...Object.keys(byDay1),...Object.keys(byDay2)])].sort();
+  if(inst==='hist')SELPER_DIAS=chartDays;
   const fmtDay=str=>{const[y,m,d]=str.split('-');return`${+d}/${+m}`;};
   const delta=(v1,v2)=>{if(!useComparison||!k2||!v2)return'';const pct=(v1-v2)/Math.abs(v2)*100;const up=pct>=0;return`<div style="font-size:9px;color:${up?'var(--green)':'var(--red)'};margin-top:3px;font-family:'DM Mono',monospace">${up?'↑':'↓'} ${Math.abs(pct).toFixed(1)}%</div>`;};
   let crossSection='';
@@ -8803,15 +8910,16 @@ function renderDashboard(inst){
       </div>
       <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;gap:8px;align-items:center"><button class="btn primary" onclick="pedirAnalisis('${inst}')" id="${btnAnalisisId}" style="font-size:11px">✦ Analizar con IA</button><span style="font-size:9px;color:var(--text3);font-family:'DM Mono',monospace">${compareNote}</span></div><div id="${aiAnalisisId}" style="margin-top:10px"></div></div>`;
     })()}
-    <div><div class="section-hdr">Evolución Diaria</div><div class="chart-card"><h3>Facturación por Día</h3><p>${useComparison?`<span style="color:var(--accent2)">●</span> ${label1} &nbsp; <span style="color:var(--accent3)">●</span> ${label2}`:`${Object.keys(byDay1).length} días con ventas`}</p><div style="position:relative;height:240px"><canvas id="${ids.diario}"></canvas></div></div></div>
+    <div><div class="section-hdr">Evolución Diaria</div><div class="chart-card"><h3>Facturación por Día</h3>${inst==='hist'?dashGrafChips()+`<p>${chartDays.length} días con ventas · el gráfico muestra todo el período</p>`:`<p>${useComparison?`<span style="color:var(--accent2)">●</span> ${label1} &nbsp; <span style="color:var(--accent3)">●</span> ${label2}`:`${Object.keys(byDay1).length} días con ventas`}</p>`}<div style="position:relative;height:240px"><canvas id="${ids.diario}"></canvas></div></div></div>
     <div class="charts-2"><div class="chart-card"><h3>Por Canal</h3><p>Precio Final en $</p><div style="position:relative;height:220px"><canvas id="${ids.canalChart}"></canvas></div></div><div class="chart-card"><h3>Mix de Canales</h3><p>Distribución %</p><div style="height:220px;display:flex;align-items:center;justify-content:center"><canvas id="${ids.donut}"></canvas></div></div></div>
     ${crossSection}
     ${buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,rentMap2,inst)}
   `;
-  const ds=[{label:label1,data:chartDays.map(d=>byDay1[d]??null),borderColor:GRAF.c1,backgroundColor:GRAF.c1+'15',borderWidth:2,pointRadius:3,tension:0.1,fill:!useComparison,spanGaps:false}];
-  if(useComparison)ds.push({label:label2,data:chartDays.map(d=>byDay2[d]??null),borderColor:GRAF.c5,backgroundColor:GRAF.c5+'15',borderWidth:2,pointRadius:3,tension:0.1,fill:false,spanGaps:false});
+  const ds=inst==='hist'?[{label:'Facturación',data:chartDays.map(d=>byDayG[d]??null),borderColor:GRAF.c1,backgroundColor:GRAF.c1+'15',borderWidth:2,pointRadius:3,pointHoverRadius:5,hitRadius:10,tension:0.1,fill:true,spanGaps:false}]:[{label:label1,data:chartDays.map(d=>byDay1[d]??null),borderColor:GRAF.c1,backgroundColor:GRAF.c1+'15',borderWidth:2,pointRadius:3,tension:0.1,fill:!useComparison,spanGaps:false}];
+  if(useComparison&&inst!=='hist')ds.push({label:label2,data:chartDays.map(d=>byDay2[d]??null),borderColor:GRAF.c5,backgroundColor:GRAF.c5+'15',borderWidth:2,pointRadius:3,tension:0.1,fill:false,spanGaps:false});
   const chartOpts={responsive:true,maintainAspectRatio:false,plugins:{legend:{display:useComparison,labels:{color:GRAF.texto,font:{family:GRAF.fuente,size:10},boxWidth:10}},tooltip:{callbacks:{title:ctx=>{const i=ctx[0].dataIndex;const[y,m,d]=chartDays[i].split('-');return`${+d}/${+m}/${y}`;},label:ctx=>ctx.raw!=null?` ${ctx.dataset.label}: ${fmt$(ctx.raw)}`:null}}},scales:{x:{grid:{color:GRAF.grilla},ticks:{color:GRAF.texto,font:{family:GRAF.fuente,size:9},maxTicksLimit:20}},y:{grid:{color:GRAF.grilla},ticks:{color:GRAF.texto,font:{family:GRAF.fuente,size:9},callback:v=>fmt$(v)}}}};
-  const newDiario=new Chart(qs(ids.diario),{type:'line',data:{labels:chartDays.map(fmtDay),datasets:ds},options:chartOpts});
+  if(inst==='hist'){chartOpts.plugins.legend.display=false;chartOpts.interaction={mode:'nearest',intersect:true};chartOpts.onClick=(e,els)=>{if(els.length)dashGrafClick(els[0].index);};chartOpts.onHover=(e,els)=>{const t=e.native&&e.native.target;if(t)t.style.cursor=els.length?'pointer':'default';};}
+  const newDiario=new Chart(qs(ids.diario),{type:'line',data:{labels:chartDays.map(fmtDay),datasets:ds},options:chartOpts,plugins:inst==='hist'?[SELPER_PLUGIN]:[]});
   const newCanal=new Chart(qs(ids.canalChart),{type:'bar',data:{labels:topCanal.map(([k])=>k),datasets:[{data:topCanal.map(([,v])=>v),backgroundColor:topCanal.map(([k])=>(canalColors[k]||GRAF.c1)+'bb'),borderColor:topCanal.map(([k])=>canalColors[k]||GRAF.c1),borderWidth:1,borderRadius:4,borderSkipped:false}]},options:{indexAxis:'y',responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},tooltip:{callbacks:{label:ctx=>` ${fmt$(ctx.raw)}`}}},scales:{x:{grid:{color:GRAF.grilla},ticks:{color:GRAF.texto,font:{family:GRAF.fuente,size:9},callback:v=>fmt$(v)}},y:{grid:{display:false},ticks:{color:GRAF.texto,font:{family:GRAF.fuente,size:9}}}}}});
   const dE=topCanal.filter(([,v])=>v>0);
   const newDonut=new Chart(qs(ids.donut),{type:'doughnut',data:{labels:dE.map(([k])=>k),datasets:[{data:dE.map(([,v])=>v),backgroundColor:dE.map(([k])=>canalColors[k]||GRAF.c1),borderColor:GRAF.fondo,borderWidth:3}]},options:{responsive:true,maintainAspectRatio:false,cutout:'60%',plugins:{legend:{position:'bottom',labels:{color:GRAF.texto,font:{family:GRAF.fuente,size:9},padding:8,boxWidth:10}},tooltip:{callbacks:{label:ctx=>` ${ctx.label}: ${fmt$(ctx.raw)} (${totalFact?(ctx.raw/totalFact*100).toFixed(1):0}%)`}}}}});

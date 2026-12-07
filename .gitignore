@@ -13,8 +13,3 @@ tactica_exploracion_*.md
 
 # Reestructuración ML: ventas/costos reales de las cuentas (nunca al repo)
 reestructura_ml_datos/
-
-# Tokens de ML rotados por reestructura_ml (secretos: nunca al repo)
-tokens_ml.json
-tokens_ml.json.tmp
-**/tokens_ml.json
