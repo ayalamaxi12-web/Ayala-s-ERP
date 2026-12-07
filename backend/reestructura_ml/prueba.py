@@ -2,7 +2,7 @@
 SOLO LECTURA: únicamente GET, y nunca devuelve ni registra tokens (el cuerpo de ML pasa por `http_ml.limpiar`).
 
 Para cada etapa de la extracción hace el mismo pedido que hará la corrida (mismos endpoints y parámetros) y devuelve una fila por pedido: código HTTP, qué contestó ML (forma de la
-respuesta o motivo del rechazo) y, en `/items`, el mismo lote con y sin `attributes` y cada publicación sola, que es lo que permite ver qué dispara un 403.
+respuesta o motivo del rechazo) y, en `/items`, el lote (como lo pide la corrida, sin `attributes`) y cada publicación sola, que es lo que permite ver qué dispara un 403.
 """
 from __future__ import annotations
 
@@ -15,10 +15,28 @@ import requests
 from ml_auth import SELLERS, token_de
 from ml_full import MLCuotaAgotada, MLSinAcceso, _get_real
 
-from .extraer import API, ATRIBUTOS_ITEM, BORDES_VISITAS, Extractor
+from .extraer import API, BORDES_VISITAS, Extractor
 from .http_ml import describir, limpiar, motivo
 
 MUESTRA = 5
+# (last, unit) a probar en `/items/{id}/visits/time_window`: 90/180/365/730 días y 12/24 meses.
+VENTANAS_PRUEBA = ((90, "day"), (180, "day"), (365, "day"), (730, "day"), (12, "month"), (24, "month"))
+
+
+def _describir_ventana(d) -> str:
+    """Forma de una respuesta de `time_window`: total, cuántos elementos trae `results`, cómo es cada uno y si la suma de `results` coincide con `total_visits`."""
+    if not isinstance(d, dict):
+        return _forma(d)
+    res = d.get("results")
+    n = len(res) if isinstance(res, list) else None
+    ej = res[0] if n else None
+    suma = None
+    if n:
+        vals = [e.get("total", e.get("visits")) for e in res if isinstance(e, dict)]
+        suma = sum(v for v in vals if isinstance(v, (int, float))) if vals and all(isinstance(v, (int, float)) for v in vals) else None
+    return (f"total_visits {d.get('total_visits')}; last {d.get('last')} {d.get('unit')}; results: {n} elementos"
+            + (f", 1.º {limpiar(json.dumps(ej, ensure_ascii=False))[:90]}" if ej is not None else "")
+            + (f"; suma de results {suma} ({'coincide' if suma == d.get('total_visits') else 'NO coincide'} con total_visits)" if suma is not None else ""))
 
 
 def _forma(d, largo: int = 220) -> str:
@@ -66,13 +84,11 @@ def probar(cuentas=("IT", "MT"), get_fn: Callable | None = None, token_fn: Calla
             fila("items", c, "—", None, None, "sin publicaciones de muestra: no se pueden probar las etapas que dependen de ellas")
         else:
             lista = ",".join(ids)
-            llamar("items", c, f"GET /items?ids=<{len(ids)} ids>&attributes=… (CON attributes, como la corrida)", f"{API}/items", {"ids": lista, "attributes": ATRIBUTOS_ITEM}, h,
-                   describe=lambda d: "; ".join(f"{(e.get('body') or {}).get('id', '?')}: code {e.get('code')}" for e in d[:muestra]) if isinstance(d, list) else _forma(d))
-            llamar("items", c, f"GET /items?ids=<{len(ids)} ids> (SIN attributes)", f"{API}/items", {"ids": lista}, h,
+            llamar("items", c, f"GET /items?ids=<{len(ids)} ids> (como la corrida, sin attributes)", f"{API}/items", {"ids": lista}, h,
                    describe=lambda d: "; ".join(f"{(e.get('body') or {}).get('id', '?')}: code {e.get('code')}" for e in d[:muestra]) if isinstance(d, list) else _forma(d))
             cuerpos: dict[str, dict] = {}
             for iid in ids:
-                it = llamar("items", c, "GET /items/{id} (una sola, sin attributes)", f"{API}/items/{iid}", {}, h, publicacion=iid,
+                it = llamar("items", c, "GET /items/{id} (una sola)", f"{API}/items/{iid}", {}, h, publicacion=iid,
                             describe=lambda d: f"estado {d.get('status')}, tipo {d.get('listing_type_id')}, logística {(d.get('shipping') or {}).get('logistic_type')}, con {len(d.get('variations') or [])} variaciones")
                 if isinstance(it, dict):
                     cuerpos[iid] = it
@@ -80,8 +96,17 @@ def probar(cuentas=("IT", "MT"), get_fn: Callable | None = None, token_fn: Calla
                 llamar("visitas", c, f"GET /items/visits?ids={{id}}&date_from=…&date_to=… (UN ítem por pedido, últimos {BORDES_VISITAS[1]} días)", f"{API}/items/visits",
                        {"ids": iid, "date_from": (hoy - timedelta(days=BORDES_VISITAS[1] - 1)).isoformat(), "date_to": hoy.isoformat()}, h, publicacion=iid,
                        describe=lambda d, iid=iid: (f"visitas {Extractor._parsear_visitas(d)[iid]}" if iid in Extractor._parsear_visitas(d) else f"FORMA NO RECONOCIDA: {_forma(d)}"))
-            llamar("visitas", c, "GET /items/{id}/visits/time_window?last=7&unit=day (alternativa, solo informativa)", f"{API}/items/{ids[0]}/visits/time_window", {"last": 7, "unit": "day"}, h,
-                   publicacion=ids[0])
+            # Alternativa para bajar el tiempo de la etapa: `/items/{id}/visits/time_window`. Cada combinación de `last`/`unit` con las mismas publicaciones: si responde, cuántos
+            # elementos trae `results` (diario o mensual) y si el total coincide con la suma de `results`. Solo informativo: la etapa de visitas NO usa este endpoint todavía.
+            for last, unit in VENTANAS_PRUEBA:
+                for iid in ids:
+                    llamar("visitas-ventana", c, f"GET /items/{{id}}/visits/time_window?last={last}&unit={unit}", f"{API}/items/{iid}/visits/time_window", {"last": last, "unit": unit}, h,
+                           publicacion=iid, describe=lambda d, last=last, unit=unit: _describir_ventana(d))
+            # Control: ¿la ventana de 90 días de hoy hacia atrás da lo mismo que el tramo 0 de la corrida actual (mismas fechas)?
+            iid = ids[0]
+            v0 = llamar("visitas-ventana", c, f"CONTROL tramo 0 de la corrida (date_from/date_to, 90 días) para comparar con last=90&unit=day", f"{API}/items/visits",
+                        {"ids": iid, "date_from": (hoy - timedelta(days=BORDES_VISITAS[1] - 1)).isoformat(), "date_to": hoy.isoformat()}, h, publicacion=iid,
+                        describe=lambda d, iid=iid: f"visitas {Extractor._parsear_visitas(d).get(iid)}")
             cats = list(dict.fromkeys(b.get("category_id") for b in cuerpos.values() if b.get("category_id")))[:muestra]
             for cid in cats:
                 llamar("categorias", c, "GET /categories/{id} (sin token)", f"{API}/categories/{cid}", {}, {}, publicacion=cid, describe=lambda d: f"{d.get('name')}")

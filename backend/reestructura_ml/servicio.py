@@ -19,7 +19,7 @@ from sqlalchemy import func, select, update
 from rentabilidad.models import RmlCheckpoint, RmlCorrida, RmlFallo, RmlPublicacion
 
 from .db_almacen import AlmacenDB
-from .extraer import ENFRIAMIENTO_429_SEG, ESTADOS_DEFECTO, PAUSA_EXTRACCION_SEG, Extractor, Interrumpida
+from .extraer import BORDES_VISITAS, ENFRIAMIENTO_429_SEG, ESTADOS_DEFECTO, PAUSA_EXTRACCION_SEG, Extractor, Interrumpida
 
 INSTANCIA = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
 VENCE_SEG = 120          # un latido más viejo que esto = el hilo que corría la corrida murió
@@ -77,6 +77,7 @@ def estado(sesion_fn=None, corrida_id: str | None = None) -> dict:
                                      select(RmlFallo.etapa, RmlFallo.cuenta, RmlFallo.http_status, RmlFallo.error, RmlFallo.parametros, func.count(), func.min(RmlFallo.cuerpo))
                                      .where(RmlFallo.corrida_id == c.id).group_by(RmlFallo.etapa, RmlFallo.cuenta, RmlFallo.http_status, RmlFallo.error, RmlFallo.parametros)
                                      .order_by(func.count().desc())).all()]
+        out["visitas_pedidos_por_publicacion"] = len(BORDES_VISITAS) - 1   # pedidos a ML por publicación en la etapa de visitas (un pedido por tramo)
         out["rechazos"] = _rechazos(db, c.id, json.loads(c.cuentas or "[]"))
     return {"corrida": out}
 

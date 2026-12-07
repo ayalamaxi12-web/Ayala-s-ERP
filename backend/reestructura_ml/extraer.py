@@ -27,9 +27,7 @@ BORDES_VISITAS = (0, 90, 182, 274, 365, 455, 547, 638, 730)
 DIAS_HISTORIA = 730
 VENTANA_ORDENES_DIAS = 7
 LIMITE_ORDENES_VENTANA = 4000   # si una ventana trae más órdenes que esto se parte a la mitad (ML limita el offset)
-ATRIBUTOS_ITEM = ("id,title,category_id,domain_id,price,original_price,currency_id,available_quantity,sold_quantity,status,sub_status,"
-                  "listing_type_id,buying_mode,condition,catalog_product_id,catalog_listing,seller_custom_field,attributes,variations,"
-                  "shipping,date_created,start_time,last_updated,health,tags,permalink,seller_id")
+# `GET /items?ids=` va SIN `attributes`: con ese parámetro ML responde 403 «ResourceDeprecated» (confirmado con «Probar conexión»). Sin él devuelve el cuerpo completo y `_reducir_item` se queda con lo que usa el análisis.
 ATRIBUTOS_UTILES = {"SELLER_SKU", "GTIN", "EAN", "BRAND", "MODEL", "COLOR", "SIZE"}
 
 GetFn = Callable[[str, dict, dict], object]
@@ -147,7 +145,6 @@ class Extractor:
         self.fallos = 0
         self.pendiente = 0            # fallos TRANSITORIOS (429/503/timeout) desde que se puso en 0: la etapa quedó incompleta y «Reanudar» tiene que reintentarla
         self._seguidos: dict[str, int] = {}
-        self.con_attributes = (self.alm.leer_json("items_modo.json", {}) or {}).get("con_attributes", True)   # False = ML rechazó el pedido con `attributes` y aceptó sin él
 
     # ── utilidades ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
     def _get(self, url: str, params: dict, headers: dict):
@@ -248,24 +245,16 @@ class Extractor:
         return buenos
 
     def _bajar_lote_items(self, cuenta: str, lote: list[str], estado_de: dict) -> list[dict]:
-        """Un lote de `/items`. Si ML lo rechaza con 403/400 se prueba (1) el mismo lote SIN `attributes` y, si también falla, (2) ÍTEM POR ÍTEM: así se aísla qué publicaciones
-        o qué parámetro disparan el rechazo, se baja todo lo que ML sí entrega y cada rechazo definitivo queda con su código y cuerpo."""
-        for con in ([True, False] if self.con_attributes else [False]):
-            params = {"ids": ",".join(lote)}
-            if con:
-                params["attributes"] = ATRIBUTOS_ITEM
-            d, info = self._pedir("items", cuenta, f"{len(lote)} ids desde {lote[0]}", f"{API}/items", params, parametros=f"lote de {len(lote)} publicaciones, {'con' if con else 'sin'} attributes")
-            if info is None:
-                if not con and self.con_attributes:
-                    self.con_attributes = False
-                    self.alm.escribir_json("items_modo.json", {"con_attributes": False})
-                    self.log("  ML aceptó el lote SIN `attributes` después de rechazarlo con ellos: el resto va sin `attributes`")
-                return self._items_de_respuesta(cuenta, d, estado_de)
-            if info["transitorio"]:
-                return []                 # 429/503/timeout: queda sin bajar y «Reanudar» lo reintenta
+        """Un lote de `/items` (un solo pedido por lote, sin `attributes`). Si ML igual lo rechaza (403/400), se pide ÍTEM POR ÍTEM: así se aísla cuáles publicaciones lo disparan,
+        se baja todo lo que ML entrega y cada rechazo definitivo queda con su código y cuerpo."""
+        d, info = self._pedir("items", cuenta, f"{len(lote)} ids desde {lote[0]}", f"{API}/items", {"ids": ",".join(lote)}, parametros=f"lote de {len(lote)} publicaciones")
+        if info is None:
+            return self._items_de_respuesta(cuenta, d, estado_de)
+        if info["transitorio"]:
+            return []                     # 429/503/timeout: queda sin bajar y «Reanudar» lo reintenta
         buenos = []
         for iid in lote:
-            d, info = self._pedir("items", cuenta, iid, f"{API}/items/{iid}", {}, parametros="una sola publicación, sin attributes", corte=False)
+            d, info = self._pedir("items", cuenta, iid, f"{API}/items/{iid}", {}, parametros="una sola publicación", corte=False)
             if info is None:
                 buenos += self._items_de_respuesta(cuenta, d, estado_de)
             elif not info["transitorio"]:
@@ -486,7 +475,7 @@ def smoke(ext: Extractor, cuenta: str) -> None:
     print("items/search (scan):", {k: (v if k != "results" else f"{len(v)} ids") for k, v in d.items() if k != "paging"}, "paging:", d.get("paging"))
     if not ids:
         return
-    it = ext._get(f"{API}/items", {"ids": ",".join(ids[:3]), "attributes": ATRIBUTOS_ITEM}, h)
+    it = ext._get(f"{API}/items", {"ids": ",".join(ids[:3])}, h)
     print("items multiget -> claves de la 1.ª:", sorted((it[0].get("body") or {}).keys()))
     hoy = ext.hoy
     v = ext._get(f"{API}/items/visits", {"ids": ids[0], "date_from": (hoy - timedelta(days=90)).isoformat(), "date_to": hoy.isoformat()}, h)
