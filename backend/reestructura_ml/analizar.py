@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from datetime import date, timedelta
 
 from .ecom import _n, norm_sku
+from . import pendientes as PEND
 from .extraer import BORDES_VISITAS, Almacen
 from .margen import FALTANTES, margen_de_fila, parametros_motor
 from .params import cargar_params
@@ -49,6 +50,11 @@ def cargar(alm: Almacen) -> dict:
     ds["catalogo_gtin"] = alm.leer_json("catalogo_gtin.json", {})
     ds["reputacion"] = alm.leer_json("reputacion.json", {})
     ds["fallos"] = alm.leer_jsonl("fallos.jsonl")
+    ds["ids"] = {}
+    for c in CUENTAS:
+        g = alm.leer_json(f"ids_{c}.json", {}) or {}
+        ds["ids"][c] = list(dict.fromkeys(i for e in g for i in g[e]))
+    ds["pendientes"] = PEND.calcular(alm)
     return ds
 
 
@@ -283,13 +289,32 @@ def analizar_catalogo(filas: list[dict], ds: dict) -> list[dict]:
 
 
 # ── armado de filas ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def motivos_incompletos(it: dict, f: dict, ventanas_falta: int, rechazo: dict | None) -> list[str]:
+    """Qué datos le faltan a una publicación. Un dato faltante NUNCA es 0 ni motivo para eliminar: la fila queda marcada y va a «revisar»."""
+    out = []
+    if "price" not in it and "status" not in it:
+        out.append(f"sin datos de ítem (precio, estado, stock, tipo, categoría, GTIN){': ML la rechazó (HTTP %s)' % rechazo.get('http') if rechazo else ''}")
+    else:
+        falta = [n for n, k in (("precio", "price"), ("estado", "status"), ("categoría", "category_id"), ("tipo de publicación", "listing_type_id")) if it.get(k) in (None, "")]
+        if falta:
+            out.append("ítem sin " + ", ".join(falta))
+    if f["visitas_365"] is None:
+        out.append("sin visitas completas (faltan tramos)")
+    if ventanas_falta:
+        out.append(f"ventas incompletas ({ventanas_falta} ventana(s) de la cuenta sin bajar: las ventas están subestimadas)")
+    return out
+
+
 def construir_filas(ds: dict, inv: dict, vinc: dict, P: dict, costos: dict | None = None, cantidades: dict | None = None) -> list[dict]:
     hoy = ds["hoy"]
     par = parametros_motor(P)
     costos = costos if costos is not None else {k: {"sku": v["sku"], "costo_usd": v["costo_usd"], "iva_factor": v["iva_factor"], "estado": "ok" if v["costo_usd"] else "sin_costo"} for k, v in inv["por_sku"].items()}
     filas = []
     for c in CUENTAS:
-        for iid, it in ds["items"][c].items():
+        ventanas_falta = len((ds.get("pendientes") or {}).get(c, {}).get("ventanas_faltantes") or [])
+        rech = (ds.get("pendientes") or {}).get(c, {}).get("rechazadas") or {}
+        sin_item = [i for i in ds.get("ids", {}).get(c, []) if i not in ds["items"][c]]
+        for iid, it in list(ds["items"][c].items()) + [(i, {"id": i, "attributes": {}, "variations": []}) for i in sin_item]:
             m = metricas(it, ds["ventas"][c].get(iid, {}), ds["visitas"][c].get(iid), hoy, P)
             sku = resolver_sku(it, inv, vinc)
             cat = ds["categorias"].get(it.get("category_id") or "", {})
@@ -302,6 +327,7 @@ def construir_filas(ds: dict, inv: dict, vinc: dict, P: dict, costos: dict | Non
                 "estado_match": sku["estado_match"], "variantes_sin_resolver": sku["variantes_sin_resolver"], "fuente_sku": sku["fuente_sku"],
                 "catalogo_actual": it.get("catalog_product_id"), "gtin": _gtin(it), "permalink": it.get("permalink"), **m,
             }
+            f["datos_incompletos"] = motivos_incompletos(it, f, ventanas_falta, rech.get(iid))
             margen_de_fila(f, costos, cantidades or {}, P, par)
             filas.append(f)
     asignar_percentiles(filas, P)
@@ -403,6 +429,8 @@ def proponer_decisiones(filas: list[dict], propuesta_cat: dict[str, str]) -> Non
         # humana frecuente y válida (mercadería vieja, sacar stock): por eso es una propuesta a revisar, no un bloqueo.
         if f["margen_monto"] is not None and f["margen_monto"] < 0:
             dec, motivo = "corregir", f"margen neto negativo ({f['margen_pct']:.1%}, ${f['margen_monto']:,.0f} por unidad a ${f['precio']:,.0f}): corregir el precio. Antes: {dec}; {motivo}"
+        if f.get("datos_incompletos"):
+            dec, motivo = "revisar", "DATOS INCOMPLETOS: " + "; ".join(f["datos_incompletos"]) + ". No se decide con datos faltantes (nunca se elimina ni se toma como 0). Antes: " + dec + "; " + motivo
         f["decision"], f["motivo"] = dec, motivo
 
 
@@ -461,6 +489,7 @@ def reportes(filas: list[dict], estructura: list[dict], cat_rep: list[dict]) -> 
     r["catalogo"] = Counter(x["tipo"] for x in cat_rep)
     r["margen_sin_calcular"] = Counter(f["margen_motivo"].split(":")[-1].strip() if f["margen_motivo"] and ":" in f["margen_motivo"] else f["margen_motivo"] for f in filas if f["margen_monto"] is None)
     r["margen_negativo"] = [f["id"] for f in filas if f["margen_monto"] is not None and f["margen_monto"] < 0]
+    r["datos_incompletos"] = {c: sum(1 for f in filas if f["cuenta_codigo"] == c and f.get("datos_incompletos")) for c in CUENTAS}
     r["faltantes_modulo"] = FALTANTES
     return r
 

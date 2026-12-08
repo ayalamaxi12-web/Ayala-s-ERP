@@ -18,6 +18,7 @@ from sqlalchemy import func, select, update
 
 from rentabilidad.models import RmlCheckpoint, RmlCorrida, RmlFallo, RmlPublicacion
 
+from . import pendientes as PEND
 from .db_almacen import AlmacenDB
 from .extraer import BORDES_VISITAS, ENFRIAMIENTO_429_SEG, ESTADOS_DEFECTO, PAUSA_EXTRACCION_SEG, Extractor, Interrumpida
 
@@ -79,6 +80,19 @@ def estado(sesion_fn=None, corrida_id: str | None = None) -> dict:
                                      .order_by(func.count().desc())).all()]
         out["visitas_pedidos_por_publicacion"] = len(BORDES_VISITAS) - 1   # pedidos a ML por publicación en la etapa de visitas (un pedido por tramo)
         out["rechazos"] = _rechazos(db, c.id, json.loads(c.cuentas or "[]"))
+        # Fallos de OTRAS corridas: no cuentan en los pendientes (cada corrida tiene sus propios datos); se muestran aparte para no mezclarlos con los de la actual.
+        out["fallos_corridas_anteriores"] = [{"corrida": cid, "fallos": n} for cid, n in db.execute(
+            select(RmlFallo.corrida_id, func.count()).where(RmlFallo.corrida_id != c.id).group_by(RmlFallo.corrida_id).order_by(func.count().desc()).limit(5)).all()]
+        cuentas = json.loads(c.cuentas or "[]") or list(CUENTAS_DEFECTO)
+        cid = c.id
+    # Lo que quedó sin datos y qué fallos ya se resolvieron (solo lectura de la base; fuera del `with` para no anidar sesiones).
+    try:
+        alm = AlmacenDB(sesion_fn, cid)
+        p = PEND.calcular(alm, cuentas)
+        out["pendientes"] = PEND.resumen(p)
+        out["fallos_estado"] = PEND.clasificar_fallos(alm.leer_jsonl("fallos.jsonl"), alm, p)
+    except Exception as e:  # noqa: BLE001  — el estado básico no debe caerse porque falle este cálculo
+        out["pendientes"], out["fallos_estado"] = None, {"error": f"{type(e).__name__}: {str(e)[:120]}"}
     return {"corrida": out}
 
 
@@ -231,6 +245,39 @@ def reanudar(sesion_fn, corrida_id: str | None = None, lanzar_fn=None) -> str:
         raise NoEncontrada("No se pudo tomar la extracción.")
     (lanzar_fn or (lambda i: lanzar(i, sesion_fn=sesion_fn)))(cid)
     return cid
+
+
+PASOS_REINTENTO = ("items", "ventas", "visitas", "categorias", "catalogo")
+
+
+def reintentar_fallos(sesion_fn, corrida_id: str | None = None, lanzar_fn=None) -> dict:
+    """Botón «Reintentar fallos» (solo admin): vuelve a pedir ÚNICAMENTE lo que quedó pendiente de la corrida (publicaciones sin datos, visitas y ventanas de ventas sin bajar,
+    ids de estados que fallaron), sin repetir lo ya bajado y sin `attributes`. Anda también si la corrida figura «Completa». Las publicaciones que ML había rechazado (403/404) se
+    piden una vez más. Reputación / TC / Ecom solo si faltan. Devuelve {corrida, rechazadas_a_reintentar, pendientes}."""
+    with sesion_fn() as db:
+        if db.execute(select(RmlCorrida.id).where(RmlCorrida.estado == "en_curso").limit(1)).scalar():
+            raise Ocupado("Hay una extracción en curso: esperá a que termine.")
+        c = db.get(RmlCorrida, corrida_id) if corrida_id else db.execute(select(RmlCorrida).order_by(RmlCorrida.creado.desc()).limit(1)).scalar()
+        if c is None:
+            raise NoEncontrada("No hay una extracción para reintentar.")
+        cid, cuentas = c.id, json.loads(c.cuentas or "[]") or list(CUENTAS_DEFECTO)
+    alm = AlmacenDB(sesion_fn, cid)
+    p = PEND.calcular(alm, cuentas)
+    rech = sum(len(d["rechazadas"]) for d in p.values())
+    if not PEND.hay_pendientes(p) and not rech:
+        return {"corrida": cid, "nada": True, "mensaje": "No hay nada pendiente: todas las publicaciones tienen datos, visitas y ventas.", "pendientes": PEND.resumen(p)}
+    for cu in cuentas:
+        if p[cu]["rechazadas"]:
+            alm.escribir_json(f"items_rechazados_{cu}.json", {})   # se vuelven a pedir; si ML las rechaza otra vez, quedan anotadas de nuevo
+    pasos = list(PASOS_REINTENTO)
+    pasos += [n for n, arch in (("reputacion", "reputacion.json"), ("tc", "tc.json"), ("ecom", "ecom_catalogo.json")) if not alm.existe(arch)]
+    with sesion_fn() as db:
+        c = db.get(RmlCorrida, cid)
+        c.estado, c.error, c.terminado, c.detalle, c.hechos, c.pasos = "en_curso", "", None, "reintentando fallos", "[]", json.dumps(pasos)
+    if not reclamar(sesion_fn, cid, forzar=True):
+        raise NoEncontrada("No se pudo tomar la extracción.")
+    (lanzar_fn or (lambda i: lanzar(i, sesion_fn=sesion_fn)))(cid)
+    return {"corrida": cid, "nada": False, "rechazadas_a_reintentar": rech, "pendientes": PEND.resumen(p)}
 
 
 def cancelar(sesion_fn, corrida_id: str | None = None) -> bool:

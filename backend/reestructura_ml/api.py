@@ -85,6 +85,20 @@ async def reanudar(request: Request):
     return {"ok": True, "corrida": cid}
 
 
+@router.post("/extraccion/reintentar-fallos")
+async def reintentar_fallos(request: Request):
+    """Vuelve a pedir solo lo pendiente (sin repetir lo bajado). Solo admin; funciona aunque la corrida figure «Completa». Solo lectura sobre ML."""
+    _usuario(request, solo_admin=True)
+    from rentabilidad import db as _db
+    try:
+        r = await run_in_threadpool(lambda: servicio.reintentar_fallos(_db.sesion))
+    except servicio.NoEncontrada as ex:
+        raise HTTPException(status_code=404, detail=str(ex))
+    except servicio.Ocupado as ex:
+        raise HTTPException(status_code=409, detail=str(ex))
+    return {"ok": True, **r}
+
+
 @router.post("/extraccion/cancelar")
 async def cancelar(request: Request):
     _usuario(request, solo_admin=True)

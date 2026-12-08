@@ -36,6 +36,11 @@ class AlmacenDB:
                 q = select(func.count()).select_from(RmlCheckpoint).where(RmlCheckpoint.corrida_id == self.corrida, RmlCheckpoint.nombre == nombre)
             return bool(db.execute(q).scalar())
 
+    def ids_items(self, cuenta: str) -> set[str]:
+        """Solo los ids de las publicaciones bajadas (sin traer el JSON de cada una): para contar pendientes sin cargar todo en cada consulta del panel."""
+        with self.sesion() as db:
+            return set(db.execute(select(RmlPublicacion.item_id).where(RmlPublicacion.corrida_id == self.corrida, RmlPublicacion.cuenta == cuenta)).scalars())
+
     def leer_json(self, nombre: str, defecto=None):
         with self.sesion() as db:
             f = db.execute(select(RmlCheckpoint.datos).where(RmlCheckpoint.corrida_id == self.corrida, RmlCheckpoint.nombre == nombre)
