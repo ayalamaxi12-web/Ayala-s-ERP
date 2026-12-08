@@ -676,3 +676,65 @@ def test_el_panel_tiene_reintentar_fallos_solo_dentro_de_las_acciones_del_admin_
     assert 'id="rml-reintentar"' in acc and "rmlAccion('reintentar-fallos')" in acc        # dentro del bloque que se oculta a quien no es admin
     assert "function rmlPendientes" in html and "fallos_corridas_anteriores" in html and "sin_datos_rechazadas" in html
     assert "qs('rml-reintentar').disabled=!!run||!c" in html                                # anda con la corrida «Completa»: solo se bloquea si hay una en curso
+
+
+# ── etapa 2: análisis sobre la corrida guardada en la base ─────────────────────────────────────────────────
+from reestructura_ml import analisis_db as AD   # noqa: E402
+
+
+def _corrida_completa(sf, sim):
+    cid = _nueva(sf)
+    assert _correr(sf, sim, cid) == "completa"
+    return cid
+
+
+def test_inventario_de_catalogo_usa_el_costo_del_motor_y_deja_variantes_con_su_madre():
+    inv, costos = AD.inventario_de_catalogo({"costos": {"A": "10", "P1": "5"}, "iva": {"A": "1.21", "P1": "1.105"}, "ambiguos": {"B": ["1", "2"]}, "sin_costo": ["C"], "hijas": {"P": ["P1", "P2"]}})
+    assert costos["a"]["estado"] == "ok" and costos["b"]["estado"] == "ambiguo" and costos["c"]["estado"] == "sin_costo" and costos["p1"]["iva_factor"] == 1.105
+    assert "p" in inv["por_sku"] and inv["variantes_de"]["p"] == ["p1", "p2"] if "p2" in inv["por_sku"] else inv["variantes_de"]["p"] == ["p1", "p2"]
+    assert AD.inventario_de_catalogo(None) == ({"por_sku": {}, "variantes_de": {}}, {})
+
+
+def test_analisis_en_la_base_guarda_resumen_y_filas_y_no_pide_nada_a_ml(sf, sim):
+    cid = _corrida_completa(sf, sim)
+    r = AD.ejecutar_analisis(sf, cid, criterios_db=False, tc={"tc": 1500, "fecha": "2026-12-01", "origen": "prueba"})
+    assert r["total"] == 24 and set(r["por_cuenta"]) == {"IT", "MT"} and r["tc"]["tc"] == 1500
+    assert AD.leer_resumen(sf, cid)["total"] == 24
+    pag = AD.leer_filas(sf, cid, cuenta="IT", por_pagina=5)
+    assert pag["total"] == 12 and len(pag["filas"]) == 5 and all(f["cuenta_codigo"] == "IT" for f in pag["filas"])
+    assert AD.leer_filas(sf, cid, decision="eliminar")["total"] == r["decisiones"].get("eliminar", 0)
+    assert not [f for f in AD.leer_filas(sf, cid, por_pagina=200)["filas"] if f["datos_incompletos"] and f["decision"] == "eliminar"]
+
+
+def test_analisis_sin_extraccion_falla_claro(sf):
+    cid = _nueva(sf)
+    with pytest.raises(ValueError):
+        AD.ejecutar_analisis(sf, cid, criterios_db=False)
+
+
+def test_analisis_endpoints_admin_para_correr_y_modulo_para_leer(cliente, sf, sim):
+    c, h, _l = cliente
+    assert c.get("/reestructura-ml/analisis", headers=h("maxx")).status_code == 404            # sin extracción
+    cid = _corrida_completa(sf, sim)
+    assert c.get("/reestructura-ml/analisis", headers=h("natalia")).json() == {"resumen": None}
+    assert c.post("/reestructura-ml/analisis/ejecutar", headers=h("natalia")).status_code == 403
+    assert c.post("/reestructura-ml/analisis/ejecutar").status_code == 401
+    r = c.post("/reestructura-ml/analisis/ejecutar", headers=h("maxx"))
+    assert r.status_code == 200 and r.json()["resumen"]["total"] == 24 and r.json()["resumen"]["estado_corrida"] == "completa"
+    assert c.get("/reestructura-ml/analisis", headers=h("natalia")).json()["resumen"]["corrida"] == cid
+    f = c.get("/reestructura-ml/analisis/filas?cuenta=MT&por_pagina=3", headers=h("natalia")).json()
+    assert f["total"] == 12 and len(f["filas"]) == 3
+    x = c.get("/reestructura-ml/analisis/excel", headers=h("natalia"))
+    assert x.status_code == 200 and x.content[:2] == b"PK"                                      # un .xlsx es un zip
+
+
+def test_el_panel_tiene_el_analisis_con_boton_para_admin_y_el_js_compila(tmp_path):
+    import re
+    import subprocess
+    html = open("../docs/index.html", encoding="utf-8").read()
+    for f in ("function rmlAnalisisDibujar", "async function rmlAnalizar", "async function rmlExcel", 'id="rml-analizar"', "/analisis/ejecutar", "/analisis/excel"):
+        assert f in html
+    assert "ba.style.display=adm?'':'none'" in html
+    js = tmp_path / "p.js"
+    js.write_text("\n".join(re.findall(r"<script>(.*?)</script>", html, re.S)), encoding="utf-8")
+    assert subprocess.run(["node", "--check", str(js)], capture_output=True).returncode == 0
