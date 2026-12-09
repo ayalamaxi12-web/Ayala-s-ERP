@@ -1991,6 +1991,7 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
   <div class="card" style="margin-bottom:14px"><div class="card-title">Publicación: escalas de precio y envío</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0"><input type="text" id="cml-mla" class="fi" placeholder="MLA4051104694" style="width:200px" onkeydown="if(event.key==='Enter')cmlConsultar()">
       <select id="cml-cuenta" class="fi"><option value="">Cuenta: probar IT y MT</option><option>IT</option><option>MT</option></select><button type="button" class="btn primary" onclick="cmlConsultar()">Consultar</button></div>
+    <div class="cr-sub" style="max-width:none;margin:0 0 8px;padding:6px 10px;border-left:3px solid var(--yellow,#d9a400)" role="note"><b>Las escalas de otros vendedores no se pueden leer por API.</b> Confirmado con una publicación ajena (Tecnovibe): Mercado Libre respondió 403 con las dos cuentas y sin token, con y sin <code>show-all-prices</code>. Esta pantalla solo lee las escalas de publicaciones nuestras.</div>
     <div id="cml-pub" class="cr-sub" style="max-width:none"></div></div>
   <div class="card"><div class="card-title">Costo de envío real por SKU y tramo de unidades base</div>
     <p class="cr-sub" style="max-width:none">Órdenes de Mercado Libre, de un solo SKU y sin Full. Mínimo 5 órdenes por tramo; mediana y rango p25-p75; outliers fuera de p25−1,5·IQR a p75+1,5·IQR. Con «packs» las unidades se miden en base con el vínculo de Ecom (una consulta por publicación, con tope por corrida).</p>

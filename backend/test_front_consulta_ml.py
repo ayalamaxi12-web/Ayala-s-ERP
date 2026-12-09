@@ -38,6 +38,11 @@ def test_pagina_y_rutas_de_solo_lectura():
     assert 'method' not in cuerpo and 'POST' not in cuerpo and 'X-ERP-Key' not in cuerpo           # solo GET, sin clave
 
 
+def test_mensaje_fijo_sobre_escalas_ajenas():
+    src = open(INDEX, encoding='utf-8').read()
+    assert 'Las escalas de otros vendedores no se pueden leer por API.' in src.split('id="page-consulta-ml"')[1].split('id="page-accesos"')[0]
+
+
 def test_script_sin_errores_de_sintaxis(tmp_path):
     bloques = re.findall(r'<script>(.*?)</script>', open(INDEX, encoding='utf-8').read(), re.S)
     f = tmp_path / 'p.js'
