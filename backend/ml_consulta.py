@@ -183,36 +183,57 @@ def _precio_publico(p: dict) -> dict:
 
 
 CONFIRMADO, SUPUESTO = "CONFIRMADO", "SUPUESTO"
+BASE = "https://api.mercadolibre.com"
+AVISO_AJENA = "Las escalas de otros vendedores no se pueden leer por API."
 
 
-def rotular_publicacion(res: dict, cuenta: str) -> list[dict]:
-    """Lista plana {dato, valor, estado, fuente} para la pantalla. CONFIRMADO = lo devolvió ML en ESTA consulta (respuesta real de la API);
-    SUPUESTO = no hay dato de la API: es una regla que se asume y hay que confirmar con una orden o publicación real."""
-    from ml_full import SELLERS
+def _intento(ml, via: str, ruta: str, params: dict, headers: dict) -> tuple[dict, dict | None]:
+    """Una lectura GET a ML. Devuelve ({via, ruta, estado, ok}, cuerpo|None). Nunca levanta ni deja pasar el token: solo el código HTTP o el tipo de error."""
+    try:
+        d = ml._get(BASE + ruta, params, headers)
+    except Exception as ex:                                   # noqa: BLE001
+        st = getattr(getattr(ex, "response", None), "status_code", None)
+        return {"via": via, "ruta": ruta, "estado": f"error {st}" if st else type(ex).__name__, "ok": False}, None
+    return {"via": via, "ruta": ruta, "estado": "200 OK" if d else "200 vacío", "ok": bool(d)}, (d or None)
+
+
+def _escalas(d: dict | None) -> list[dict]:
+    return [p for p in ((d or {}).get("prices") or []) if (p.get("conditions") or {}).get("min_purchase_unit")]
+
+
+def rotular_publicacion(res: dict) -> list[dict]:
+    """Lista plana {dato, valor, estado, fuente} para la pantalla. CONFIRMADO = lo devolvió ML en ESTA consulta (respuesta real de la API, o el código con que
+    respondió); SUPUESTO = no hay dato de la API: es una regla que se asume y hay que confirmar con una orden o publicación real."""
     D = []
     def c(dato, valor, fuente): D.append({"dato": dato, "valor": valor, "estado": CONFIRMADO, "fuente": fuente})
     def sp(dato, valor, fuente): D.append({"dato": dato, "valor": valor, "estado": SUPUESTO, "fuente": fuente})
-    c("Cuenta que la leyó", cuenta, "ML dejó leerla con el token de esa cuenta")
-    c("Es nuestra", "sí" if str(res.get("vendedor")) == str(SELLERS.get(cuenta)) else "no coincide el vendedor", "seller_id de GET /items/{id} contra la cuenta")
-    c("Título", res.get("titulo"), "GET /items/{id}")
-    c("Precio publicado (1 unidad)", res.get("precio"), "GET /items/{id}")
-    c("Tipo de publicación", res.get("tipo_publicacion"), "GET /items/{id}")
-    c("Stock publicado", res.get("stock"), "GET /items/{id}")
-    e = res.get("envio") or {}
-    c("Tipo de envío", f"gratis: {e.get('gratis')} · logística: {e.get('logistica')} · modo: {e.get('modo')}", "GET /items/{id} → shipping")
-    if "precios_error" in res:
-        sp("Escalas de precio", f"no se pudieron leer ({res['precios_error']})", "GET /items/{id}/prices")
+    n = res.get("es_nuestra")
+    if n is True:
+        c("Es nuestra", f"sí (cuenta {res['cuenta']})", "seller_id de GET /items/{id} contra nuestras cuentas")
+    elif n is False:
+        c("Es nuestra", f"no (vendedor {res.get('vendedor')})", "seller_id de GET /items/{id} contra nuestras cuentas")
     else:
-        may = [p for p in res.get("precios") or [] if p.get("mayorista")]
+        c("Es nuestra", "sin determinar: ML no dejó leer la publicación por ninguna vía", "intentos de abajo")
+    if res.get("titulo") is not None:
+        c("Título", res.get("titulo"), "GET /items/{id}")
+        c("Precio publicado (1 unidad)", res.get("precio"), "GET /items/{id}")
+        c("Tipo de publicación", res.get("tipo_publicacion"), "GET /items/{id}")
+        c("Stock publicado", res.get("stock"), "GET /items/{id}")
+        e = res.get("envio") or {}
+        c("Tipo de envío", f"gratis: {e.get('gratis')} · logística: {e.get('logistica')} · modo: {e.get('modo')}", "GET /items/{id} → shipping")
+    may = [p for p in res.get("precios") or [] if p.get("mayorista")]
+    if res.get("precios") is not None:
         c("Escalas de precio (mayorista)", [{"desde_unidades": p["min_unidades"], "precio": p["monto"]} for p in may] or "ninguna: ML no devolvió precios por cantidad",
-          "GET /items/{id}/prices con show-all-prices (respuesta real)")
-        base = next((p["monto"] for p in res.get("precios") or [] if not p.get("mayorista") and p.get("monto")), res.get("precio"))
+          "GET /items/{id}/prices (respuesta real)")
+        base = next((p["monto"] for p in res["precios"] if not p.get("mayorista") and p.get("monto")), res.get("precio"))
         for p in may:
             if base:
                 c(f"Descuento de la escala ≥{p['min_unidades']} u.", f"{(1 - p['monto'] / base) * 100:.1f}% contra el precio de 1 unidad", "calculado con los precios devueltos por ML")
-    if "cotizacion_error" in res:
-        sp("Cotización de envío", f"ML no la devolvió ({res['cotizacion_error']})", "GET /items/{id}/shipping_options")
-    else:
+    elif n is not True:
+        c("Escalas de precio (mayorista)", AVISO_AJENA if n is False else "no se pudieron leer por ninguna vía", "ninguna de las lecturas de abajo devolvió precios")
+    for it in res.get("intentos") or []:
+        c(f"Lectura: {it['via']} → {it['ruta']}", it["estado"] + (" · con escalas por cantidad" if it.get("escalas") else ""), "respuesta real de ML a esta consulta")
+    if res.get("cotizacion_envio") is not None:
         c("Cotización de envío (1 unidad, CP de prueba)", res.get("cotizacion_envio") or "sin opciones", "GET /items/{id}/shipping_options (respuesta real)")
     sp("Costo de envío con más de 1 unidad", "la API cotiza 1 unidad: cuánto cuesta enviar N unidades no está confirmado", "se mide con órdenes reales (tabla de envío real)")
     sp("Quién puede comprar a precio mayorista", "se asume solo empresas con factura A", "sin dato de la API en esta consulta")
@@ -222,37 +243,69 @@ def rotular_publicacion(res: dict, cuenta: str) -> list[dict]:
 
 
 def leer_publicacion(ml, mla: str, cuenta: str | None = None, zip_code: str = "1425") -> dict:
-    """Solo lectura. Prueba la cuenta indicada (o IT y luego MT) hasta que ML deje leer la publicación (403 = no es de esa cuenta)."""
-    errores = {}
-    for c in ([cuenta] if cuenta else list(CUENTAS)):
+    """Solo lectura, nunca falla entera: devuelve lo que se pudo leer y cada intento con su resultado.
+    1) GET /items/{id} con IT y con MT (o la cuenta indicada); si ML rechaza (403) o no devuelve nada, 2) sin token, como lectura pública.
+    Si la publicación es nuestra: precios con el token de su cuenta (`show-all-prices`). Si es ajena o no se pudo leer: GET /items/{id}/prices sin token (con y sin
+    `show-all-prices`) y con el token de cada cuenta, y se informa si alguna vía devuelve escalas por cantidad. No se prueba ningún otro método (sin scraping)."""
+    from ml_full import SELLERS
+    cuentas = list(CUENTAS)
+    tokens = {}
+    for c in cuentas:
         try:
-            h = {"Authorization": f"Bearer {ml._token(c)}"}
-            it = ml._get(f"https://api.mercadolibre.com/items/{mla}", {}, h) or {}
-        except Exception as ex:                                   # noqa: BLE001 — se informa el tipo, nunca el token
-            errores[c] = type(ex).__name__
+            tokens[c] = {"Authorization": f"Bearer {ml._token(c)}"}
+        except Exception:                                         # noqa: BLE001
+            tokens[c] = None
+    intentos, it, via_item = [], None, None
+    for c in ([cuenta] if cuenta else cuentas):
+        if tokens[c] is None:
+            intentos.append({"via": f"cuenta {c}", "ruta": f"/items/{mla}", "estado": "sin token disponible", "ok": False})
             continue
-        if not it:
-            continue
-        res = {"mla": mla, "cuenta": c, "titulo": it.get("title"), "precio": it.get("price"), "precio_original": it.get("original_price"),
-               "tipo_publicacion": it.get("listing_type_id"), "tags": it.get("tags"), "stock": it.get("available_quantity"), "vendedor": it.get("seller_id"),
-               "envio": {"gratis": (it.get("shipping") or {}).get("free_shipping"), "logistica": (it.get("shipping") or {}).get("logistic_type"),
-                         "modo": (it.get("shipping") or {}).get("mode")}}
-        try:
-            precios = ml.precios_item(mla, c)
-            res["precios"] = [_precio_publico(p) for p in precios]
+        r, d = _intento(ml, f"cuenta {c}", f"/items/{mla}", {}, tokens[c])
+        intentos.append(r)
+        if d and it is None:
+            it, via_item = d, c
+    if it is None:
+        r, d = _intento(ml, "sin token (público)", f"/items/{mla}", {}, {})
+        intentos.append(r)
+        it = d
+    res = {"mla": mla, "cuenta": None, "es_nuestra": None}
+    if it:
+        vend = it.get("seller_id")
+        dueña = next((c for c in CUENTAS if str(SELLERS.get(c)) == str(vend)), None)
+        res.update({"titulo": it.get("title"), "precio": it.get("price"), "precio_original": it.get("original_price"), "tipo_publicacion": it.get("listing_type_id"),
+                    "tags": it.get("tags"), "stock": it.get("available_quantity"), "vendedor": vend, "es_nuestra": dueña is not None, "cuenta": dueña,
+                    "envio": {"gratis": (it.get("shipping") or {}).get("free_shipping"), "logistica": (it.get("shipping") or {}).get("logistic_type"),
+                              "modo": (it.get("shipping") or {}).get("mode")}})
+    # Precios por escala
+    vias = []
+    if res["es_nuestra"] and tokens.get(res["cuenta"]):
+        vias = [(f"cuenta {res['cuenta']} + show-all-prices", tokens[res["cuenta"]], True)]
+    else:
+        vias = [("sin token (público)", {}, False), ("sin token + show-all-prices", {"show-all-prices": "true"}, True)] + \
+               [(f"cuenta {c} + show-all-prices", dict(tokens[c], **{"show-all-prices": "true"}), True) for c in cuentas if tokens.get(c)]
+    for via, h, _ in vias:
+        if via.startswith("cuenta") and "show-all-prices" not in h:
+            h = dict(h, **{"show-all-prices": "true"})
+        r, d = _intento(ml, via, f"/items/{mla}/prices", {}, h)
+        r["escalas"] = bool(_escalas(d))
+        intentos.append(r)
+        if d is not None and res.get("precios") is None and (d.get("prices") is not None):
+            res["precios"] = [_precio_publico(p) for p in d["prices"]]
             res["tiene_mayorista"] = any(p["mayorista"] for p in res["precios"])
-        except Exception as ex:                                   # noqa: BLE001
-            res["precios_error"] = type(ex).__name__
-        try:
-            so = ml._get(f"https://api.mercadolibre.com/items/{mla}/shipping_options", {"zip_code": zip_code}, h) or {}
+        if res.get("precios") is not None and res["es_nuestra"]:
+            break
+    res["escalas_leidas"] = any(i.get("escalas") for i in intentos)
+    # Cotización de envío (1 unidad): con la cuenta dueña, o pública si es ajena
+    h_cot = tokens.get(res["cuenta"]) if res["es_nuestra"] else {}
+    if h_cot is not None and it:
+        r, so = _intento(ml, "cuenta " + res["cuenta"] if res["es_nuestra"] else "sin token (público)", f"/items/{mla}/shipping_options", {"zip_code": zip_code}, h_cot)
+        intentos.append(r)
+        if so is not None:
             res["cotizacion_envio"] = [{"nombre": o.get("name"), "costo_comprador": o.get("cost"), "costo_lista": o.get("list_cost"), "moneda": o.get("currency_id"),
                                         "demora_h": (o.get("estimated_delivery_time") or {}).get("shipping")} for o in (so.get("options") or [])][:5]
-            res["cotizacion_nota"] = "SUPUESTO sin verificar: ML cotiza para 1 unidad hacia el CP indicado; no recibe cantidad."
-        except Exception as ex:                                   # noqa: BLE001
-            res["cotizacion_error"] = type(ex).__name__
-        res["datos"] = rotular_publicacion(res, c)
-        return res
-    raise LookupError(f"ML no dejó leer {mla} con ninguna cuenta propia ({errores or 'sin respuesta'}).")
+    res["intentos"] = intentos
+    res["datos"] = rotular_publicacion(res)
+    return res
 
 
 def _admin(request: Request) -> None:
@@ -281,10 +334,7 @@ async def publicacion(request: Request, mla: str, cuenta: str | None = None, cp:
     if cuenta and cuenta not in CUENTAS:
         raise HTTPException(status_code=400, detail="Cuenta inválida (IT o MT).")
     import ml_ofertas
-    try:
-        return await run_in_threadpool(lambda: leer_publicacion(ml_ofertas.MLOfertasClient(), mla, cuenta, cp))
-    except LookupError as ex:
-        raise HTTPException(status_code=404, detail=str(ex))
+    return await run_in_threadpool(lambda: leer_publicacion(ml_ofertas.MLOfertasClient(), mla, cuenta, cp))
 
 
 def _filas_ventas(sku: str | None):
