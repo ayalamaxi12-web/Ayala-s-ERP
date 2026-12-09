@@ -39,16 +39,69 @@ def test_comparar_ventanas():
     assert c[0]["mediana_90"] == 8000 and c[0]["mediana_180"] == 7000 and c[0]["dif_pct"] == 14.3
 
 
-def test_leer_publicacion_sin_tokens():
+class _R:
+    status_code = 403
+
+
+def _ml(items=None, precios=None, cot=None, errores=()):
+    """Fake: items/precios por (clave de vía); `errores` = vías que dan 403. La vía se deduce del header (token IT / MT / ninguno)."""
     class ML:
-        def _token(self, c): return "SECRETO"
+        llamadas = []
+        def _token(self, c): return "SECRETO_" + c
         def _get(self, url, params, headers):
-            if url.endswith("/shipping_options"): return {"options": [{"name": "x", "cost": 0, "list_cost": 7000}]}
-            return {"title": "Pack", "price": 100, "tags": ["standard_price_by_quantity"], "shipping": {"free_shipping": True}}
-        def precios_item(self, i, c):
-            return [{"id": "1", "type": "standard", "amount": 100, "conditions": {}}, {"id": "2", "type": "standard", "amount": 94, "conditions": {"min_purchase_unit": 5}}]
-    r = C.leer_publicacion(ML(), "MLA1", "IT")
-    assert r["tiene_mayorista"] and r["precios"][1]["min_unidades"] == 5 and "SECRETO" not in str(r)
+            via = "IT" if "SECRETO_IT" in str(headers) else "MT" if "SECRETO_MT" in str(headers) else "pub"
+            self.llamadas.append((url.split("/")[-1], via, "show-all-prices" in headers))
+            if (url.split("/")[-1], via) in errores or (via, "*") in errores:
+                import requests
+                raise requests.HTTPError("403", response=_R())
+            if url.endswith("/shipping_options"): return cot or {"options": []}
+            if url.endswith("/prices"): return (precios or {}).get(via) or {}
+            return (items or {}).get(via) or {}
+    return ML()
+
+
+ITEM_N = {"title": "Pack", "price": 100, "seller_id": 111, "shipping": {"free_shipping": True}}
+ESC = {"prices": [{"id": "1", "amount": 100, "conditions": {}}, {"id": "2", "amount": 94, "conditions": {"min_purchase_unit": 5}}]}
+
+
+def test_publicacion_nuestra(monkeypatch):
+    import ml_full
+    monkeypatch.setitem(ml_full.SELLERS, "IT", 111)
+    r = C.leer_publicacion(_ml(items={"IT": ITEM_N}, precios={"IT": ESC}), "MLA1")
+    d = {x["dato"]: x for x in r["datos"]}
+    assert r["es_nuestra"] and d["Es nuestra"]["valor"].startswith("sí") and d["Escalas de precio (mayorista)"]["estado"] == "CONFIRMADO"
+    assert d["Descuento de la escala ≥5 u."]["valor"].startswith("6.0%")
+    assert d["Costo de envío con más de 1 unidad"]["estado"] == "SUPUESTO" and "SECRETO" not in str(r)
+
+
+def test_ajena_con_403_en_ambas_cuentas_lee_publico_y_dice_no_nuestra(monkeypatch):
+    import ml_full
+    monkeypatch.setitem(ml_full.SELLERS, "IT", 111)
+    ml = _ml(items={"pub": dict(ITEM_N, seller_id=999)}, errores={("MLA9", "IT"), ("MLA9", "MT")})
+    r = C.leer_publicacion(ml, "MLA9")
+    d = {x["dato"]: x for x in r["datos"]}
+    assert r["es_nuestra"] is False and d["Es nuestra"]["valor"].startswith("no")
+    assert d["Título"]["valor"] == "Pack"                       # lo que sí se pudo leer, por la vía pública
+    assert d["Escalas de precio (mayorista)"]["valor"] == C.AVISO_AJENA and not r["escalas_leidas"]
+    lecturas = [x for x in r["datos"] if x["dato"].startswith("Lectura:")]
+    assert any("sin token (público)" in x["dato"] and "/prices" in x["dato"] for x in lecturas) and any("show-all-prices" in x["dato"] for x in lecturas)
+    assert any("cuenta MT" in x["dato"] for x in lecturas)       # probó las dos cuentas, no solo IT
+
+
+def test_ajena_que_si_devuelve_escalas_por_via_publica(monkeypatch):
+    import ml_full
+    monkeypatch.setitem(ml_full.SELLERS, "IT", 111)
+    r = C.leer_publicacion(_ml(items={"IT": dict(ITEM_N, seller_id=999)}, precios={"pub": ESC}), "MLA9")
+    d = {x["dato"]: x for x in r["datos"]}
+    assert r["escalas_leidas"] and d["Escalas de precio (mayorista)"]["valor"][0]["desde_unidades"] == 5
+    assert any("con escalas por cantidad" in x["valor"] for x in r["datos"] if x["dato"].startswith("Lectura:"))
+
+
+def test_ilegible_por_toda_via_no_levanta():
+    ml = _ml(errores={("MLA9", "IT"), ("MLA9", "MT"), ("MLA9", "pub")})
+    r = C.leer_publicacion(ml, "MLA9")
+    d = {x["dato"]: x for x in r["datos"]}
+    assert r["es_nuestra"] is None and d["Es nuestra"]["valor"].startswith("sin determinar") and "error 403" in str(r["datos"])
 
 
 def test_tramos_en_unidades_base_con_vinculo():
@@ -89,20 +142,3 @@ def test_correr_y_excel():
     from openpyxl import load_workbook
     wb = load_workbook(BytesIO(C.excel_envio_real(res)))
     assert wb.sheetnames == ["90 días", "180 días", "Comparación 90 vs 180", "Criterios"] and wb["90 días"]["H3"].value == 7200
-
-
-def test_rotulos_confirmado_y_supuesto(monkeypatch):
-    class ML:
-        def _token(self, c): return "T"
-        def _get(self, url, params, headers):
-            if url.endswith("/shipping_options"): return {"options": [{"name": "x", "cost": 0, "list_cost": 7000}]}
-            return {"title": "Pack", "price": 100, "seller_id": 111, "tags": [], "shipping": {"free_shipping": True}}
-        def precios_item(self, i, c):
-            return [{"id": "1", "type": "standard", "amount": 100, "conditions": {}}, {"id": "2", "type": "standard", "amount": 94, "conditions": {"min_purchase_unit": 5}}]
-    import ml_full
-    monkeypatch.setitem(ml_full.SELLERS, "IT", 111)
-    r = C.leer_publicacion(ML(), "MLA1", "IT")
-    d = {x["dato"]: x for x in r["datos"]}
-    assert d["Es nuestra"]["valor"] == "sí" and d["Escalas de precio (mayorista)"]["estado"] == "CONFIRMADO"
-    assert d["Descuento de la escala ≥5 u."]["valor"].startswith("6.0%")
-    assert d["Costo de envío con más de 1 unidad"]["estado"] == "SUPUESTO" and d["Quién puede comprar a precio mayorista"]["estado"] == "SUPUESTO"
