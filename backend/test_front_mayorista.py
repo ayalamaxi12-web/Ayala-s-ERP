@@ -11,7 +11,7 @@ from scripts.paridad_margenes import extraer_funcion
 
 INDEX = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'docs', 'index.html')
 pytestmark = pytest.mark.skipif(not shutil.which('node'), reason='sin node')
-FNS = ('acPrecioUnit', 'acPrecioParaMargen', 'acMayoristaCalcular', 'acMayoSet', 'acMayoAgregar', 'acMayoQuitar', 'acMayoEjemplo', 'acMayoPu', 'acMayoInfoHtml', 'acMayoInfoToggle', 'acMayoFilasHtml')
+FNS = ('acPrecioUnit', 'acPrecioParaMargen', 'acMayoristaCalcular', 'acMayoSet', 'acMayoAgregar', 'acMayoQuitar', 'acMayoEjemplo', 'acMayoPu', 'acMayoInfoHtml', 'acMayoInfoToggle', 'acMayoDesgloseHtml', 'acMayoDesgToggle', 'acMayoFilasHtml')
 
 
 def js(cuerpo):
@@ -22,7 +22,7 @@ def js(cuerpo):
     return json.loads(subprocess.run(['node', '-e', cod], capture_output=True, text=True, check=True).stdout)
 
 
-CTX = 'const ctx={tc:1000,umbral:33000,margenAt:(T,iva,costo,pct)=>{const neto=T/iva,mars=neto*0.5-costo;return{m:neto>0?mars/neto:null,mars,d:{envio:7025,com:0}};}};'
+CTX = 'const ctx={tc:1000,umbral:33000,margenAt:(T,iva,costo,pct)=>{const neto=T/iva,mars=neto*0.5-costo;return{m:neto>0?mars/neto:null,mars,d:{neto,com:neto*0.155,extra:0,envio:7025,iibb:neto*0.05,impch:neto*0.012,orden:149.12,costo}};}};'
 F = 'const f={costoUsd:10,iva:1.21,pmML:30000};'
 
 
@@ -66,6 +66,11 @@ def test_filas_integradas_por_unidad_sin_pasos_ni_frase():
     assert 'Mayorista · pack de 4' in h and 'Unidades por pack' in h and 'Cargar ejemplo' in h and '＋ escala' in h
     assert 'packs (20 u.)' in h and 'packs (80 u.)' in h and '= 112800 por pack' in h
     assert '<li>' not in h and 'A este precio' not in h                 # sin pasos ni frase larga
-    assert 'Ganancia total de la orden' not in h and 'Ganancia total de la orden' in h2   # el detalle sale solo al tocar ⓘ
-    assert 'Piso con margen cero' in h2 and 'Descuento contra 1 unidad' in h2 and 'Unidades totales de la orden' in h2 and 'Para ganar el' in h2
+    assert 'Piso con margen cero' not in h and 'Piso con margen cero' in h2 and 'Para ganar el' in h2 and 'Precio por pack' in h2   # el ⓘ solo trae lo que no está en el desglose
+    assert 'Descuento contra 1 unidad' not in h2 and 'Ganancia total de la orden' not in h2
+    # desglose por escala: mismas líneas que «Desglose contado», de la orden completa, con (est.) y el reparto por unidad
+    assert h.count('▸ Desglose') == 2 and 'Orden completa: 5 packs (20 u.)' in h and 'Orden completa: 20 packs (80 u.)' in h
+    for l in ('Venta sin IVA', 'Comisión ML', 'Costo fijo ML', 'Envío', 'IIBB', 'Imp. cheque', 'Costo por orden Ecom', 'Costo', 'Ganancia', 'Por unidad (÷ 20)', 'Reparto por unidad', 'sin ese reparto', 'Cada $1.000 más de envío'):
+        assert l in h, l
+    assert h.count('(est.)') >= 4
     assert 'est.' in h
