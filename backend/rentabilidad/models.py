@@ -727,7 +727,7 @@ class RmlCorrida(Base):
     __tablename__ = "rml_corrida"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    estado: Mapped[str] = mapped_column(String(16), default="en_curso", index=True)   # en_curso | completa | error | cancelada
+    estado: Mapped[str] = mapped_column(String(16), default="en_curso", index=True)   # en_curso | completa | parcial | error | cancelada
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     terminado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

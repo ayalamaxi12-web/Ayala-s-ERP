@@ -29,7 +29,7 @@ PROGRESO_SEG = 2
 VIGILA_SEG = 60
 PASOS_DEFECTO = ("items", "ventas", "visitas", "vinculos", "categorias", "catalogo", "reputacion", "tc", "ecom")
 CUENTAS_DEFECTO = ("IT", "MT")
-ESTADOS_FINALES = ("completa", "error", "cancelada")
+ESTADOS_FINALES = ("completa", "parcial", "error", "cancelada")   # parcial = terminó todas las etapas pero ML no respondió algunos pedidos (datos parciales); error = se cortó (crítico)
 
 
 class Ocupado(Exception):
@@ -199,10 +199,16 @@ def ejecutar(sesion_fn, corrida_id: str, get_fn=None, token_fn=None, pausa: floa
         _set(estado="error", error=f"{type(e).__name__}: {str(e)[:400]}", terminado=_ahora())
         return "error"
     n = len(alm.leer_jsonl("fallos.jsonl"))
+    if not incompletas:
+        try:
+            falta = PEND.faltantes(PEND.calcular(alm, list(cuentas)), pasos)
+        except Exception:  # noqa: BLE001 — si no se puede calcular, se queda con lo que ya se sabe
+            falta = []
+        incompletas = falta
     if incompletas:
-        _set(estado="error", etapa="", cuenta_actual="", fallos=n, terminado=_ahora(), hecho=0, total=0,
-             error="Quedaron etapas incompletas porque ML no respondió: " + "; ".join(incompletas)[:330] + ". Usá «Reanudar»: pide solo lo que falta.")
-        return "error"
+        _set(estado="parcial", etapa="", cuenta_actual="", fallos=n, terminado=_ahora(), hecho=0, total=0,
+             error="Completa con datos parciales: ML no respondió algunos pedidos (" + "; ".join(incompletas)[:300] + "). Usá «Reintentar fallos»: pide solo lo que falta.")
+        return "parcial"
     _set(estado="completa", etapa="", cuenta_actual="", detalle="", fallos=n, terminado=_ahora(), hecho=0, total=0)
     return "completa"
 
@@ -234,8 +240,8 @@ def iniciar(sesion_fn, usuario: str, lanzar_fn=None, **kw) -> str:
 def reanudar(sesion_fn, corrida_id: str | None = None, lanzar_fn=None) -> str:
     """Botón «Reanudar» (solo admin): retoma la corrida en curso trabada o la que quedó en error. Lo ya bajado no se repite."""
     with sesion_fn() as db:
-        c = db.get(RmlCorrida, corrida_id) if corrida_id else db.execute(select(RmlCorrida).where(RmlCorrida.estado.in_(("en_curso", "error"))).order_by(RmlCorrida.creado.desc()).limit(1)).scalar()
-        if c is None or c.estado not in ("en_curso", "error"):
+        c = db.get(RmlCorrida, corrida_id) if corrida_id else db.execute(select(RmlCorrida).where(RmlCorrida.estado.in_(("en_curso", "error", "parcial"))).order_by(RmlCorrida.creado.desc()).limit(1)).scalar()
+        if c is None or c.estado not in ("en_curso", "error", "parcial"):
             raise NoEncontrada("No hay una extracción para reanudar.")
         otra = db.execute(select(RmlCorrida.id).where(RmlCorrida.estado == "en_curso", RmlCorrida.id != c.id).limit(1)).scalar()
         if otra:
