@@ -4461,22 +4461,12 @@ function acMayoristaCalcular(f,sim,ctx){
     const T=p*k,xu=p/pack,costoTot=costoOk?f.costoUsd*uni*ctx.tc:0,r=costoOk?ctx.margenAt(T,f.iva,costoTot,0):{m:null,mars:null,d:null};
     const cero=costoOk?acPrecioParaMargen(0,f.iva,costoTot,0,ctx):null,obj=costoOk?acPrecioParaMargen(fi.mObj>0?fi.mObj/100:mObj,f.iva,costoTot,0,ctx):null;
     return {ok:true,manual:!!fi.manual,k,p,uni,T,xu,desc:x0>0?(1-xu/x0)*100:null,vsPm:pm>0?(xu/pm-1)*100:null,m:r.m,mars:r.mars,marsU:r.mars!=null?r.mars/uni:null,
-      envio:r.d?r.d.envio:null,envioU:r.d&&r.d.envio!=null?r.d.envio/uni:null,comision:r.d?r.d.com:null,
+      envio:r.d?r.d.envio:null,envioU:r.d&&r.d.envio!=null?r.d.envio/uni:null,comision:r.d?r.d.com:null,d:r.d||null,
       ceroPack:cero!=null?Math.ceil(cero/k):null,ceroU:cero!=null?cero/uni:null,objPack:obj!=null?Math.ceil(obj/k):null,objU:obj!=null?obj/uni:null,mObjFila:fi.mObj>0?fi.mObj:(my.mObj||0)};})};
 }
 function acMayoSet(i,campo,v){const o=acSimAbierto();if(!o)return;const my=o.sim.mayo,n=acNum(v);if(campo==='pack')my.pack=n>0?Math.round(n):1;else if(campo==='mObjG')my.mObj=n;else if(my.filas[i]){my.filas[i][campo]=n;}acJugarRefrescar();}
 function acMayoAgregar(){const o=acSimAbierto();if(!o)return;o.sim.mayo.filas.push({k:0,p:0,mObj:0,manual:true});acJugarRefrescar();}
 function acMayoQuitar(i){const o=acSimAbierto();if(!o)return;o.sim.mayo.filas.splice(i,1);acJugarRefrescar();}
-// Resultado de una escala EN PALABRAS (solo presentación: usa lo ya calculado por acMayoristaCalcular).
-function acMayoFrase(r,c){
-  if(!r||!r.ok)return '';
-  const num=x=>fmt$(Math.round(x));
-  if(!c.costoOk)return 'Falta el costo en Ecom (o el TC): no puedo calcular cuánto ganás con esta escala.';
-  const gan=r.marsU>=0?'ganás':'perdés',pct=r.m==null?'':' ('+(r.m*100).toFixed(1)+'%)';
-  const piso=r.ceroPack!=null?'el piso con margen cero es '+num(r.ceroPack)+' por pack ('+num(r.ceroU)+' por unidad)':'no pude calcular el piso con margen cero';
-  const obj=r.objPack!=null?'; para ganar el '+r.mObjFila+'% tendrías que cobrar '+num(r.objPack)+' por pack':'';
-  return 'A este precio '+gan+' '+num(Math.abs(r.marsU))+' por unidad'+pct+'; '+piso+obj+'. En toda la orden ('+r.uni+' unidades) '+(r.mars>=0?'ganás ':'perdés ')+num(Math.abs(r.mars))+'.';
-}
 // Botón «Cargar ejemplo»: un pack de 4 con dos escalas (5 y 20 packs) a −6 % y −10 % sobre el PM por unidad. Solo carga números en las casillas; se pueden editar.
 function acMayoEjemplo(){
   const o=acSimAbierto();if(!o)return;const pm=o.f.pmML||acPrecioUnit(o.sim,o.f,'contado');
@@ -4484,37 +4474,57 @@ function acMayoEjemplo(){
   o.sim.mayo={pack:4,mObj:o.sim.mayo&&o.sim.mayo.mObj>0?o.sim.mayo.mObj:15,filas:[{k:5,p:Math.round(pm*4*0.94),mObj:0,manual:false},{k:20,p:Math.round(pm*4*0.90),mObj:0,manual:false}]};
   acJugarRefrescar();
 }
-function acMayoristaHtml(f,sim,ctx){
-  const my=sim.mayo||(sim.mayo={pack:1,mObj:15,filas:[]}),c=acMayoristaCalcular(f,sim,ctx),th=(t,tit)=>`<th style="font-weight:600;font-size:9px;color:var(--text3);padding:2px 5px;text-align:right"${tit?` title="${acEsc(tit)}"`:''}>${t}</th>`;
-  const inp=(i,campo,v,w,id,ph)=>`<input type="text" inputmode="decimal" id="${id}" class="ac-sel2 campo-num" style="width:${w}px" value="${v>0?String(v).replace('.',','):''}"${ph?` placeholder="${ph}"`:''} onchange="acMayoSet(${i},'${campo}',this.value)">`;
-  const num=x=>x==null?'—':fmt$(Math.round(x)),lab=(t,tit)=>`<span style="font-size:10px;color:var(--text2)"${tit?` title="${acEsc(tit)}"`:''}>${t}</span>`;
+// ⓘ de una escala: solo lo que NO está en el desglose (precio por pack, piso con margen cero y precio para el margen objetivo).
+function acMayoInfoHtml(i,r,c,fi){
+  const num=x=>x==null?'—':fmt$(Math.round(x)),dl=(a,b)=>`<div style="display:flex;justify-content:space-between;gap:8px"><span style="color:var(--text3)">${a}</span><span style="font-family:'DM Mono',monospace;text-align:right">${b}</span></div>`;
+  const sc=!c.costoOk?'<span style="color:var(--yellow)">falta costo (Ecom/TC)</span>':null;
+  return `<div style="font-size:10px;line-height:1.55;padding:4px 6px 6px;background:var(--surface2);border-radius:var(--r-control);margin:2px 0 4px">
+    ${dl('Precio por pack',num(r.p))}${dl('Piso con margen cero',sc||(num(r.ceroPack)+' por pack · '+num(r.ceroU)+' por unidad'))}
+    ${dl(`Para ganar el <input type="text" inputmode="decimal" id="ac-my-mo${i}" value="${r.mObjFila}" onchange="acMayoSet(${i},'mObj',this.value)" style="width:34px;font-size:10px;text-align:right">%`,sc||(num(r.objPack)+' por pack · '+num(r.objU)+' por unidad'))}</div>`;
+}
+// «▸ Desglose» de UNA escala: mismas líneas que «Desglose contado» pero de la orden completa (k packs), y el valor por unidad aparte.
+// Los costos fijos por orden (envío y costo por orden de Ecom) se reparten entre las unidades: se marcan «(est.)» y se muestra cuánto pesan en el margen por unidad.
+function acMayoDesgloseHtml(i,r,c,fi){
+  const d=r.d;if(!r.ok||!d||!c.costoOk)return '';
+  const fila=(l,v,n)=>`<div style="display:flex;justify-content:space-between"><span style="color:var(--text3)">${l}</span><span>${n?'− ':''}${fmt$(Math.round(v))}</span></div>`,est=' <span style="color:var(--yellow)">(est.)</span>';
+  const fijoOrden=(d.envio||0)+(d.orden||0),fijoU=fijoOrden/r.uni,gU=r.marsU,neto=d.neto>0?d.neto:null,netoU=neto?neto/r.uni:null;
+  const ptsFijo=netoU?fijoU/netoU*100:null,mSin=netoU?(gU+fijoU)/netoU*100:null,pt1000=netoU?1000/r.uni/netoU*100:null;
+  return `<details ${fi.desg?'open':''} ontoggle="acMayoDesgToggle(${i},this.open)" style="margin:0 0 4px"><summary style="cursor:pointer;font-size:10px;color:var(--text3)">▸ Desglose</summary>
+    <div style="font-size:10px;line-height:1.6;padding:2px">
+      <div style="color:var(--text2);font-weight:600;margin-bottom:1px">Orden completa: ${fmtN(r.k)} packs (${fmtN(r.uni)} u.)</div>
+      ${fila('Venta sin IVA',d.neto)}${fila('Comisión ML',d.com,1)}${fila('Costo fijo ML',d.extra,1)}${fila('Envío'+est,d.envio,1)}${fila('IIBB',d.iibb,1)}${fila('Imp. cheque',d.impch,1)}${fila('Costo por orden Ecom'+est,d.orden,1)}${fila('Costo',d.costo,1)}
+      <div style="display:flex;justify-content:space-between;border-top:1px solid var(--border);margin-top:2px;padding-top:2px;font-weight:700"><span>Ganancia</span><span>${fmt$(Math.round(r.mars))}</span></div>
+      <div style="display:flex;justify-content:space-between;margin-top:4px;color:var(--text2)"><span>Por unidad (÷ ${fmtN(r.uni)})</span><span>${fmt$(Math.round(gU))}${r.m!=null?` · ${(r.m*100).toFixed(1)}%`:''}</span></div>
+      <div style="margin-top:4px;padding-top:3px;border-top:1px dashed var(--border);color:var(--text3)">
+        <div style="display:flex;justify-content:space-between"><span>Reparto por unidad${est}: envío + costo por orden</span><span>${fmt$(Math.round(fijoU))}${ptsFijo!=null?` · ${ptsFijo.toFixed(1)} pts`:''}</span></div>
+        ${mSin!=null?`<div style="display:flex;justify-content:space-between"><span>Margen por unidad sin ese reparto</span><span>${mSin.toFixed(1)}%</span></div>`:''}
+        ${pt1000!=null?`<div>Cada $1.000 más de envío por orden resta ${pt1000.toFixed(2)} pts de margen por unidad.</div>`:''}</div>
+    </div></details>`;
+}
+function acMayoDesgToggle(i,abierto){const o=acSimAbierto();if(o&&o.sim.mayo&&o.sim.mayo.filas[i])o.sim.mayo.filas[i].desg=!!abierto;}
+function acMayoInfoToggle(i){const o=acSimAbierto();if(!o||!o.sim.mayo.filas[i])return;o.sim.mayo.filas[i].info=!o.sim.mayo.filas[i].info;acJugarRefrescar();}
+// El precio editable es POR UNIDAD (como Contado/Reducida/cuotas); se guarda el precio del pack (= unidad × unidades por pack) que es lo que usa acMayoristaCalcular.
+function acMayoPu(i,txt){const o=acSimAbierto();if(!o)return;const fi=o.sim.mayo.filas[i];if(!fi)return;const v=acNum(txt),pk=o.sim.mayo.pack>0?o.sim.mayo.pack:1;fi.p=v>0?v*pk:0;acJugarRefrescar();}
+// Filas mayoristas dentro de «Precio por forma de venta»: mismas columnas que Contado/Reducida/cuotas (etiqueta, precio por unidad editable, margen % y $ por unidad).
+function acMayoFilasHtml(f,sim,ctx){
+  const my=sim.mayo||(sim.mayo={pack:1,mObj:15,filas:[]}),c=acMayoristaCalcular(f,sim,ctx),num=x=>fmt$(Math.round(x));
+  const cfg=`<div style="font-size:10px;color:var(--text3);text-transform:uppercase;letter-spacing:.06em;margin:8px 0 2px" title="Precios por cantidad: cada fila es una escala (cuántos packs compra el cliente en la orden)">Mayorista · pack de ${c.pack}</div>
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 3px;font-size:10px;color:var(--text2)"><label title="Cuántas unidades del SKU trae cada pack (Pack de 4 = 4)">Unidades por pack <input type="text" inputmode="decimal" id="ac-my-pack" class="ac-sel2 campo-num" style="width:42px" value="${my.pack>0?my.pack:''}" onchange="acMayoSet(-1,'pack',this.value)"></label>
+      · <button class="btn-xs" onclick="acMayoAgregar()" title="Agregar una escala">＋ escala</button> · <button class="btn-xs" onclick="acMayoEjemplo()" title="Carga un ejemplo: pack de 4 con escalas de 5 y 20 packs a −6 % y −10 % sobre el PM">Cargar ejemplo</button></div>`;
   const filas=c.filas.map((r,i)=>{
     const fi=my.filas[i];
-    const ini=`<td style="padding:2px 4px">${inp(i,'k',fi.k,52,'ac-my-k'+i,'packs')}</td><td style="padding:2px 4px">${inp(i,'p',fi.p,92,'ac-my-p'+i,'$ por pack')}</td>`;
-    const fin=`<td style="padding:2px 4px"><button class="btn-xs" onclick="acMayoQuitar(${i})" title="Quitar esta escala" aria-label="Quitar esta escala">${ico('x',12)}</button></td>`;
-    if(!r.ok)return `<tr>${ini}<td colspan="9" style="color:var(--text3);font-size:10px">Completá «Packs en la orden» y «Precio por pack» (con IVA) y acá aparece el resultado.</td>${fin}</tr>`;
-    return `<tr style="font-family:'DM Mono',monospace;text-align:right">${ini}<td>${fmt$(Math.round(r.xu))}</td><td>${fmtN(r.uni)}</td><td title="Descuento del precio por unidad contra el de 1 unidad (contado)">${r.desc==null?'—':r.desc.toFixed(1)+'%'}</td>
-      <td title="Ganancia por unidad ($) y margen % sobre el precio sin IVA de la orden">${c.costoOk?num(r.marsU)+' · '+acMgHtml(r.m):'<span style="color:var(--text3)">sin costo</span>'}</td><td title="Ganancia total de la orden">${c.costoOk?num(r.mars):'—'}</td>
-      <td title="ESTIMADO: el motor cuenta un solo envío por orden (8.500 desde el umbral). No es el costo real de ML por cantidad.">${num(r.envioU)}<span style="font-size:8px;color:var(--yellow)"> est.</span></td>
-      <td title="Precio por unidad de esta escala contra el PM por unidad">${r.vsPm==null?'—':(r.vsPm>0?'+':'')+r.vsPm.toFixed(1)+'%'}</td>
-      <td title="Precio por pack con margen 0 (piso). Por unidad: ${num(r.ceroU)}">${num(r.ceroPack)}</td>
-      <td title="Precio por pack para el margen objetivo de esta escala (${r.mObjFila}%). Por unidad: ${num(r.objU)}">${num(r.objPack)}</td>${fin}</tr>
-      <tr><td colspan="12" style="text-align:left;font-size:11px;color:var(--text);padding:0 5px 8px 5px">${ico('calculator',13)} ${acEsc(acMayoFrase(r,c))}</td></tr>`;}).join('');
-  return `<div class="ac-env" style="margin-top:8px"><div class="ac-env-t">Precio mayorista <span style="font-size:9px;font-weight:400;color:var(--text3)">· simulación, no escribe en ML ni en Ecom</span></div>
-    <ol style="margin:4px 0 6px 16px;padding:0;font-size:10px;color:var(--text3);line-height:1.5"><li>Indicá cuántas unidades del SKU trae cada pack (1 si vendés unidades sueltas).</li><li>Agregá una escala: cuántos packs compra el cliente en la orden y a qué precio por pack (con IVA). «Cargar ejemplo» te arma dos.</li><li>Leé la frase de cada fila: cuánto ganás por unidad y hasta dónde podés bajar el precio.</li></ol>
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0">
-      ${lab('Unidades del SKU por pack','Cuántas unidades del SKU trae cada pack de la publicación (Pack de 4 = 4)')}${inp(-1,'pack',my.pack,48,'ac-my-pack')}
-      ${lab('Margen objetivo %','Margen con el que calculás «Precio por pack para margen objetivo» (cada escala usa este valor)')}${inp(-1,'mObjG',my.mObj,48,'ac-my-mobj')}
-      <button class="btn-xs" onclick="acMayoAgregar()" title="Agregar una escala (fila manual)">＋ Agregar escala</button><button class="btn-xs" onclick="acMayoEjemplo()" title="Carga un ejemplo: pack de 4 con escalas de 5 y 20 packs a −6 % y −10 % sobre el PM">Cargar ejemplo</button></div>
-    ${c.filas.length?`<div style="overflow:auto"><table style="font-size:10px;border-collapse:collapse"><thead><tr>${th('Packs en la orden','Cuántos packs compra el cliente en la orden')}${th('Precio por pack','Precio de cada pack, con IVA')}${th('Precio por unidad','Precio por pack ÷ unidades del SKU por pack')}${th('Unidades totales','Packs × unidades por pack: total de unidades del SKU en la orden')}${th('Descuento vs 1 unidad')}${th('Ganás por unidad · margen')}${th('Ganás en la orden')}${th('Envío por unidad (estimado)','Estimado por el motor (un envío por orden)')}${th('Contra el PM por unidad')}${th('Piso por pack (margen 0)','Precio por pack mínimo con margen cero')}${th('Precio por pack para margen objetivo','Precio por pack para el margen objetivo')}<th></th></tr></thead><tbody>${filas}</tbody></table></div>`
-      :'<div style="font-size:10px;color:var(--text3)">Todavía no hay escalas: tocá «＋ Agregar escala» o «Cargar ejemplo».</div>'}
-    ${c.costoOk?'':'<div style="font-size:10px;color:var(--yellow);margin-top:4px">Sin costo de Ecom (o TC) para este SKU: no se calcula el margen.</div>'}
-    <div style="font-size:9px;color:var(--text3);margin-top:4px">Envío rotulado «est.»: cálculo actual del motor (un envío por orden), pendiente de reemplazar por costo real por muestra.</div></div>`;
+    const lab=`<span style="white-space:nowrap" title="Cuántos packs compra el cliente en la orden (entre paréntesis, las unidades totales)"><input type="text" inputmode="decimal" id="ac-my-k${i}" style="width:34px" value="${fi.k>0?fi.k:''}" placeholder="n" onchange="acMayoSet(${i},'k',this.value)"> <span style="font-size:10px">packs${r.ok?` (${fmtN(r.uni)} u.)`:''}</span></span>`;
+    const pu=`<div><input type="text" inputmode="decimal" id="ac-my-pu${i}" value="${r.ok?Math.round(r.xu):''}" placeholder="$ por unidad" onchange="acMayoPu(${i},this.value)" onkeydown="if(event.key==='Enter')this.blur()" style="border-color:var(--accent)" title="Precio por unidad en esta escala (con IVA)">${r.ok?`<div style="font-size:9px;color:var(--text3);text-align:right">= ${num(r.p)} por pack</div>`:''}</div>`;
+    const mg=r.ok&&c.costoOk&&r.m!=null?`<span><b style="color:${acMgColor(r.m)}">${(r.m*100).toFixed(1)}%</b> <span style="font-size:9px;color:var(--text3)">$${fmtN(Math.round(r.marsU))}</span></span>`:'<span style="color:var(--text3)">—</span>';
+    const acc=`<span style="white-space:nowrap">${r.ok?`<button class="btn-xs" onclick="acMayoInfoToggle(${i})" title="Ver el detalle de esta escala" aria-label="Ver el detalle de esta escala">ⓘ</button> `:''}<button class="btn-xs" onclick="acMayoQuitar(${i})" title="Quitar esta escala" aria-label="Quitar esta escala">${ico('x',12)}</button></span>`;
+    return `<div class="ac-frow" style="grid-template-columns:104px 88px 1fr auto">${lab}${pu}${mg}${acc}</div>${r.ok&&fi.info?acMayoInfoHtml(i,r,c,fi):''}${acMayoDesgloseHtml(i,r,c,fi)}`;}).join('');
+  return cfg+(filas||`<div style="font-size:10px;color:var(--text3);padding:2px 0">Sin escalas: tocá «＋ escala» o «Cargar ejemplo».</div>`)+
+    `<div style="font-size:9px;color:var(--text3);margin-top:3px">Envío «est.»: cálculo actual del motor (un envío por orden), no el costo real por cantidad. Simulación: no escribe en ML ni en Ecom.</div>`;
 }
 function acJugarSalidaHtml(f,sim){
   const ctx=acCtx(),r=acJugarCalcular(f,sim,ctx);
   if(!r.ok)return '<span style="color:var(--text3)">Este SKU no tiene precio en la planilla PM: escribí un precio en «Contado».</span>'+acFormasHtml(f,sim,r,ctx);
-  return (r.sinCosto?`<div style="color:var(--yellow);margin-bottom:6px;font-size:10px">${ico('alert',14)} Sin costo de Ecom (o TC) en ${f.costoUsd>0?'algún SKU del combo / el TC':'este SKU'}: no se calcula el margen (no se inventa).</div>`:'')+acComboHtml(f,sim,r)+acFormasHtml(f,sim,r,ctx)+acRivalesHtml(f,sim,r)+acMayoristaHtml(f,sim,ctx)+acEnviarEcomHtml(f,sim,r);
+  return (r.sinCosto?`<div style="color:var(--yellow);margin-bottom:6px;font-size:10px">${ico('alert',14)} Sin costo de Ecom (o TC) en ${f.costoUsd>0?'algún SKU del combo / el TC':'este SKU'}: no se calcula el margen (no se inventa).</div>`:'')+acComboHtml(f,sim,r)+acFormasHtml(f,sim,r,ctx)+acRivalesHtml(f,sim,r)+acEnviarEcomHtml(f,sim,r);
 }
 // ══ «Enviar a Ecom» (etapa D de «Jugar mi precio»): cambia el precio de CONTADO (unitario) del SKU en la lista «Mercado Libre» de Ecom. Reemplaza al «✏ Ecom» de Competidores ML. Escribe en Ecom:
 // apagado por defecto (casilla «Escritura habilitada»), operador obligatorio, confirmación, solo SKU suelto (los combos no), y se da por bueno solo si el backend lo verifica en Ecom. ══
@@ -4572,7 +4582,7 @@ function acFormasHtml(f,sim,r,ctx){
       <select class="ac-sel2" onchange="acPxSel('${fm.id}',this.value)" ${r.ok?'':'disabled'}><option value="">fijar ▾</option>${opts.join('')}</select></div>`;}).join('');
   const des=r.ok&&r.formas[0].d?(d=>`<details style="margin-top:4px"><summary style="cursor:pointer;font-size:10px;color:var(--text3)">Desglose contado</summary><div style="font-size:10px;line-height:1.6;padding:2px">${[['Venta sin IVA',d.neto],['Comisión ML',d.com,1],['Costo fijo ML',d.extra,1],['Envío',d.envio,1],['IIBB',d.iibb,1],['Imp. cheque',d.impch,1],['Costo por orden Ecom',d.orden,1],['Costo',d.costo,1]].map(([l,v,n])=>`<div style="display:flex;justify-content:space-between"><span style="color:var(--text3)">${l}</span><span>${n?'− ':''}${fmt$(v)}</span></div>`).join('')}<div style="display:flex;justify-content:space-between;border-top:1px solid var(--border);margin-top:2px;padding-top:2px;font-weight:700"><span>Ganancia</span><span>${fmt$(r.formas[0].mars)}</span></div></div></details>`)(r.formas[0].d):'';
   const pmv=r.ok&&f.pmML&&!r.combo&&r.qm===1?(()=>{const d=(r.x0-f.pmML)/f.pmML*100;return `<div style="font-size:10px;color:var(--text2);margin-bottom:4px">vs. PM ${fmt$(f.pmML)}: <b style="color:${d<0?'var(--red)':'var(--green)'}">${d>0?'+':''}${d.toFixed(1)}%</b></div>`;})():'';
-  return `<div style="font-size:9px;color:var(--text3);text-transform:uppercase;letter-spacing:.06em;margin:2px 0">Precio por forma de venta${r.ok&&(r.qm>1||r.combo)?` · conjunto: ${fmt$(r.formas[0].T)} contado`:''}</div>${pmv}${rows}${des}`;
+  return `<div style="font-size:9px;color:var(--text3);text-transform:uppercase;letter-spacing:.06em;margin:2px 0">Precio por forma de venta${r.ok&&(r.qm>1||r.combo)?` · conjunto: ${fmt$(r.formas[0].T)} contado`:''}</div>${pmv}${rows}${r.ok?acMayoFilasHtml(f,sim,ctx):''}${des}`;
 }
 function acComboHtml(f,sim,r){
   if(!r.extras.length)return '';
