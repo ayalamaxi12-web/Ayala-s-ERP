@@ -454,6 +454,8 @@ class ResultadoEcomOut(BaseModel):
     orden_externa: str | None = None
     observacion: str | None = None
     tc: Decimal | None = None
+    # Unidades de la orden (solo lectura, para ticket promedio en «Top Categorías»). None en filas de la planilla/Excel o guardadas antes del 03/10/2026: la pantalla muestra «-», no estima.
+    unidades: int | None = None
 
 
 class ConsultarEcomOut(BaseModel):
@@ -488,6 +490,7 @@ def _venta_ecom_a_out(v: VentaEcom) -> ResultadoEcomOut:
         orden_externa=v.orden_externa,
         observacion=v.observacion,
         tc=v.tc,
+        unidades=v.unidades,
     )
 
 
