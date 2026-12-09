@@ -122,3 +122,55 @@ def test_umbrales_por_defecto_y_editables_desde_localstorage():
     r = subprocess.run(["node", "-e", js], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[:300]
     assert json.loads(r.stdout) == {**CFG, "precioPct": 25}                                       # lo válido se toma, lo inválido o desconocido se ignora
+
+
+# ── «(N sin stock)»: qué cuenta, clic para filtrar, orden por stock ────────────────────────────────────────
+FUNS2 = FUNS + ("_histThs", "histOrdenarPorStock", "histFiltroSinStock", "groupSum", "_rentBadgeClass", "_rentInlineColor", "histDiagPanelHTML", "buildTopCatsHTML")
+
+
+def _js2(cuerpo):
+    prelude = ("const localStorage={getItem:()=>null};const AC={ctx:null};const acCtxLeido=()=>0;const HIST_PANEL_ABIERTO=false;" + _consts() + "\n" + "\n".join(extraer_funcion(SRC, f) for f in FUNS2))
+    r = subprocess.run(["node", "-e", prelude + "\n" + cuerpo], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[:600]
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def test_sin_stock_universo_son_todos_los_sku_vendidos_en_p1_o_p2_con_total_menor_o_igual_a_cero_y_dato():
+    p1 = [_fila("A", 1000, 2), _fila("B", 500, 1), _fila("C", 300, 1)]
+    p2 = [_fila("D", 900, 3), _fila("A", 100, 1), _fila("E", 50, 1)]
+    stock = {"A": st(0, 0), "B": st(-3, 1, g=-2), "C": st(5, 0), "D": st(0, 0), "X": st(0, 0)}   # E no está en el Sheet; X no vendió
+    c = _extra(p1, p2, stock)["cats"]["C"]["stock"]
+    assert c["total"] == 5 and c["con"] == 4 and c["sin"] == 3                                    # A, B (total -2) y D; C tiene stock; E sin dato no cuenta; X no es de la categoría
+    por = {x["sku"]: x for x in c["sinLista"]}
+    assert set(por) == {"A", "B", "D"} and por["B"]["g"] == -2
+    assert c["sinP1"] == 2 and [x["sku"] for x in c["sinLista"]] == ["A", "B", "D"]                # primero los que vendieron en P1 (A, B), después el que solo vendió en P2 (D)
+    assert por["D"]["f1"] == 0 and por["D"]["f2"] == 900
+
+
+def test_tactica_negativa_no_cuenta_por_si_sola_solo_el_total():
+    c = _extra([_fila("A", 1000, 2)], [], {"A": st(-5, 8, g=3)})["cats"]["C"]["stock"]
+    assert c["sin"] == 0 and c["sinLista"] == []                                                  # Táctica -5 pero Total 3: tiene stock
+
+
+def test_orden_por_stock_de_menor_a_mayor_con_sin_dato_al_final_y_filtro():
+    assert _js2("console.log(JSON.stringify(histOrdenarPorStock([{g:5},{g:null},{g:-2},{g:0},{g:''},{g:0}])))") == [2, 3, 5, 0, 1, 4]
+    f = lambda sin, v1, extra: json.dumps({"sin": sin, "v1": v1, "extra": extra})  # noqa: E731
+    r = _js2(f"console.log(JSON.stringify([histFiltroSinStock({f(False,1,0)},''),histFiltroSinStock({f(True,0,1)},''),histFiltroSinStock({f(True,0,1)},'sin'),"
+             f"histFiltroSinStock({f(True,0,1)},'sin1'),histFiltroSinStock({f(True,1,0)},'sin1'),histFiltroSinStock({f(True,0,0)},'sin0'),histFiltroSinStock({f(False,1,0)},'sin')]))")
+    assert r == [True, False, True, False, True, True, False]       # sin filtro se ven los de la tabla (no los extra); con filtro solo los sin stock según vendieron en P1 o no
+
+
+def test_la_tabla_hace_clickeable_el_conteo_define_el_tooltip_y_trae_los_sin_stock_fuera_del_top_15():
+    filas1 = [_fila(f"S{i:02d}", 1000 - i, 1) for i in range(20)]                                 # 20 SKU: la tabla muestra 15
+    filas2 = [_fila("SOLO2", 5, 1)]
+    stock = {f"S{i:02d}": st(5, 5) for i in range(15)}
+    stock.update({f"S{i:02d}": st(0, 0) for i in range(15, 20)})                                   # los 5 sin stock están FUERA del top 15
+    stock["SOLO2"] = st(0, 0)
+    ex = _extra(filas1, filas2, stock)
+    html = _js2(f"""const d1={json.dumps(filas1)},d2={json.dumps(filas2)};
+const extra={json.dumps(ex)};const rm={{C:1}};
+const h=buildTopCatsHTML([['C',20000]],d1,d2,true,20000,rm,rm,'hist',extra);console.log(JSON.stringify(h));""")
+    assert "histVerSinStock('cat-hist-C','sin')" in html and "(6 sin stock)" in html
+    assert "stock total ≤ 0 hoy" in html and "no solo los visibles" in html                        # tooltip con la definición
+    assert html.count('data-sku="1"') == 21 and html.count('data-extra="1"') == 6                  # 15 visibles + 6 sin stock ocultos (5 fuera del top + SOLO2)
+    assert html.count('data-sin="1"') == 6 and 'histOrdenStock(' in html and "sin ventas P1" in html
