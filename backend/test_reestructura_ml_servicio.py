@@ -53,6 +53,7 @@ def sim():
 def _correr(sf, sim, cid, **kw):
     kw.setdefault("pausa", 0)
     kw.setdefault("enfriamiento", 0)
+    kw.setdefault("vinculos_fn", lambda iid: None)          # Ecom simulado: «sin vincular» (sin red)
     return S.ejecutar(sf, cid, get_fn=sim, token_fn=lambda c: "x", tc_fn=TC_FN, ecom_fn=lambda: {"costos": {}}, log=NADA, **kw)
 
 
@@ -738,3 +739,42 @@ def test_el_panel_tiene_el_analisis_con_boton_para_admin_y_el_js_compila(tmp_pat
     js = tmp_path / "p.js"
     js.write_text("\n".join(re.findall(r"<script>(.*?)</script>", html, re.S)), encoding="utf-8")
     assert subprocess.run(["node", "--check", str(js)], capture_output=True).returncode == 0
+
+
+# ── etapa «vinculos»: la vinculación de Ecom por publicación, reanudable y solo lectura ─────────────────────
+def test_vinculos_guarda_la_vinculacion_por_publicacion_y_sin_vincular_es_respuesta_valida(sf, sim):
+    from ml_full import FactorPack
+    ids = _ids_it(sim)
+    pedidas = []
+
+    def ecom(iid):
+        pedidas.append(iid)
+        return FactorPack(item_sku={"SKU-X": 2}, variantes=[]) if iid == ids[0] else None
+
+    cid = _nueva(sf, pasos=("items", "vinculos"), cuentas=("IT",))
+    assert S.ejecutar(sf, cid, get_fn=sim, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA, vinculos_fn=ecom) == "completa"
+    filas = {r["id"]: r for r in AlmacenDB(sf, cid).leer_jsonl("vinculos_IT.jsonl")}
+    assert len(filas) == 12 and filas[ids[0]]["item_sku"] == {"SKU-X": 2} and filas[ids[0]]["vinculada"] and not filas[ids[1]]["vinculada"]
+    assert PEND.resumen(PEND.calcular(AlmacenDB(sf, cid), ("IT",)))["IT"]["sin_vinculo_ecom"] == 0
+
+
+def test_vinculos_si_ecom_falla_no_guarda_nada_por_las_dudas_y_reintentar_pide_solo_lo_pendiente(sf, sim):
+    from ml_full import FactorPack
+    ids = _ids_it(sim)
+    malos = set(ids[:3])
+
+    def ecom(iid):
+        if iid in malos:
+            raise RuntimeError("Ecom no respondió")
+        return None
+
+    cid = _nueva(sf, pasos=("items", "vinculos"), cuentas=("IT",))
+    assert S.ejecutar(sf, cid, get_fn=sim, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA, vinculos_fn=ecom) == "error"     # etapa incompleta: «Reanudar» la repite
+    assert len(AlmacenDB(sf, cid).leer_jsonl("vinculos_IT.jsonl")) == 9
+    assert _cant(sf, RmlFallo, corrida_id=cid, etapa="vinculos") == 3
+    malos.clear()
+    pedidas = []
+    from reestructura_ml.extraer import Extractor as _E
+    ext = _E(AlmacenDB(sf, cid), get_fn=sim, token_fn=lambda c: "x", hoy=HOY, log=NADA, vinculos_fn=lambda iid: (pedidas.append(iid), None)[1])
+    ext.vinculos("IT")
+    assert sorted(pedidas) == sorted(ids[:3])                                                      # solo las que faltaban

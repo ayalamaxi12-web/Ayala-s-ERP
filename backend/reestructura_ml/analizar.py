@@ -54,6 +54,7 @@ def cargar(alm: Almacen) -> dict:
     for c in CUENTAS:
         g = alm.leer_json(f"ids_{c}.json", {}) or {}
         ds["ids"][c] = list(dict.fromkeys(i for e in g for i in g[e]))
+    ds["vinculos"] = {c: {r["id"]: r for r in alm.leer_jsonl(f"vinculos_{c}.jsonl")} for c in CUENTAS}   # vinculación Ecom por publicación (etapa «vinculos»); vacío si no se bajó
     ds["pendientes"] = PEND.calcular(alm)
     return ds
 
@@ -93,13 +94,31 @@ def _variante_por_atributos(var: dict, madre_norm: str | None, inv: dict) -> str
     return inv["por_sku"][cand[0]]["sku"] if len(cand) == 1 else None
 
 
-def resolver_sku(item: dict, inv: dict, vinc: dict[str, str]) -> dict:
+def _factor_ecom(row: dict | None):
+    """La fila guardada de la etapa «vinculos» → el MISMO `FactorPack` que usa el módulo Full (`ml_full`). None = sin vincular en Ecom (o sin consulta)."""
+    from ml_full import FactorPack
+    return FactorPack(item_sku=dict(row["item_sku"]), variantes=list(row["variantes"])) if row and row.get("vinculada") else None
+
+
+def _fila_ml(item: dict, cuenta: str, variacion: dict | None):
+    from ml_full import ItemFullML
+    attrs = {c["name"]: c["value_name"] for c in (variacion or {}).get("combinaciones") or [] if c.get("name") and c.get("value_name")} or None
+    return ItemFullML(item_id=item["id"], cuenta=cuenta, sku=None, inventory_id=None, titulo=item.get("title") or "", variacion_attrs=attrs)
+
+
+def resolver_sku(item: dict, inv: dict, vinc: dict[str, str], ecom: dict | None = None, cuenta: str = "") -> dict:
     """Prioridad: 1) seller_custom_field (publicación o variante), 2) Ecom (vínculo; variantes por atributos), 3) SKU madre + «variante sin resolver».
     Nunca se inventa un match."""
     iid = item["id"]
     sku_item = _sku_de(item)
-    madre = sku_item or vinc.get(iid.upper())
+    from ml_full import _resolver_vinculacion      # la resolución publicación/variación → (SKU, cantidad) del módulo Full: una sola lógica, no se duplica
+    fp = _factor_ecom(ecom)
+    pares_item, _vinculado, _inc = _resolver_vinculacion(_fila_ml(item, cuenta, None), fp) if fp else ([], False, None)
+    ecom_item = [(sku, q) for sku, q, _p in pares_item] if fp and not (item.get("variations") and fp.variantes) else []
+    madre = sku_item or vinc.get(iid.upper()) or (ecom_item[0][0] if len(ecom_item) == 1 else None)
     fuente_madre = "seller_custom_field" if sku_item else ("ecom" if madre else None)
+    ecom_pares: dict[str, float] = {}               # {sku_norm: cantidad del pack según Ecom}
+    kit = None
     variaciones = item.get("variations") or []
     skus: list[str] = []
     fuentes: set[str] = set()
@@ -107,6 +126,10 @@ def resolver_sku(item: dict, inv: dict, vinc: dict[str, str]) -> dict:
     if not variaciones:
         if madre:
             skus, fuentes = [madre], {fuente_madre}
+        elif len(ecom_item) > 1:                    # Ecom vincula varios productos distintos a la publicación (kit): se usan todos, con su cantidad
+            skus, fuentes = [x[0] for x in ecom_item], {"ecom"}
+            kit = {norm_sku(sk): q for sk, q in ecom_item}
+        ecom_pares = {norm_sku(sk): q for sk, q in ecom_item}
     else:
         for v in variaciones:
             s = _sku_de(v)
@@ -115,6 +138,13 @@ def resolver_sku(item: dict, inv: dict, vinc: dict[str, str]) -> dict:
                 fuentes.add("seller_custom_field")
                 continue
             s = _variante_por_atributos(v, norm_sku(madre) if madre else None, inv)
+            pv, vinculado, inc = (_resolver_vinculacion(_fila_ml(item, cuenta, v), fp) if fp and not s else ([], False, None))
+            if not s and vinculado and pv:          # Ecom vinculó esta variación (por atributos) o, a nivel ítem, el producto de la publicación (como hace Full)
+                skus.extend(x[0] for x in pv)
+                fuentes.add("ecom (variante)" if inc is None else "ecom (a nivel ítem)")
+                for sk, q, _p in pv:
+                    ecom_pares[norm_sku(sk)] = q
+                continue
             if s:
                 skus.append(s)
                 fuentes.add("ecom (atributos)")
@@ -134,7 +164,16 @@ def resolver_sku(item: dict, inv: dict, vinc: dict[str, str]) -> dict:
         estado = "variante sin resolver"
     else:
         estado = "ok"
-    return {"skus": skus, "estado_match": estado, "variantes_sin_resolver": sin_resolver, "fuente_sku": " + ".join(sorted(f for f in fuentes if f)) or "", "sku_madre": madre}
+    if madre and not ecom_pares and ecom_item:
+        ecom_pares = {norm_sku(sk): q for sk, q in ecom_item}
+    if not fp:
+        vinculo = "sin consulta a Ecom" if ecom is None else "sin vincular en Ecom"
+    elif ecom_pares and all(k in {norm_sku(x) for x in skus} for k in ecom_pares):
+        vinculo = "coincide"
+    else:
+        vinculo = "distinto del SKU de ML"
+    return {"skus": skus, "estado_match": estado, "variantes_sin_resolver": sin_resolver, "fuente_sku": " + ".join(sorted(f for f in fuentes if f)) or "", "sku_madre": madre,
+            "ecom_pares": ecom_pares, "kit": kit, "vinculo_ecom": vinculo}
 
 
 # ── paso 3: métricas, percentiles y clase ───────────────────────────────────────────────────────────────────────────────────────────
@@ -316,7 +355,7 @@ def construir_filas(ds: dict, inv: dict, vinc: dict, P: dict, costos: dict | Non
         sin_item = [i for i in ds.get("ids", {}).get(c, []) if i not in ds["items"][c]]
         for iid, it in list(ds["items"][c].items()) + [(i, {"id": i, "attributes": {}, "variations": []}) for i in sin_item]:
             m = metricas(it, ds["ventas"][c].get(iid, {}), ds["visitas"][c].get(iid), hoy, P)
-            sku = resolver_sku(it, inv, vinc)
+            sku = resolver_sku(it, inv, vinc, ds.get("vinculos", {}).get(c, {}).get(iid), c)
             cat = ds["categorias"].get(it.get("category_id") or "", {})
             f = {
                 "cuenta_codigo": c, "cuenta": NOMBRE_CUENTA[c], "id": iid, "titulo": it.get("title"), "estado_ml": it.get("status"), "precio": it.get("price"),
@@ -325,6 +364,7 @@ def construir_filas(ds: dict, inv: dict, vinc: dict, P: dict, costos: dict | Non
                 "categoria_ruta": cat.get("ruta") or "", "forma_venta": f"{TIPO_PUB.get(it.get('listing_type_id'), it.get('listing_type_id') or '?')} · {LOGISTICA.get(it.get('logistic_type'), it.get('logistic_type') or 'sin dato')}",
                 "es_full": it.get("logistic_type") == "fulfillment", "skus": sku["skus"], "skus_norm": [norm_sku(s) for s in sku["skus"]], "sku": " | ".join(sku["skus"]),
                 "estado_match": sku["estado_match"], "variantes_sin_resolver": sku["variantes_sin_resolver"], "fuente_sku": sku["fuente_sku"],
+                "ecom_pares": sku["ecom_pares"], "kit": sku["kit"], "vinculo_ecom": sku["vinculo_ecom"],
                 "catalogo_actual": it.get("catalog_product_id"), "gtin": _gtin(it), "permalink": it.get("permalink"), **m,
             }
             f["datos_incompletos"] = motivos_incompletos(it, f, ventanas_falta, rech.get(iid))
