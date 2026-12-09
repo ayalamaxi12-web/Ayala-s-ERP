@@ -8524,7 +8524,7 @@ function mapVentaTacticaOut(v){
   return{periodo:v.periodo||null,fecha:_fechaLocal(v.fecha),fechaStr:v.fecha||'',
     canal:'Canal Tactica',sistema:'Tactica',skuRaw:v.codigo||'',skus:v.codigo?[v.codigo]:[],
     numOrden:v.nro_factura||'',precioFinal:pf,precioSinIva:pv,
-    rentabilidad:Number(v.margen_real||0),utilidad:0,facturUSD:0,
+    rentabilidad:Number(v.margen_real||0),utilidad:0,facturUSD:0,unidades:v.cantidad!=null&&v.cantidad!==''&&isFinite(v.cantidad)?Number(v.cantidad):null,
     costo:Math.abs(Number(v.costo_total_pesos||0)),pm:v.pm||'',
     vendedor:v.responsable||'',categoria:v.subcategoria||'Sin categoría'};
 }
@@ -8534,7 +8534,7 @@ function mapVentaEcomOut(v){
     canal:v.canal_de_venta||'Sin canal',sistema:'Ecom',skuRaw,skus,numOrden:v.numero_orden||'',
     precioFinal:Number(v.precio_final||0),precioSinIva:Number(v.precio_sin_iva||0),
     rentabilidad:Number(v.rentabilidad||0),utilidad:Number(v.utilidad_venta||0),
-    facturUSD:Number(v.facturacion_usd||0),costo:Number(v.costo_total||0),pm:v.pm||'',
+    facturUSD:Number(v.facturacion_usd||0),unidades:v.unidades!=null&&isFinite(v.unidades)?Number(v.unidades):null,costo:Number(v.costo_total||0),pm:v.pm||'',
     vendedor:v.responsable_de_ventas||'',categoria:v.categoria||'Sin categoría'};
 }
 function _fmtPeriodoLabel(p){
@@ -8743,14 +8743,107 @@ document.addEventListener('click',e=>{
 //    (ya coincide con `totalFact`, que siempre fue P1+P2).
 function _rentBadgeClass(rp){return rp>0.6?'badge-green':rp>0.4?'badge-blue':rp>0.2?'badge-yellow':'badge-red';}
 function _rentInlineColor(pct){return pct>50?'var(--green)':pct>30?'var(--accent)':pct>15?'var(--yellow)':'var(--red)';}
-function buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,rentMap2,inst){
+// ══ Top Categorías: stock ACTUAL de ambos sistemas, unidades, ticket promedio y diagnóstico rápido. SOLO LECTURA: no escribe en ML ni en Ecom.
+// El stock sale de la misma fuente que Análisis de Competencia (`AC.ctx`: Sheet de stock, columnas Táctica / Ecom / Total, vía acCtxCargar/acCtxBuscar). No hay historial de stock
+// en el ERP: es el stock de HOY, no el del período (por eso el diagnóstico dice «Sin stock hoy»). Unidades = las de la línea de venta tal cual vienen (Táctica `cantidad`, Ecom `unidades`),
+// sin multiplicar por packs ni agrupar el pack con su SKU base. Todo se calcula en una sola pasada sobre las filas (histAcumular), no por SKU.
+const HIST_DIAG_DEF={bajaMinPct:5,precioPct:10,unidadesPct:10,stockBajoDias:15};   // valores por defecto; se editan en el panel «Umbrales» (localStorage hist_diag_cfg)
+let HIST_PANEL_ABIERTO=false;
+function histDiagCfg(){let c={};try{c=JSON.parse(localStorage.getItem('hist_diag_cfg')||'{}')||{};}catch(e){}const o=Object.assign({},HIST_DIAG_DEF);Object.keys(HIST_DIAG_DEF).forEach(k=>{const v=Number(c[k]);if(c[k]!==undefined&&c[k]!==null&&c[k]!==''&&isFinite(v)&&v>=0)o[k]=v;});return o;}
+function histVarPct(a,b){return a!=null&&b!=null&&b!==0?(a-b)/Math.abs(b)*100:null;}
+function histTicket(fact,unid){return unid>0?fact/unid:null;}   // facturación / unidades de la línea de venta; sin unidades vendidas = null (la pantalla muestra «-», nunca 0)
+function histDiasPeriodo(rows){let a=null,b=null;(rows||[]).forEach(d=>{const f=d.fechaStr;if(!f)return;if(a===null||f<a)a=f;if(b===null||f>b)b=f;});return a===null?0:Math.round((new Date(b+'T00:00:00')-new Date(a+'T00:00:00'))/864e5)+1;}
+// Una pasada: por SKU y por categoría, facturación (misma atribución que la tabla: la orden entera a cada SKU de la orden), unidades y la facturación de las órdenes CON dato de unidades (base del ticket).
+// Una orden con varios SKU no se reparte (no se sabe cuántas unidades son de cada uno): cuenta como «sin dato» para esos SKU y sus unidades NO se inventan.
+function histAcumular(rows){
+  const sku={},cat={},nuevo=()=>({fact:0,unid:0,factU:0,nU:0,nSinU:0});
+  const suma=(m,k,d,ok,u)=>{const x=m[k]||(m[k]=nuevo());x.fact+=d.precioFinal;if(ok){x.unid+=u;x.factU+=d.precioFinal;x.nU++;}else x.nSinU++;};
+  (rows||[]).forEach(d=>{const u=d.unidades!=null&&isFinite(d.unidades)?Number(d.unidades):null,ss=d.skus||[];
+    suma(cat,d.categoria,d,u!==null,u);ss.forEach(s=>suma(sku,s,d,u!==null&&ss.length===1,u));});
+  return {sku,cat};
+}
+function histStockDe(ctxFn,sku){const e=ctxFn?ctxFn(sku):null,s=e&&e.stock?e.stock:null;return s?{t:s.tactica,e:s.ecom,g:s.total,d30:e.ventas?e.ventas.d30:null}:null;}
+// 'rojo' = stock total 0 o negativo; 'amarillo' = stock para menos de `stockBajoDias` días al ritmo del período (unidades P1 / días); sin unidades, al ritmo de los últimos 30 d del Sheet.
+function histStockFlag(st,unid1,dias1,cfg){
+  if(!st||st.g==null)return null;if(st.g<=0)return 'rojo';
+  let ritmo=null;if(unid1!=null&&unid1>0&&dias1>0)ritmo=unid1/dias1;else if(st.d30!=null&&st.d30>0)ritmo=st.d30/30;
+  return ritmo>0&&st.g/ritmo<cfg.stockBajoDias?'amarillo':null;
+}
+// Solo cuando la facturación de P1 bajó más de `bajaMinPct` frente a P2. «Sin stock hoy» = stock total ≤ 0 AHORA (no sabemos si hubo quiebre en el período).
+function histDiagnostico(m,cfg){
+  const v=histVarPct(m.f1,m.f2);if(v==null||!(m.f2>0)||v>=-cfg.bajaMinPct)return null;
+  if(m.stock!=null&&m.stock<=0)return 'Sin stock hoy';
+  const tv=histVarPct(m.t1,m.t2),uv=histVarPct(m.u1,m.u2);if(tv==null||uv==null)return 'Revisar';
+  if(Math.abs(tv)>cfg.precioPct&&Math.abs(uv)<=cfg.unidadesPct)return 'Precio';
+  if(Math.abs(tv)<=cfg.precioPct&&m.stock!=null&&m.stock>0&&uv<-cfg.unidadesPct)return 'Demanda';
+  return 'Revisar';
+}
+function histExtra(data,data2,usar,ctxFn,cfg){
+  cfg=cfg||histDiagCfg();
+  const a1=histAcumular(data),a2=usar?histAcumular(data2):{sku:{},cat:{}},dias1=histDiasPeriodo(data),memo={};
+  const st=s=>s in memo?memo[s]:(memo[s]=histStockDe(ctxFn,s));
+  const lado=x=>x&&x.nU>0?{unid:x.unid,ticket:histTicket(x.factU,x.unid),nSinU:x.nSinU}:{unid:null,ticket:null,nSinU:x?x.nSinU:0};
+  const skus={};
+  new Set([...Object.keys(a1.sku),...Object.keys(a2.sku)]).forEach(s=>{
+    const x1=a1.sku[s],x2=a2.sku[s],p1=lado(x1),p2=lado(x2),stock=st(s);
+    skus[s]={p1,p2,tVar:histVarPct(p1.ticket,p2.ticket),stock,flag:histStockFlag(stock,p1.unid,dias1,cfg),
+      diag:usar?histDiagnostico({f1:x1?x1.fact:0,f2:x2?x2.fact:0,u1:p1.unid,u2:p2.unid,t1:p1.ticket,t2:p2.ticket,stock:stock?stock.g:null},cfg):null};
+  });
+  const skusDe={};const reg=rows=>(rows||[]).forEach(d=>(d.skus||[]).forEach(s=>{(skusDe[d.categoria]||(skusDe[d.categoria]=new Set())).add(s);}));reg(data);if(usar)reg(data2);
+  const cats={};
+  new Set([...Object.keys(a1.cat),...Object.keys(a2.cat)]).forEach(c=>{
+    const p1=lado(a1.cat[c]),p2=lado(a2.cat[c]),set=skusDe[c]||new Set();let t=0,e=0,g=0,con=0,sin=0;
+    set.forEach(s=>{const k=st(s);if(k){t+=k.t;e+=k.e;g+=k.g;con++;if(k.g<=0)sin++;}});
+    cats[c]={p1,p2,tVar:histVarPct(p1.ticket,p2.ticket),stock:con?{t,e,g,con,total:set.size,sin}:null};
+  });
+  return {skus,cats,cfg,dias1};
+}
+const _HIST_TIT_STOCK='Stock actual, no del período (Sheet de stock de Análisis de Competencia).';
+const _HIST_TIT_TICKET='Facturación / unidades de la línea de venta, sin ajustar por pack. Base: Precio final con IVA, la misma que Facturación. «-» si el período no tiene ventas o no trae unidades (Ecom solo las guarda desde el 03/10/2026).';
+const _HIST_TIT_UNID='Unidades de la línea de venta, tal cual vienen (sin multiplicar por pack). Solo órdenes con dato de unidades.';
+const _HIST_TIT_DIAG='Solo si la facturación bajó. Sin stock hoy: stock total ≤ 0 ahora (no sabemos si hubo quiebre en el período) · Precio: cambió el ticket y las unidades se mantuvieron · Demanda: ticket parecido, hay stock y bajaron las unidades · Revisar: sin certeza. Umbrales editables.';
+function _histCols(usar,sku){const c=[['Stock Táctica',_HIST_TIT_STOCK],['Stock Ecom',_HIST_TIT_STOCK],['Stock Total',_HIST_TIT_STOCK],[usar?'Unid. P1 / P2':'Unidades',_HIST_TIT_UNID]];
+  if(usar)c.push(['Ticket prom. P1 (c/IVA)',_HIST_TIT_TICKET],['Ticket prom. P2 (c/IVA)',_HIST_TIT_TICKET],['Var. ticket',_HIST_TIT_TICKET]);else c.push(['Ticket prom. (c/IVA)',_HIST_TIT_TICKET]);
+  if(sku&&usar)c.push(['Diagnóstico',_HIST_TIT_DIAG]);return c;}
+function _histThs(usar,sku,estilo){return _histCols(usar,sku).map(([l,t])=>'<th'+(estilo?' style="'+estilo+'"':'')+' title="'+t+'">'+l+'</th>').join('');}
+function _histN(v){return v==null?'-':fmtN(v);}
+function _histVarHTML(v){return v==null?'-':'<span style="color:'+(v>=0?'var(--green)':'var(--red)')+';font-size:9px">'+(v>=0?'↑':'↓')+Math.abs(v).toFixed(1)+'%</span>';}
+function _histTds(x,usar,sku,estilo){
+  const td=(h,t,c)=>'<td class="mono" style="'+estilo+(c?';'+c:'')+'"'+(t?' title="'+t+'"':'')+'>'+h+'</td>';
+  let h='';const s=x&&x.stock;
+  if(!s)h+=td('—','Sin dato de stock: el SKU no está en el Sheet de stock o el Sheet no se cargó (falta la API key de Sheets o falló la lectura).')+td('—','')+td('—','');
+  else{
+    const col=!sku?'':x.flag==='rojo'?'var(--red)':x.flag==='amarillo'?'var(--yellow)':'';
+    const tit=sku?(x.flag==='rojo'?'Stock total 0 o negativo. ':x.flag==='amarillo'?'Stock bajo respecto de la venta del período. ':'')+_HIST_TIT_STOCK:_HIST_TIT_STOCK+' Suma de '+s.con+' de '+s.total+' SKUs con dato; '+s.sin+' sin stock hoy.';
+    h+=td(_histN(s.t),_HIST_TIT_STOCK)+td(_histN(s.e),_HIST_TIT_STOCK)+td('<b>'+_histN(s.g)+'</b>'+(!sku&&s.sin?' <span style="color:var(--red);font-size:8px">('+s.sin+' sin stock)</span>':''),tit,col?'color:'+col+';font-weight:700'+(sku&&x.flag==='rojo'?';background:rgba(220,38,38,.12)':sku?';background:rgba(234,179,8,.15)':''):'');
+  }
+  const ts=(p)=>p.nSinU?' Hay '+p.nSinU+' orden(es) sin dato de unidades, no incluidas.':'';
+  if(usar){h+=td(_histN(x.p1.unid)+' / '+_histN(x.p2.unid),_HIST_TIT_UNID+ts(x.p1)+ts(x.p2))
+    +td(x.p1.ticket==null?'-':fmt$(x.p1.ticket),_HIST_TIT_TICKET)+td(x.p2.ticket==null?'-':fmt$(x.p2.ticket),_HIST_TIT_TICKET)+td(_histVarHTML(x.tVar),_HIST_TIT_TICKET);}
+  else h+=td(_histN(x.p1.unid),_HIST_TIT_UNID+ts(x.p1))+td(x.p1.ticket==null?'-':fmt$(x.p1.ticket),_HIST_TIT_TICKET);
+  if(sku&&usar){const k={'Sin stock hoy':'badge-red','Precio':'badge-blue','Demanda':'badge-yellow'}[x.diag]||'';h+='<td style="'+estilo+'" title="'+_HIST_TIT_DIAG+'">'+(x.diag?'<span class="badge '+k+'">'+x.diag+'</span>':'')+'</td>';}
+  return h;
+}
+function histDiagPanelHTML(cfg,inst){
+  const f=(k,l,t)=>'<label title="'+t+'" style="font-size:10px;color:var(--text2)">'+l+' <input type="number" min="0" step="1" class="campo-num" id="hist-diag-'+k+'" value="'+cfg[k]+'" onchange="histDiagGuardar(\''+inst+'\')" style="width:70px"></label>';
+  const ctx=AC.ctx?(AC.ctx.hayStock?'Stock leído hace '+(acCtxLeido()||0)+' min de los Sheets (stock actual, no del período).':'No se pudo leer el stock de los Sheets.'):(AC.ctxCargando?'Leyendo el stock de los Sheets…':'Stock no cargado (falta la API key de Sheets en Configuración).');
+  return '<details'+(HIST_PANEL_ABIERTO?' open':'')+' ontoggle="HIST_PANEL_ABIERTO=this.open" style="margin:4px 0 8px"><summary style="cursor:pointer;font-size:10px;color:var(--text3)">Stock y diagnóstico · umbrales editables · '+ctx+'</summary><div style="display:flex;gap:14px;flex-wrap:wrap;padding:8px 0">'
+    +f('bajaMinPct','Baja mínima de facturación %','El diagnóstico solo aparece si la facturación de P1 cayó más que esto frente a P2.')
+    +f('precioPct','Cambio de ticket %','Variación de ticket promedio que cuenta como «cambió el precio».')
+    +f('unidadesPct','Unidades estables / bajan %','Variación de unidades que cuenta como «se mantuvieron» (hasta ese %) o «bajaron» (más que ese %).')
+    +f('stockBajoDias','Stock bajo (días de venta)','Amarillo si el stock total alcanza para menos de estos días al ritmo de venta del período.')
+    +'</div></details>';
+}
+function histDiagGuardar(inst){const c={};Object.keys(HIST_DIAG_DEF).forEach(k=>{const e=qs('hist-diag-'+k);if(e&&e.value!=='')c[k]=Number(e.value);});try{localStorage.setItem('hist_diag_cfg',JSON.stringify(c));}catch(e){}renderDashboard(inst||'hist');}
+function buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,rentMap2,inst,extra){
   inst=inst||'hist';
   if(!topCats.length)return'';
-  let html='<div><div class="section-hdr">Top Categorías</div><div class="table-wrap"><table>';
+  let html='<div><div class="section-hdr">Top Categorías</div>'+(extra?histDiagPanelHTML(extra.cfg,inst):'')+'<div class="table-wrap"><table>';
   html+='<thead><tr><th style="width:22px"></th><th>Categoría</th><th>Facturación P1</th>';
   if(useComparison)html+='<th>Facturación P2</th><th>Var.</th>';
   html+='<th>Participación</th>';
   html+=useComparison?'<th>Rent. % P1</th><th>Rent. % P2</th>':'<th>Rent. %</th>';
+  if(extra)html+=_histThs(useComparison,false,'');
   html+='</tr></thead><tbody>';
   topCats.forEach(([cat,fact])=>{
     const fact2=useComparison?(groupSum(data2,'categoria','precioFinal')[cat]||0):0;
@@ -8776,15 +8869,16 @@ function buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,ren
     html+='<td><div style="display:flex;align-items:center;gap:6px"><div style="width:60px;height:3px;background:var(--border);border-radius:2px;overflow:hidden"><div style="width:'+pct+'%;height:100%;background:var(--accent);border-radius:2px"></div></div><span style="font-size:9px;font-family:DM Mono,monospace;color:var(--text2)">'+pct+'%</span></div></td>';
     html+='<td><span class="badge '+_rentBadgeClass(rp1)+'">'+(rp1*100).toFixed(1)+'%</span></td>';
     if(useComparison)html+='<td>'+(rp2!==null?'<span class="badge '+_rentBadgeClass(rp2)+'">'+(rp2*100).toFixed(1)+'%</span>':'-')+'</td>';
+    if(extra&&extra.cats[cat])html+=_histTds(extra.cats[cat],useComparison,false,'font-size:10px');
     html+='</tr>';
     // Filas colapsables de SKU
-    html+='<tr id="'+catId+'" style="display:none"><td colspan="'+(useComparison?7:5)+'" style="padding:0">';
+    html+='<tr id="'+catId+'" style="display:none"><td colspan="'+((useComparison?8:6)+(extra?_histCols(useComparison,false).length:0))+'" style="padding:0">';
     html+='<table style="width:100%;background:var(--surface2)"><thead><tr style="background:rgba(0,157,188,0.08)">';
     html+='<th style="padding:5px 10px;font-size:9px;color:var(--text3)">SKU</th>';
     html+='<th style="padding:5px 10px;font-size:9px;color:var(--text3)">Facturación P1</th>';
     if(useComparison){html+='<th style="padding:5px 10px;font-size:9px;color:var(--text3)">Facturación P2</th><th style="padding:5px 10px;font-size:9px;color:var(--text3)">Var.</th>';}
     html+=useComparison?'<th style="padding:5px 10px;font-size:9px;color:var(--text3)">Rent. % P1</th><th style="padding:5px 10px;font-size:9px;color:var(--text3)">Rent. % P2</th>':'<th style="padding:5px 10px;font-size:9px;color:var(--text3)">Rent. %</th>';
-    html+='<th style="padding:5px 10px;font-size:9px;color:var(--text3)">% cat</th></tr></thead><tbody>';
+    html+='<th style="padding:5px 10px;font-size:9px;color:var(--text3)">% cat</th>'+(extra?_histThs(useComparison,true,'padding:5px 10px;font-size:9px;color:var(--text3)'):'')+'</tr></thead><tbody>';
     topSkus.forEach(([sku,sv])=>{
       const sv2=skuMap2[sku]||0;
       const svCombinado=sv+sv2;
@@ -8804,7 +8898,7 @@ function buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,ren
       if(useComparison){html+='<td style="padding:4px 10px;font-family:DM Mono,monospace;font-size:9px">'+(sv2?fmt$(sv2):'-')+'</td><td style="padding:4px 10px">'+svarStr+'</td>';}
       html+='<td style="padding:4px 10px;font-size:9px;font-family:DM Mono,monospace;font-weight:700;color:'+_rentInlineColor(skuRentPct1)+'">'+skuRentPct1.toFixed(1)+'%</td>';
       if(useComparison)html+='<td style="padding:4px 10px;font-size:9px;font-family:DM Mono,monospace;font-weight:700;color:'+(skuRentPct2!==null?_rentInlineColor(skuRentPct2):'var(--text3)')+'">'+(skuRentPct2!==null?skuRentPct2.toFixed(1)+'%':'-')+'</td>';
-      html+='<td style="padding:4px 10px;font-size:9px;color:var(--text3);font-family:DM Mono,monospace">'+sp+'%</td></tr>';
+      html+='<td style="padding:4px 10px;font-size:9px;color:var(--text3);font-family:DM Mono,monospace">'+sp+'%</td>'+(extra&&extra.skus[sku]?_histTds(extra.skus[sku],useComparison,true,'padding:4px 10px;font-size:9px'):'')+'</tr>';
     });
     html+='</tbody></table></td></tr>';
   });
@@ -8945,8 +9039,10 @@ function renderDashboard(inst){
     <div><div class="section-hdr">Evolución Diaria</div><div class="chart-card"><h3>Facturación por Día</h3>${inst==='hist'?dashGrafChips()+`<p>${chartDays.length} días con ventas · el gráfico muestra todo el período</p>`:`<p>${useComparison?`<span style="color:var(--accent2)">●</span> ${label1} &nbsp; <span style="color:var(--accent3)">●</span> ${label2}`:`${Object.keys(byDay1).length} días con ventas`}</p>`}<div style="position:relative;height:240px"><canvas id="${ids.diario}"></canvas></div></div></div>
     <div class="charts-2"><div class="chart-card"><h3>Por Canal</h3><p>Precio Final en $</p><div style="position:relative;height:220px"><canvas id="${ids.canalChart}"></canvas></div></div><div class="chart-card"><h3>Mix de Canales</h3><p>Distribución %</p><div style="height:220px;display:flex;align-items:center;justify-content:center"><canvas id="${ids.donut}"></canvas></div></div></div>
     ${crossSection}
-    ${buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,rentMap2,inst)}
+    ${buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,rentMap2,inst,inst==='hist'?histExtra(data,data2,useComparison,acCtxFn(),histDiagCfg()):null)}
   `;
+  // Stock de «Top Categorías» (misma fuente que Análisis de Competencia): se lee una sola vez por sesión y la tabla se vuelve a dibujar con el dato; si falla, queda «—» con su motivo.
+  if(inst==='hist'&&!AC.ctx&&!AC.ctxCargando&&S.sheetsKey&&!window._histCtxIntento){window._histCtxIntento=true;acCtxCargar(false).then(()=>{const p=qs(_dashIds('hist').pg);if(p&&p.classList.contains('active'))renderDashboard('hist');});}
   const ds=inst==='hist'?[{label:'Facturación',data:chartDays.map(d=>byDayG[d]??null),borderColor:GRAF.c1,backgroundColor:GRAF.c1+'15',borderWidth:2,pointRadius:3,pointHoverRadius:5,hitRadius:10,tension:0.1,fill:true,spanGaps:false}]:[{label:label1,data:chartDays.map(d=>byDay1[d]??null),borderColor:GRAF.c1,backgroundColor:GRAF.c1+'15',borderWidth:2,pointRadius:3,tension:0.1,fill:!useComparison,spanGaps:false}];
   if(useComparison&&inst!=='hist')ds.push({label:label2,data:chartDays.map(d=>byDay2[d]??null),borderColor:GRAF.c5,backgroundColor:GRAF.c5+'15',borderWidth:2,pointRadius:3,tension:0.1,fill:false,spanGaps:false});
   const chartOpts={responsive:true,maintainAspectRatio:false,plugins:{legend:{display:useComparison,labels:{color:GRAF.texto,font:{family:GRAF.fuente,size:10},boxWidth:10}},tooltip:{callbacks:{title:ctx=>{const i=ctx[0].dataIndex;const[y,m,d]=chartDays[i].split('-');return`${+d}/${+m}/${y}`;},label:ctx=>ctx.raw!=null?` ${ctx.dataset.label}: ${fmt$(ctx.raw)}`:null}}},scales:{x:{grid:{color:GRAF.grilla},ticks:{color:GRAF.texto,font:{family:GRAF.fuente,size:9},maxTicksLimit:20}},y:{grid:{color:GRAF.grilla},ticks:{color:GRAF.texto,font:{family:GRAF.fuente,size:9},callback:v=>fmt$(v)}}}};

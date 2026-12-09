@@ -414,3 +414,16 @@ def test_ecom_con_factor_de_la_api_no_consulta_tactica(db_session):
     [venta] = r.filas
     assert venta.iva == Decimal("1.21")
     assert venta.facturacion_iva == Decimal("1210") * Decimal("1.21")
+
+
+def test_historico_ecom_expone_unidades_y_none_si_la_fila_no_las_tiene(db_session):
+    """`unidades` se expone tal cual: None (no 0) en filas viejas / de planilla, para que la pantalla muestre «-» y no estime."""
+    from rentabilidad.models import VentaEcom
+    base = dict(periodo="2026-10-01_2026-10-31", fecha_creacion_venta=date(2026, 10, 5), costo_sin_iva=Decimal(1), comision_venta=Decimal(0), comision_cobro=Decimal(0),
+                costo_envio=Decimal(0), precio_sin_iva=Decimal(100), precio_final=Decimal(121), tc=Decimal(1500), canal_de_venta="Mercadolibre", costo_total=Decimal(40),
+                rentabilidad=Decimal(20), skus_vendidos="SKU1")
+    db_session.add(VentaEcom(numero_orden="con", unidades=3, **base))
+    db_session.add(VentaEcom(numero_orden="sin", unidades=None, **base))
+    db_session.commit()
+    por = {o.numero_orden: o for o in api.historico_ecom_de(db_session)}
+    assert por["con"].unidades == 3 and por["sin"].unidades is None
