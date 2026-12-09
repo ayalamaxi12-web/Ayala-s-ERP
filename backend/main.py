@@ -29,6 +29,7 @@ from proyeccion_snapshot import router as proyeccion_router
 import criterios as criterios_mod
 import ml_ofertas_foto
 import ml_ofertas_excel
+import ml_consulta
 import ml_campanas_participar
 import ml_full_candidatos
 import ml_posventa
@@ -50,6 +51,7 @@ app.include_router(rentabilidad_router)
 app.include_router(proyeccion_router)
 app.include_router(ml_full_foto_router)
 app.include_router(ml_ofertas_foto.router)
+app.include_router(ml_consulta.router)
 from reestructura_ml.api import router as reestructura_ml_router  # noqa: E402
 app.include_router(reestructura_ml_router)
 import fravega_api
