@@ -54,6 +54,8 @@ app.include_router(ml_ofertas_foto.router)
 app.include_router(ml_consulta.router)
 from reestructura_ml.api import router as reestructura_ml_router  # noqa: E402
 app.include_router(reestructura_ml_router)
+from limpieza_ml.api import router as limpieza_ml_router  # noqa: E402
+app.include_router(limpieza_ml_router)
 import fravega_api
 app.include_router(fravega_api.router)
 app.include_router(transito_router)

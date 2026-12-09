@@ -22,7 +22,10 @@ from .salida import escribir
 
 COLUMNAS_FILA = ("cuenta_codigo", "id", "titulo", "estado_ml", "sku", "estado_match", "categoria", "precio", "stock", "clase", "decision", "motivo", "cuenta_destino",
                  "ventas_90", "ventas_365", "visitas_365", "velocidad_365", "percentil", "tendencia", "margen_pct", "margen_monto", "margen_motivo", "datos_incompletos",
-                 "catalogo_estado", "vinculo_ecom", "pack_qty", "permalink")
+                 "catalogo_estado", "vinculo_ecom", "pack_qty", "permalink",
+                 # «Limpieza ML» (fase 1): lo que ya calcula el análisis y no se guardaba (ordenar por ventas $, edad, forma de venta, catálogo en conflicto, SKU en ambas cuentas)
+                 "categoria_id", "forma_venta", "es_full", "ventas_monto_365", "edad_dias", "catalogo_actual", "catalogo_destino", "catalogo_motivo", "gtin",
+                 "skus_norm", "fuente_sku", "variantes_sin_resolver", "sku_en_ambas", "kit")
 
 
 def inventario_de_catalogo(cat: dict | None) -> tuple[dict, dict]:
