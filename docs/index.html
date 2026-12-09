@@ -4857,13 +4857,17 @@ function acCtxFilaHtml(f){return AC.ctxAbierto&&AC.ctxAbierto[f.key]?`<tr class=
 const AC_ML_TOL_PM=0.01;
 function acMlPrecioPM(sku){const p=(S.pmData||{})[normSku(sku||'')];return p&&p.ml>0?p.ml:null;}
 // Resumen puro (testeable): activas = publicaciones activas con precio; dif = desvío relativo máximo contra el PM.
+// Precio POR UNIDAD equivalente: precio de la publicación / cantidad del SKU que descuenta (Pack x4 → /4). Combo (varios SKU) o factor desconocido → null: no hay una forma única de compararlo con el PM de un SKU.
+function acMlPorUnidad(p){const f=p&&p.factor==null&&!p.tipo?1:(p?p.factor:null);if(!p||!(p.precio_real>0)||p.tipo==='Combo'||!(f>0))return null;return p.precio_real/f;}
 function acMlResumen(pubs,pm){
-  const act=(pubs||[]).filter(p=>p.estado==='active'&&p.precio_real>0);
+  const act=(pubs||[]).filter(p=>p.estado==='active'&&acMlPorUnidad(p)>0);
   if(!act.length)return {act:[],min:null,max:null,dif:null,distinto:false};
-  const pr=act.map(p=>p.precio_real),mn=Math.min(...pr),mx=Math.max(...pr);
+  const pr=act.map(acMlPorUnidad),mn=Math.min(...pr),mx=Math.max(...pr);
   const dif=pm?Math.max(...pr.map(x=>Math.abs(x-pm)/pm)):null;
   return {act,min:mn,max:mx,dif,distinto:dif!=null&&dif>AC_ML_TOL_PM};
 }
+function acMlTipoTit(p){const c=(p.componentes||[]).map(x=>x.qty+' × '+x.sku).join(' + ');return (p.tipo||'Simple')+(c?': '+c:'')+(p.vinculo&&p.vinculo!=='ecom'?' · '+p.vinculo:'');}
+function acMlTipoFiltrar(key,v){AC.mlTipo=AC.mlTipo||{};AC.mlTipo[key]=v;acRender();}
 async function acMlCargar(key,refrescar){
   const f=(AC.filas||[]).find(x=>x.key===key);if(!f)return;AC.ml=AC.ml||{};
   const m=AC.ml[key];if(m&&(m.cargando||(m.data&&!refrescar&&Date.now()-m.en<300000)))return;
@@ -4892,12 +4896,15 @@ function acMlDetalleHtml(f){
   if(!m||m.cargando)return `<div style="flex-basis:100%">${hdr}<span style="color:var(--text3)">leyendo precios en ML…</span></div>`;
   if(m.error)return `<div style="flex-basis:100%">${hdr}<span style="color:var(--red)">${ico('x-circle',13)} ${acEsc(m.error)}</span> <button class="btn-xs" onclick="acMlCargar('${acEsc(f.key)}',true)">Reintentar</button></div>`;
   const d=m.data,pm=acMlPrecioPM(f.sku),$=v=>v==null?'—':'$'+fmtN(Math.round(v));
-  const filas=(d.publicaciones||[]).map(p=>{
-    const dp=pm&&p.precio_real?(p.precio_real-pm)/pm*100:null,mal=dp!=null&&Math.abs(dp)>AC_ML_TOL_PM*100&&p.estado==='active';
-    return `<tr style="font-family:'DM Mono',monospace"><td style="padding-right:8px"><a href="${acEsc(p.permalink||'#')}" target="_blank" rel="noopener" style="color:var(--accent)">${acEsc(p.item_id)}</a></td><td>${acEsc(p.cuenta)}</td><td>${p.estado==='active'?'activa':acEsc(p.estado)}</td><td style="text-align:right"><b>${$(p.precio_real)}</b></td><td style="text-align:right;color:var(--text3)">${p.campana?'<s>'+$(p.precio_tachado)+'</s>':''}</td><td style="padding-left:8px">${p.campana?acEsc(p.campana.nombre||p.campana.tipo):''}</td><td style="text-align:right">${p.stock==null?'—':fmtN(p.stock)}</td><td style="text-align:right;color:${mal?'var(--yellow)':'var(--text3)'}">${dp==null?'':(dp>0?'+':'')+dp.toFixed(1)+'%'}</td></tr>`;}).join('');
-  const t=filas?`<table style="font-size:10px"><tr style="color:var(--text3)"><td>Publicación</td><td>Cuenta</td><td>Estado</td><td>Precio real</td><td>Tachado</td><td>Campaña</td><td>Stock ML</td><td>vs PM${pm?' ('+$(pm)+')':''}</td></tr>${filas}</table>`:'<span style="color:var(--text3)">Este SKU no tiene publicaciones propias en IT ni MT.</span>';
+  const pubs=d.publicaciones||[],tipoDe=p=>(p.tipo||'Simple').startsWith('Pack')?'Pack':(p.tipo||'Simple'),tipos=[...new Set(pubs.map(tipoDe))],filtro=(AC.mlTipo||{})[f.key]||'';
+  const lista=pubs.filter(p=>!filtro||tipoDe(p)===filtro);
+  const filas=lista.map(p=>{
+    const pu=acMlPorUnidad(p),dp=pm&&pu?(pu-pm)/pm*100:null,mal=dp!=null&&Math.abs(dp)>AC_ML_TOL_PM*100&&p.estado==='active';
+    return `<tr style="font-family:'DM Mono',monospace"><td style="padding-right:8px"><a href="${acEsc(p.permalink||'#')}" target="_blank" rel="noopener" style="color:var(--accent)">${acEsc(p.item_id)}</a></td><td>${acEsc(p.cuenta)}</td><td>${p.estado==='active'?'activa':acEsc(p.estado)}</td><td title="${acEsc(acMlTipoTit(p))}">${acEsc(p.tipo||'Simple')}</td><td style="text-align:right" title="Unidades del SKU que descuenta cada venta de esta publicación">${p.factor==null?'—':fmtN(p.factor)}</td><td style="text-align:right"><b>${$(p.precio_real)}</b></td><td style="text-align:right;color:var(--text3)">${p.campana?'<s>'+$(p.precio_tachado)+'</s>':''}</td><td style="padding-left:8px">${p.campana?acEsc(p.campana.nombre||p.campana.tipo):''}</td><td style="text-align:right">${p.stock==null?'—':fmtN(p.stock)}</td><td style="text-align:right;color:${mal?'var(--yellow)':'var(--text3)'}" title="${acEsc(p.tipo==='Combo'?'Combo de varios SKU: no se compara con el PM de un solo SKU.':pu?'Precio por unidad: '+$(pu)+' ('+$(p.precio_real)+' / '+p.factor+')':'')}">${p.tipo==='Combo'||(p.factor==null&&p.vinculo)?'-':dp==null?'':(dp>0?'+':'')+dp.toFixed(1)+'%'}</td></tr>`;}).join('');
+  const t=filas?`<table style="font-size:10px"><tr style="color:var(--text3)"><td>Publicación</td><td>Cuenta</td><td>Estado</td><td title="Simple, Pack xN (N unidades del mismo SKU) o Combo (varios SKU), según la vinculación de Ecom">Tipo</td><td title="Unidades del SKU por venta">Cant.</td><td>Precio real</td><td>Tachado</td><td>Campaña</td><td title="Stock de la PUBLICACIÓN en ML (en packs y combos no es el stock del SKU)">Stock ML</td><td title="Precio por unidad equivalente (precio de la publicación / cantidad) contra el precio ML del PM. Combos: «-».">vs PM${pm?' ('+$(pm)+')':''}</td></tr>${filas}</table>`:'<span style="color:var(--text3)">Este SKU no tiene publicaciones propias en IT ni MT.</span>';
+  const selTipo=tipos.length>1&&pubs.length>=4?`<div style="margin:2px 0 4px;font-size:10px;color:var(--text3)">Tipo: <select onchange="acMlTipoFiltrar('${acEsc(f.key)}',this.value)" style="font-size:10px"><option value="">Todos (${pubs.length})</option>${tipos.map(t=>`<option value="${acEsc(t)}"${t===filtro?' selected':''}>${acEsc(t)} (${pubs.filter(p=>tipoDe(p)===t).length})</option>`).join('')}</select></div>`:'';
   const av=(d.errores||[]).length?`<div style="color:var(--yellow);font-size:10px">${ico('alert',13)} ${acEsc(d.errores.map(e=>(e.cuenta?e.cuenta+': ':'')+e.error).join(' · '))}</div>`:'';
-  return `<div style="flex-basis:100%">${hdr}${t}${av}<div style="font-size:9px;color:var(--text3);margin-top:3px">Leído de ML hace ${Math.round((Date.now()-m.en)/60000)} min (caché 5 min) <button class="btn-xs" onclick="acMlCargar('${acEsc(f.key)}',true)" aria-label="Volver a leer de ML" title="Volver a leer de ML">${ico('refresh',13)}</button>${pm?'':' · sin precio ML en el PM para comparar'}</div></div>`;
+  return `<div style="flex-basis:100%">${hdr}${selTipo}${t}${av}<div style="font-size:9px;color:var(--text3);margin-top:3px">Leído de ML hace ${Math.round((Date.now()-m.en)/60000)} min (caché 5 min) <button class="btn-xs" onclick="acMlCargar('${acEsc(f.key)}',true)" aria-label="Volver a leer de ML" title="Volver a leer de ML">${ico('refresh',13)}</button>${pm?'':' · sin precio ML en el PM para comparar'}</div></div>`;
 }
 
 async function acCargar(refrescar){
