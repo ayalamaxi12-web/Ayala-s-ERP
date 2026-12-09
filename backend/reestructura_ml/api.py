@@ -8,6 +8,7 @@ Todo lo de esta etapa es SOLO LECTURA sobre Mercado Libre. Los POST además exig
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
 
 from . import servicio
@@ -117,3 +118,63 @@ async def probar_conexion(request: Request):
     cuentas = [c for c in ((b or {}).get("cuentas") or servicio.CUENTAS_DEFECTO) if c in servicio.CUENTAS_DEFECTO] if isinstance(b, dict) else list(servicio.CUENTAS_DEFECTO)
     from .prueba import probar
     return await run_in_threadpool(lambda: probar(cuentas or servicio.CUENTAS_DEFECTO))
+
+
+# ── etapa 2: análisis sobre la corrida guardada (solo lectura sobre ML y Ecom) ───────────────────────────────
+def _corrida_ultima(sesion_fn) -> tuple[str, str]:
+    from sqlalchemy import select
+    from rentabilidad.models import RmlCorrida
+    with sesion_fn() as db:
+        c = db.execute(select(RmlCorrida).order_by(RmlCorrida.creado.desc()).limit(1)).scalar()
+        if c is None:
+            raise HTTPException(status_code=404, detail="Todavía no hay una extracción para analizar.")
+        return c.id, c.estado
+
+
+@router.post("/analisis/ejecutar")
+async def analisis_ejecutar(request: Request):
+    """Corre el análisis sobre la última corrida y guarda el resultado. Solo admin. No pide nada a ML ni a Ecom."""
+    _usuario(request, solo_admin=True)
+    from rentabilidad import db as _db
+    from . import analisis_db
+    cid, estado = _corrida_ultima(_db.sesion)
+    if estado == "en_curso":
+        raise HTTPException(status_code=409, detail="La extracción sigue en curso: esperá a que termine para analizar.")
+    try:
+        r = await run_in_threadpool(lambda: analisis_db.ejecutar_analisis(_db.sesion, cid))
+    except ValueError as ex:
+        raise HTTPException(status_code=409, detail=str(ex))
+    return {"ok": True, "resumen": {**r, "estado_corrida": estado}}
+
+
+@router.get("/analisis")
+async def analisis_resumen(request: Request):
+    _usuario(request)
+    from rentabilidad import db as _db
+    from . import analisis_db
+    cid, estado = _corrida_ultima(_db.sesion)
+    r = await run_in_threadpool(lambda: analisis_db.leer_resumen(_db.sesion, cid))
+    return {"resumen": r and {**r, "estado_corrida": estado}}
+
+
+@router.get("/analisis/filas")
+async def analisis_filas(request: Request, cuenta: str = "", decision: str = "", clase: str = "", q: str = "", pagina: int = 1, por_pagina: int = 50):
+    _usuario(request)
+    from rentabilidad import db as _db
+    from . import analisis_db
+    cid, _e = _corrida_ultima(_db.sesion)
+    return await run_in_threadpool(lambda: analisis_db.leer_filas(_db.sesion, cid, cuenta or None, decision or None, clase or None, q, pagina, por_pagina))
+
+
+@router.get("/analisis/excel")
+async def analisis_excel(request: Request):
+    """Planilla con fórmulas vivas (parámetros editables), armada desde lo guardado."""
+    _usuario(request)
+    from rentabilidad import db as _db
+    from . import analisis_db
+    cid, _e = _corrida_ultima(_db.sesion)
+    try:
+        ruta = await run_in_threadpool(lambda: analisis_db.excel(_db.sesion, cid))
+    except Exception as ex:
+        raise HTTPException(status_code=409, detail=f"No se pudo armar la planilla: {type(ex).__name__}")
+    return FileResponse(ruta, filename="reestructura_ml.xlsx", media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

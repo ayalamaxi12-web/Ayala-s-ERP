@@ -44,6 +44,79 @@ def publicaciones_por_sku(sku, cliente=None, cuentas=None):
     return {"sku": sku, "publicaciones": out, "errores": errores}
 
 
+# ── Packs y combos: toda publicación en la que el SKU participa (vinculación de Ecom, la misma fuente de Full) ──
+def participacion(fp, sku):
+    """De la vinculación de Ecom de UNA publicación (`FactorPack`) → (cantidad del SKU, componentes [{sku, qty}], tipo). None si Ecom no vincula este SKU a la publicación.
+    tipo: «Simple» (1 unidad de un SKU), «Pack xN» (N unidades del mismo SKU), «Combo» (varios SKU distintos). Las variantes del mismo producto no hacen combo."""
+    if fp is None:
+        return None
+    comp = {k: q for k, q in (fp.item_sku or {}).items()}
+    for v in fp.variantes or []:
+        if v.get("sku") and v["sku"] not in comp:
+            comp[v["sku"]] = v.get("qty") or 0
+    padres = set((fp.item_sku or {}).keys()) or {v.get("parent_sku") or v.get("sku") for v in fp.variantes or []}
+    n = _norm(sku)
+    qty = next((q for k, q in comp.items() if _norm(k) == n), None)
+    if qty is None:
+        return None
+    tipo = "Combo" if len(padres) > 1 else ("Pack x%g" % qty if qty and qty > 1 else "Simple")
+    return qty, [{"sku": k, "qty": q} for k, q in comp.items()], tipo
+
+
+def publicaciones_con_packs(sku, cliente=None, ecom=None, cuentas=None):
+    """Como `publicaciones_por_sku` pero con TODA publicación en la que el SKU participa: además de las que tienen el SKU en `seller_custom_field`, las que Ecom vincula a él
+    (packs X2/X5/X10, kits y combos), con la cantidad que descuenta. Candidatos extra: las publicaciones propias cuyo título nombra el SKU (búsqueda `q`, SUPUESTO: si ML no la
+    admite se sigue sin ellas); cada una se confirma con la vinculación de Ecom. Sin Ecom queda lo de siempre, marcado `vinculo: 'sin consulta a Ecom'`. Solo lectura.
+    Cada fila agrega: factor (cantidad del SKU), componentes, tipo y vinculo."""
+    cliente = cliente or MLFullClient()
+    base = publicaciones_por_sku(sku, cliente, cuentas)
+    errores = list(base["errores"])
+    vistos = {(p["cuenta"], p["item_id"]) for p in base["publicaciones"]}
+    extra = []
+    if ecom is not None:
+        for cuenta in (cuentas or list(SELLERS)):
+            try:
+                headers = {"Authorization": f"Bearer {cliente._token(cuenta)}"}
+                d = cliente._get(f"https://api.mercadolibre.com/users/{SELLERS[cuenta]}/items/search", {"q": str(sku).strip(), "limit": MAX_ITEMS}, headers)
+                ids = [i for i in (d.get("results") or []) if i and (cuenta, i) not in vistos][:MAX_ITEMS]
+                for i in range(0, len(ids), 20):
+                    lote = cliente._get("https://api.mercadolibre.com/items", {"ids": ",".join(ids[i:i + 20]), "attributes": CAMPOS}, headers)
+                    for entrada in lote:
+                        it = entrada.get("body") if isinstance(entrada, dict) and "body" in entrada else entrada
+                        if it and it.get("id"):
+                            extra.append({"item_id": it["id"], "cuenta": cuenta, "titulo": it.get("title", ""), "precio": it.get("price"), "precio_original": it.get("original_price"),
+                                          "estado": it.get("status", ""), "permalink": it.get("permalink", ""), "catalogo": bool(it.get("catalog_listing")), "stock": it.get("available_quantity"),
+                                          "_candidata": True})
+            except Exception as e:  # noqa: BLE001  la búsqueda por título es un extra: si falla se avisa y se sigue
+                errores.append({"cuenta": cuenta, "error": f"búsqueda por título no disponible ({type(e).__name__}: {str(e)[:100]})"})
+    out = []
+    ecom_ok = ecom is not None
+    for p in base["publicaciones"] + extra:
+        p = dict(p)
+        fp, par = None, None
+        if ecom_ok:
+            try:
+                fp = ecom.factor_pack(p["item_id"])
+                par = participacion(fp, sku)
+            except Exception as e:  # noqa: BLE001  Ecom caído: queda lo de seller_custom_field y se avisa una vez
+                if ecom_ok:
+                    errores.append({"cuenta": "", "error": f"Ecom no respondió ({type(e).__name__}): se muestran solo las publicaciones con el SKU en ML, sin packs ni combos"})
+                ecom_ok, fp, par = False, None, None
+        if par:
+            p["factor"], p["componentes"], p["tipo"], p["vinculo"] = par[0], par[1], par[2], "ecom"
+        elif p.pop("_candidata", False):
+            continue                                                   # candidata por título que Ecom no vincula a este SKU: no participa
+        else:
+            p["factor"], p["componentes"], p["tipo"] = 1, [{"sku": str(sku).strip(), "qty": 1}], "Simple"
+            p["vinculo"] = "sin consulta a Ecom" if not ecom_ok else ("sin vincular en Ecom" if fp is None else "Ecom vincula otro SKU")
+            if fp is not None:
+                p["factor"] = None                                      # Ecom dice otra cosa: la cantidad no se asume
+        p.pop("_candidata", None)
+        out.append(p)
+    out.sort(key=lambda x: (x["estado"] != "active", x["cuenta"], x["item_id"]))
+    return {"sku": base["sku"], "publicaciones": out, "errores": errores}
+
+
 # ── Precio real en ML por SKU (E2 de "contexto por SKU" en Análisis de Competencia) ──
 # `price` de /items es el TACHADO cuando hay promoción activa; lo que paga el comprador es el precio de la promoción "started" (igual criterio que
 # `ayala_core.resolver_precio_real`). Cuesta ~1 llamada por publicación activa (+1 por cuenta para los nombres de campaña), por eso se pide por SKU
@@ -61,20 +134,21 @@ def _num(x):
     return float(Decimal(str(x))) if x not in (None, "") else None
 
 
-def precio_real_por_sku(sku, cliente=None, cuentas=None, ahora=time.time):
+def precio_real_por_sku(sku, cliente=None, cuentas=None, ahora=time.time, ecom=None):
     """-> {'sku', 'publicaciones': [{item_id, cuenta, titulo, estado, stock, permalink, catalogo, precio_real, precio_tachado, precio_lista,
     campana:{nombre, tipo}|None}], 'errores', 'leido_en'}. `precio_lista` es lo que dice /items (price); `precio_real` el que rige (promoción
     activa de menor precio, o precio_lista si no hay). Las pausadas/cerradas se devuelven sin consultar promociones."""
     from ml_ofertas import MLOfertasClient
     cliente = cliente or MLOfertasClient()
-    base = publicaciones_por_sku(sku, cliente, cuentas)
+    base = publicaciones_con_packs(sku, cliente, ecom, cuentas) if ecom is not None else publicaciones_por_sku(sku, cliente, cuentas)
     errores = list(base["errores"])
     nombres = {}
     out = []
     for p in base["publicaciones"]:
         r = {"item_id": p["item_id"], "cuenta": p["cuenta"], "titulo": p["titulo"], "estado": p["estado"], "stock": p["stock"],
              "permalink": p["permalink"], "catalogo": p["catalogo"], "precio_lista": _num(p["precio"]), "precio_real": _num(p["precio"]),
-             "precio_tachado": _num(p["precio_original"]), "campana": None}
+             "precio_tachado": _num(p["precio_original"]), "campana": None,
+             "factor": p.get("factor", 1), "componentes": p.get("componentes"), "tipo": p.get("tipo", "Simple"), "vinculo": p.get("vinculo", "")}
         if p["estado"] == "active":
             try:
                 promos = cliente.promociones_item(p["item_id"], p["cuenta"]) or []

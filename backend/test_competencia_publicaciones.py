@@ -114,3 +114,83 @@ def test_cache_5_min_y_no_cachea_con_errores():
     cp.precio_real_cacheado("PV-100", cliente=e, ahora=lambda: t[0] + 1)
     assert len(e.llamadas) > m
     cp._cache_precio.clear()
+
+
+# ── packs y combos (vinculación de Ecom, la fuente de Full) ───────────────────────────────────────────────
+from ml_full import FactorPack
+
+
+class EcomFalso:
+    def __init__(self, tabla, caido=False):
+        self.tabla, self.caido, self.pedidas = tabla, caido, []
+
+    def factor_pack(self, item_id):
+        self.pedidas.append(item_id)
+        if self.caido:
+            raise RuntimeError("Ecom caído")
+        return self.tabla.get(item_id)
+
+
+def _cliente_con_titulo(R, por_titulo, fallar_q=False):
+    llamadas = []
+
+    def get(url, params, headers):
+        llamadas.append((url, dict(params)))
+        if url.endswith("/items/search"):
+            cuenta = "IT" if "115764017" in url else "MT"
+            if "q" in params:
+                if fallar_q:
+                    raise RuntimeError("400 q no soportado")
+                return {"results": por_titulo.get(cuenta, [])}
+            return {"results": R.get(cuenta, [])}
+        ids = params["ids"].split(",")
+        return [{"code": 200, "body": R["items"][i]} for i in ids if i in R["items"]]
+    c = MLFullClient(get_fn=get, token_fn=lambda cuenta: "T-" + cuenta)
+    c.llamadas = llamadas
+    return c
+
+
+RP = {"IT": ["MLA1"], "MT": [], "items": {"MLA1": item("MLA1", "CB435A", 24990), "MLA2": item("MLA2", "", 90000), "MLA3": item("MLA3", "X5-OTRO", 50000), "MLA4": item("MLA4", "", 30000)}}
+RP["items"]["MLA2"]["title"] = "X4 CB435A pack"
+TABLA = {"MLA1": FactorPack({"CB435A": 1}), "MLA2": FactorPack({"CB435A": 4}), "MLA3": FactorPack({"CB435A": 1, "CE285A": 2}), "MLA4": FactorPack({"OTRO": 1})}
+
+
+def test_incluye_packs_y_combos_vinculados_con_su_cantidad_y_tipo():
+    c = _cliente_con_titulo(RP, {"IT": ["MLA2", "MLA3", "MLA4"]})
+    r = cp.publicaciones_con_packs("CB435A", c, EcomFalso(TABLA))
+    por = {p["item_id"]: p for p in r["publicaciones"]}
+    assert set(por) == {"MLA1", "MLA2", "MLA3"}                                               # MLA4 (candidata por título) está vinculada a OTRO SKU: no participa
+    assert (por["MLA1"]["tipo"], por["MLA1"]["factor"]) == ("Simple", 1)
+    assert (por["MLA2"]["tipo"], por["MLA2"]["factor"]) == ("Pack x4", 4)
+    assert por["MLA3"]["tipo"] == "Combo" and por["MLA3"]["factor"] == 1 and {x["sku"]: x["qty"] for x in por["MLA3"]["componentes"]} == {"CB435A": 1, "CE285A": 2}
+    assert all(p["vinculo"] == "ecom" for p in por.values())
+
+
+def test_si_la_busqueda_por_titulo_falla_se_sigue_y_se_avisa():
+    r = cp.publicaciones_con_packs("CB435A", _cliente_con_titulo(RP, {}, fallar_q=True), EcomFalso(TABLA))
+    assert [p["item_id"] for p in r["publicaciones"]] == ["MLA1"] and any("título" in e["error"] for e in r["errores"])
+
+
+def test_ecom_caido_deja_lo_de_siempre_marcado_y_avisa_una_vez():
+    r = cp.publicaciones_con_packs("CB435A", _cliente_con_titulo(RP, {"IT": ["MLA2"]}), EcomFalso(TABLA, caido=True))
+    assert [p["item_id"] for p in r["publicaciones"]] == ["MLA1"] and r["publicaciones"][0]["vinculo"] == "sin consulta a Ecom"
+    assert sum("Ecom no respondió" in e["error"] for e in r["errores"]) == 1
+
+
+def test_sin_ecom_o_publicacion_sin_vincular_o_con_otro_sku_no_se_inventa_el_factor():
+    sin = cp.publicaciones_con_packs("CB435A", _cliente_con_titulo(RP, {}), None)
+    assert sin["publicaciones"][0]["vinculo"] == "sin consulta a Ecom" and sin["publicaciones"][0]["factor"] == 1
+    r = cp.publicaciones_con_packs("CB435A", _cliente_con_titulo(RP, {}), EcomFalso({}))
+    assert r["publicaciones"][0]["vinculo"] == "sin vincular en Ecom"
+    r = cp.publicaciones_con_packs("CB435A", _cliente_con_titulo(RP, {}), EcomFalso({"MLA1": FactorPack({"OTRO": 1})}))
+    assert r["publicaciones"][0]["vinculo"] == "Ecom vincula otro SKU" and r["publicaciones"][0]["factor"] is None
+
+
+def test_variantes_del_mismo_producto_no_hacen_combo_y_precio_real_trae_tipo_y_factor():
+    fp = FactorPack({"P": 1}, [{"atributos": {"Color": "Negro"}, "sku": "P-NEG", "qty": 2, "parent_sku": "P"}, {"atributos": {"Color": "Blanco"}, "sku": "P-BLA", "qty": 2, "parent_sku": "P"}])
+    assert cp.participacion(fp, "P-NEG") == (2, [{"sku": "P", "qty": 1}, {"sku": "P-NEG", "qty": 2}, {"sku": "P-BLA", "qty": 2}], "Pack x2")
+    assert cp.participacion(None, "X") is None and cp.participacion(FactorPack({"A": 1}), "B") is None
+    ofertas = MLOfertasClient(get_fn=lambda u, p, h: ([{"code": 200, "body": RP["items"]["MLA2"]}] if u.endswith("/items") else {"results": ["MLA2"]} if u.endswith("/items/search") else []), token_fn=lambda c: "T")
+    ofertas.promociones_item = lambda i, c: []
+    r = cp.precio_real_por_sku("CB435A", ofertas, ecom=EcomFalso(TABLA))
+    assert r["publicaciones"][0]["tipo"] == "Pack x4" and r["publicaciones"][0]["factor"] == 4
