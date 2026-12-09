@@ -116,15 +116,24 @@ def _espera_reintento(r, intento: int) -> float:
     return min(max(pedida, 0.0), ESPERA_MAX_SEG)
 
 
+from ml_items_compat import recortar as _items_recortar, sin_attributes as _items_sin_attributes  # noqa: E402
+
+
 def _get_real(url: str, params: dict, headers: dict):
     """Lectura GET a ML con ritmo (`_esperar_turno`) y reintentos ante `429`/`503`. Visto en producción (2026-08-26): `stock/fulfillment/operations/search`
     tiene una cuota bastante más ajustada que el resto de la API (mensaje real `"operation_kvs_ds_v2__fbm_seller_stock_operations is over quota"`) y
     ML devuelve `503` transitorios en otros endpoints (`/items`). Respeta `Retry-After` si ML lo manda (tope `ESPERA_MAX_SEG`); si no, espera creciente.
     Si igual no pasa, levanta `MLCuotaAgotada` (sin la URL en el mensaje): el llamador decide si sigue con el resto (resultado parcial)."""
     ultimo = None
+    params, campos = _items_sin_attributes(url, params)            # `/items?ids=&attributes=` → 403 ResourceDeprecated: se pide sin `attributes` y se recorta acá
     for intento in range(REINTENTOS):
         _esperar_turno(url)
         r = requests.get(url, params=params, headers=headers, timeout=20)
+        if r.status_code == 403 and campos is None and "attributes" in (params or {}) and "deprecated" in (r.text or "").lower():
+            # `/items/{id}?attributes=` (suelto): si ML también lo da de baja, se repite una vez sin `attributes` y se recorta acá (no se asume: solo ante `ResourceDeprecated`).
+            campos = [c.strip() for c in str(params["attributes"]).split(",") if c.strip()]
+            params = {k: v for k, v in params.items() if k != "attributes"}
+            continue
         if r.status_code == 403:
             raise MLSinAcceso(url, r)
         if r.status_code in (429, 503):
@@ -142,7 +151,7 @@ def _get_real(url: str, params: dict, headers: dict):
             ruta = re.sub(r"/[A-Z]{2,}\d{6,}|/\d{5,}", "/{id}", url.split("?")[0].replace("https://api.mercadolibre.com", ""))
             raise requests.HTTPError(f"Mercado Libre respondió 400 en {ruta}: {motivo or 'pedido rechazado'}", response=r)
         r.raise_for_status()
-        return r.json()
+        return _items_recortar(r.json(), campos)
     raise MLCuotaAgotada(ultimo or 429)
 
 

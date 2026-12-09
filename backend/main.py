@@ -295,8 +295,10 @@ async def ml_proxy_get(request: Request, path: str):
     token = request.headers.get("x-vk-token", "")
     headers = {"Authorization": f"Bearer {token}"} if token else ml_headers()
     try:
-        r = requests.get(f"https://api.mercadolibre.com/{path.lstrip('/')}", headers=headers, timeout=20)
-        return r.json()
+        from ml_items_compat import recortar, sin_attributes_en_url
+        url, campos = sin_attributes_en_url(f"https://api.mercadolibre.com/{path.lstrip('/')}")   # `/items?ids=&attributes=` → 403 en ML: se saca y se recorta acá
+        r = requests.get(url, headers=headers, timeout=20)
+        return recortar(r.json(), campos)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1656,8 +1658,9 @@ def refresh_job(job_id, ml_token):
             job_status[job_id]["progress"] = {"current": i, "total": len(mlas), "label": "Consultando precios ML"}
             batch = mlas[i:i+20]
             try:
-                r = requests.get(f"https://api.mercadolibre.com/items?ids={','.join(batch)}&attributes=id,price,original_price,title,installments",
-                    headers=headers, timeout=15)
+                r = requests.get(f"https://api.mercadolibre.com/items?ids={','.join(batch)}", headers=headers, timeout=15)   # sin `attributes` (ML: 403 ResourceDeprecated); se recorta abajo
+                if r.status_code != 200:
+                    log.append(f"   ⚠ ML respondió {r.status_code} al consultar precios de un lote: esos precios quedan sin actualizar")
                 if r.status_code == 200:
                     for item in r.json():
                         if item.get('code') == 200 and item.get('body'):
@@ -1673,7 +1676,8 @@ def refresh_job(job_id, ml_token):
                                 cuotas = f"{inst['quantity']}x {m_str}{s_str}"
                             mla_prices[b['id']] = {'precio': price, 'tachado': orig if orig and orig > price else '',
                                                     'descuento': disc, 'cuotas': cuotas}
-                log.append(f"✅ Lote {i//20+1}: {len(batch)} MLAs consultados")
+                if r.status_code == 200:
+                    log.append(f"✅ Lote {i//20+1}: {len(batch)} MLAs consultados")
                 time.sleep(0.3)
             except Exception as e:
                 log.append(f"❌ Error lote {i//20+1}: {e}")
