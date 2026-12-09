@@ -4,8 +4,9 @@ corrido sobre la corrida guardada en la base. Reutiliza `analizar.analizar` y `s
 SOLO LECTURA sobre Mercado Libre y Ecom: no pide nada a ninguno, trabaja con lo ya extraído (`rml_*`). El resultado queda en la base como checkpoints de la misma corrida:
 `analisis_resumen.json` (chico, para el panel) y `analisis_filas.json` (una fila por publicación). El Excel se genera al pedirlo, desde lo guardado.
 
-Del catálogo de Ecom del ERP salen costo, IVA y la relación madre → variantes. NO trae atributos de variantes ni vínculos MLA↔SKU: el cruce es por `seller_custom_field` y lo que no
-se puede resolver queda «sin match» / «variante sin resolver» (a revisar, nunca eliminado ni inventado). Cargar esos datos es una mejora aparte."""
+Del catálogo de Ecom del ERP salen costo, IVA y la relación madre → variantes. El cruce publicación → SKU y la cantidad del pack salen de la vinculación que Ecom tiene de cada MLA
+(etapa de extracción «vinculos», la misma fuente y la misma resolución que el módulo Full: `EcomFullAdapter.factor_pack` + `_resolver_vinculacion`); `seller_custom_field` manda y Ecom lo
+completa. Lo que no se puede resolver queda «sin match» / «variante sin resolver» (a revisar, nunca eliminado ni inventado). La clasificación no usa nada de esto."""
 from __future__ import annotations
 
 import json
@@ -21,7 +22,7 @@ from .salida import escribir
 
 COLUMNAS_FILA = ("cuenta_codigo", "id", "titulo", "estado_ml", "sku", "estado_match", "categoria", "precio", "stock", "clase", "decision", "motivo", "cuenta_destino",
                  "ventas_90", "ventas_365", "visitas_365", "velocidad_365", "percentil", "tendencia", "margen_pct", "margen_monto", "margen_motivo", "datos_incompletos",
-                 "catalogo_estado", "permalink")
+                 "catalogo_estado", "vinculo_ecom", "pack_qty", "permalink")
 
 
 def inventario_de_catalogo(cat: dict | None) -> tuple[dict, dict]:
@@ -66,6 +67,8 @@ def _resumen(res: dict, corrida_id: str, hoy: str) -> dict:
         "por_cuenta": {c: {"publicaciones": sum(1 for x in f if x["cuenta_codigo"] == c), "clases": dict(r["clases"][c]),
                            "datos_incompletos": r["datos_incompletos"][c],
                            "decisiones": dict(Counter(x["decision"] for x in f if x["cuenta_codigo"] == c))} for c in CUENTAS},
+        "vinculo_ecom": dict(Counter(x["vinculo_ecom"] for x in f)), "fuente_sku": dict(Counter(x["fuente_sku"] or "sin SKU" for x in f)),
+        "packs": sum(1 for x in f if (x.get("pack_qty") or 1) > 1), "kits": sum(1 for x in f if x.get("kit")),
         "decisiones": dict(r["decisiones"]), "sin_match": len(r["sin_match"]), "variantes_sin_resolver": len(r["variantes_sin_resolver"]), "skus_en_ambas": len(r["skus_en_ambas"]),
         "skus_sin_catalogo": len(r["skus_sin_catalogo"]), "skus_no_verificables": len(r["skus_no_verificables"]), "margen_negativo": len(r["margen_negativo"]),
         "margen_calculado": r["total"] - sum(r["margen_sin_calcular"].values()), "margen_sin_calcular": dict(r["margen_sin_calcular"]),
