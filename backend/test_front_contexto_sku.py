@@ -78,7 +78,7 @@ console.log(JSON.stringify({o:acOrdenar(filas,'ventas30',fn).map(f=>f.sku)}));""
 
 def test_resumen_precio_ml_marca_distinto_del_pm():
     src = open(INDEX, encoding='utf-8').read()
-    cod = 'const AC_ML_TOL_PM=0.01;\n' + extraer_funcion(src, 'acMlResumen') + """
+    cod = 'const AC_ML_TOL_PM=0.01;\n' + extraer_funcion(src, 'acMlPorUnidad') + extraer_funcion(src, 'acMlResumen') + """
 const P=(e,p)=>({estado:e,precio_real:p});
 console.log(JSON.stringify([acMlResumen([P('active',21000),P('paused',5)],21000),acMlResumen([P('active',21000),P('active',22000)],21000),acMlResumen([P('paused',1)],21000),acMlResumen([P('active',20000)],null)]));"""
     a, b, c, d = json.loads(subprocess.run(['node', '-e', cod], capture_output=True, text=True, check=True).stdout)
@@ -86,3 +86,15 @@ console.log(JSON.stringify([acMlResumen([P('active',21000),P('paused',5)],21000)
     assert b['distinto'] is True and b['min'] == 21000 and b['max'] == 22000 and round(b['dif'], 3) == 0.048
     assert c['act'] == [] and c['distinto'] is False
     assert d['dif'] is None and d['distinto'] is False                       # sin PM no se puede comparar
+
+
+def test_precio_por_unidad_en_packs_y_combos_y_el_resumen_compara_por_unidad():
+    src = open(INDEX, encoding="utf-8").read()
+    cod = 'const AC_ML_TOL_PM=0.01;\n' + extraer_funcion(src, 'acMlPorUnidad') + extraer_funcion(src, 'acMlResumen') + """
+const P=(t,f,pr)=>({estado:'active',precio_real:pr,tipo:t,factor:f});
+const r=acMlResumen([P('Simple',1,25000),P('Pack x4',4,100000),P('Combo',1,70000)],25000);
+console.log(JSON.stringify([acMlPorUnidad(P('Pack x4',4,100000)),acMlPorUnidad(P('Combo',1,70000)),acMlPorUnidad(P('Simple',null,5)),acMlPorUnidad({precio_real:9}),r.act.length,r.min,r.max,r.distinto,
+ acMlResumen([P('Pack x4',4,104000)],25000).distinto]));"""
+    r = subprocess.run(["node", "-e", cod], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[:400]
+    assert json.loads(r.stdout.strip().splitlines()[-1]) == [25000, None, None, 9, 2, 25000, 25000, False, True]   # pack /4 = 25.000 (igual al PM); combo y factor desconocido = sin comparación; pack a 26.000 la unidad = distinto
