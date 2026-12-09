@@ -4465,28 +4465,47 @@ function acMayoristaCalcular(f,sim,ctx){
 function acMayoSet(i,campo,v){const o=acSimAbierto();if(!o)return;const my=o.sim.mayo,n=acNum(v);if(campo==='pack')my.pack=n>0?Math.round(n):1;else if(campo==='mObjG')my.mObj=n;else if(my.filas[i]){my.filas[i][campo]=n;}acJugarRefrescar();}
 function acMayoAgregar(){const o=acSimAbierto();if(!o)return;o.sim.mayo.filas.push({k:0,p:0,mObj:0,manual:true});acJugarRefrescar();}
 function acMayoQuitar(i){const o=acSimAbierto();if(!o)return;o.sim.mayo.filas.splice(i,1);acJugarRefrescar();}
+// Resultado de una escala EN PALABRAS (solo presentación: usa lo ya calculado por acMayoristaCalcular).
+function acMayoFrase(r,c){
+  if(!r||!r.ok)return '';
+  const num=x=>fmt$(Math.round(x));
+  if(!c.costoOk)return 'Falta el costo en Ecom (o el TC): no puedo calcular cuánto ganás con esta escala.';
+  const gan=r.marsU>=0?'ganás':'perdés',pct=r.m==null?'':' ('+(r.m*100).toFixed(1)+'%)';
+  const piso=r.ceroPack!=null?'el piso con margen cero es '+num(r.ceroPack)+' por pack ('+num(r.ceroU)+' por unidad)':'no pude calcular el piso con margen cero';
+  const obj=r.objPack!=null?'; para ganar el '+r.mObjFila+'% tendrías que cobrar '+num(r.objPack)+' por pack':'';
+  return 'A este precio '+gan+' '+num(Math.abs(r.marsU))+' por unidad'+pct+'; '+piso+obj+'. En toda la orden ('+r.uni+' unidades) '+(r.mars>=0?'ganás ':'perdés ')+num(Math.abs(r.mars))+'.';
+}
+// Botón «Cargar ejemplo»: un pack de 4 con dos escalas (5 y 20 packs) a −6 % y −10 % sobre el PM por unidad. Solo carga números en las casillas; se pueden editar.
+function acMayoEjemplo(){
+  const o=acSimAbierto();if(!o)return;const pm=o.f.pmML||acPrecioUnit(o.sim,o.f,'contado');
+  if(!(pm>0)){toast('Este SKU no tiene precio PM para armar el ejemplo: cargá las escalas a mano.','error');return;}
+  o.sim.mayo={pack:4,mObj:o.sim.mayo&&o.sim.mayo.mObj>0?o.sim.mayo.mObj:15,filas:[{k:5,p:Math.round(pm*4*0.94),mObj:0,manual:false},{k:20,p:Math.round(pm*4*0.90),mObj:0,manual:false}]};
+  acJugarRefrescar();
+}
 function acMayoristaHtml(f,sim,ctx){
   const my=sim.mayo||(sim.mayo={pack:1,mObj:15,filas:[]}),c=acMayoristaCalcular(f,sim,ctx),th=(t,tit)=>`<th style="font-weight:600;font-size:9px;color:var(--text3);padding:2px 5px;text-align:right"${tit?` title="${acEsc(tit)}"`:''}>${t}</th>`;
-  const inp=(i,campo,v,w,id)=>`<input type="text" inputmode="decimal" id="${id}" class="ac-sel2 campo-num" style="width:${w}px" value="${v>0?String(v).replace('.',','):''}" onchange="acMayoSet(${i},'${campo}',this.value)">`;
-  const num=x=>x==null?'—':fmt$(Math.round(x));
+  const inp=(i,campo,v,w,id,ph)=>`<input type="text" inputmode="decimal" id="${id}" class="ac-sel2 campo-num" style="width:${w}px" value="${v>0?String(v).replace('.',','):''}"${ph?` placeholder="${ph}"`:''} onchange="acMayoSet(${i},'${campo}',this.value)">`;
+  const num=x=>x==null?'—':fmt$(Math.round(x)),lab=(t,tit)=>`<span style="font-size:10px;color:var(--text2)"${tit?` title="${acEsc(tit)}"`:''}>${t}</span>`;
   const filas=c.filas.map((r,i)=>{
     const fi=my.filas[i];
-    const ini=`<td style="padding:2px 4px">${inp(i,'k',fi.k,48,'ac-my-k'+i)}</td><td style="padding:2px 4px">${inp(i,'p',fi.p,86,'ac-my-p'+i)}</td>`;
+    const ini=`<td style="padding:2px 4px">${inp(i,'k',fi.k,52,'ac-my-k'+i,'packs')}</td><td style="padding:2px 4px">${inp(i,'p',fi.p,92,'ac-my-p'+i,'$ por pack')}</td>`;
     const fin=`<td style="padding:2px 4px"><button class="btn-xs" onclick="acMayoQuitar(${i})" title="Quitar esta escala" aria-label="Quitar esta escala">${ico('x',12)}</button></td>`;
-    if(!r.ok)return `<tr>${ini}<td colspan="9" style="color:var(--text3);font-size:10px">${r.manual?'Fila manual: completá packs y precio por pack (con IVA).':'Completá packs y precio.'}</td>${fin}</tr>`;
+    if(!r.ok)return `<tr>${ini}<td colspan="9" style="color:var(--text3);font-size:10px">Completá «Packs en la orden» y «Precio por pack» (con IVA) y acá aparece el resultado.</td>${fin}</tr>`;
     return `<tr style="font-family:'DM Mono',monospace;text-align:right">${ini}<td>${fmt$(Math.round(r.xu))}</td><td>${fmtN(r.uni)}</td><td title="Descuento del precio por unidad contra el de 1 unidad (contado)">${r.desc==null?'—':r.desc.toFixed(1)+'%'}</td>
-      <td title="Ganancia por unidad base ($) y margen % sobre el precio sin IVA de la orden">${c.costoOk?num(r.marsU)+' · '+acMgHtml(r.m):'<span style="color:var(--text3)">sin costo</span>'}</td><td title="Ganancia total de la orden">${c.costoOk?num(r.mars):'—'}</td>
+      <td title="Ganancia por unidad ($) y margen % sobre el precio sin IVA de la orden">${c.costoOk?num(r.marsU)+' · '+acMgHtml(r.m):'<span style="color:var(--text3)">sin costo</span>'}</td><td title="Ganancia total de la orden">${c.costoOk?num(r.mars):'—'}</td>
       <td title="ESTIMADO: el motor cuenta un solo envío por orden (8.500 desde el umbral). No es el costo real de ML por cantidad.">${num(r.envioU)}<span style="font-size:8px;color:var(--yellow)"> est.</span></td>
-      <td title="Precio por unidad base de esta escala contra el PM por unidad">${r.vsPm==null?'—':(r.vsPm>0?'+':'')+r.vsPm.toFixed(1)+'%'}</td>
-      <td title="Precio por pack con margen 0 (piso). Por unidad base: ${num(r.ceroU)}">${num(r.ceroPack)}</td>
-      <td title="Precio por pack para el margen objetivo de esta escala (${r.mObjFila}%). Por unidad base: ${num(r.objU)}">${num(r.objPack)}</td>${fin}</tr>`;}).join('');
+      <td title="Precio por unidad de esta escala contra el PM por unidad">${r.vsPm==null?'—':(r.vsPm>0?'+':'')+r.vsPm.toFixed(1)+'%'}</td>
+      <td title="Precio por pack con margen 0 (piso). Por unidad: ${num(r.ceroU)}">${num(r.ceroPack)}</td>
+      <td title="Precio por pack para el margen objetivo de esta escala (${r.mObjFila}%). Por unidad: ${num(r.objU)}">${num(r.objPack)}</td>${fin}</tr>
+      <tr><td colspan="12" style="text-align:left;font-size:11px;color:var(--text);padding:0 5px 8px 5px">${ico('calculator',13)} ${acEsc(acMayoFrase(r,c))}</td></tr>`;}).join('');
   return `<div class="ac-env" style="margin-top:8px"><div class="ac-env-t">Precio mayorista <span style="font-size:9px;font-weight:400;color:var(--text3)">· simulación, no escribe en ML ni en Ecom</span></div>
-    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:4px 0;font-size:10px;color:var(--text3)">
-      <span title="Cuántas unidades base trae cada pack de la publicación (Pack de 4 = 4)">Unidades base por pack</span>${inp(-1,'pack',my.pack,44,'ac-my-pack')}
-      <span title="Margen objetivo por defecto para «Precio para margen» (cada escala puede cambiarlo)">margen objetivo %</span>${inp(-1,'mObjG',my.mObj,44,'ac-my-mobj')}
-      <button class="btn-xs" onclick="acMayoAgregar()" title="Agregar una escala (fila manual)">＋ escala</button></div>
-    ${c.filas.length?`<div style="overflow:auto"><table style="font-size:10px;border-collapse:collapse"><thead><tr>${th('Packs','Packs en la orden')}${th('$ por pack','Precio por pack con IVA')}${th('$ / unid. base','Precio por pack ÷ unidades base por pack')}${th('Unid. base','Packs × unidades base por pack: unidades base totales de la orden')}${th('Desc.')}${th('Ganancia / unid. · margen')}${th('Ganancia orden')}${th('Envío / unid.','Estimado por el motor (un envío por orden)')}${th('vs PM / unid.')}${th('Piso (margen 0)','Precio por pack mínimo con margen cero')}${th('Para margen obj.','Precio por pack para el margen objetivo')}<th></th></tr></thead><tbody>${filas}</tbody></table></div>`
-      :'<div style="font-size:10px;color:var(--text3)">Sin escalas cargadas: agregá una con «＋ escala» (packs en la orden y precio por pack). Las escalas reales de una publicación se consultan con la herramienta de lectura de ML (admin).</div>'}
+    <ol style="margin:4px 0 6px 16px;padding:0;font-size:10px;color:var(--text3);line-height:1.5"><li>Indicá cuántas unidades del SKU trae cada pack (1 si vendés unidades sueltas).</li><li>Agregá una escala: cuántos packs compra el cliente en la orden y a qué precio por pack (con IVA). «Cargar ejemplo» te arma dos.</li><li>Leé la frase de cada fila: cuánto ganás por unidad y hasta dónde podés bajar el precio.</li></ol>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0">
+      ${lab('Unidades del SKU por pack','Cuántas unidades del SKU trae cada pack de la publicación (Pack de 4 = 4)')}${inp(-1,'pack',my.pack,48,'ac-my-pack')}
+      ${lab('Margen objetivo %','Margen con el que calculás «Precio por pack para margen objetivo» (cada escala usa este valor)')}${inp(-1,'mObjG',my.mObj,48,'ac-my-mobj')}
+      <button class="btn-xs" onclick="acMayoAgregar()" title="Agregar una escala (fila manual)">＋ Agregar escala</button><button class="btn-xs" onclick="acMayoEjemplo()" title="Carga un ejemplo: pack de 4 con escalas de 5 y 20 packs a −6 % y −10 % sobre el PM">Cargar ejemplo</button></div>
+    ${c.filas.length?`<div style="overflow:auto"><table style="font-size:10px;border-collapse:collapse"><thead><tr>${th('Packs en la orden','Cuántos packs compra el cliente en la orden')}${th('Precio por pack','Precio de cada pack, con IVA')}${th('Precio por unidad','Precio por pack ÷ unidades del SKU por pack')}${th('Unidades totales','Packs × unidades por pack: total de unidades del SKU en la orden')}${th('Descuento vs 1 unidad')}${th('Ganás por unidad · margen')}${th('Ganás en la orden')}${th('Envío por unidad (estimado)','Estimado por el motor (un envío por orden)')}${th('Contra el PM por unidad')}${th('Piso por pack (margen 0)','Precio por pack mínimo con margen cero')}${th('Precio por pack para margen objetivo','Precio por pack para el margen objetivo')}<th></th></tr></thead><tbody>${filas}</tbody></table></div>`
+      :'<div style="font-size:10px;color:var(--text3)">Todavía no hay escalas: tocá «＋ Agregar escala» o «Cargar ejemplo».</div>'}
     ${c.costoOk?'':'<div style="font-size:10px;color:var(--yellow);margin-top:4px">Sin costo de Ecom (o TC) para este SKU: no se calcula el margen.</div>'}
     <div style="font-size:9px;color:var(--text3);margin-top:4px">Envío rotulado «est.»: cálculo actual del motor (un envío por orden), pendiente de reemplazar por costo real por muestra.</div></div>`;
 }
