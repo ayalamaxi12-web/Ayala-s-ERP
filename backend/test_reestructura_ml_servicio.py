@@ -178,10 +178,10 @@ def test_pausa_entre_pedidos_y_enfriamiento_ante_429_sin_perder_el_lote(sf, sim)
             raise MLCuotaAgotada("429 tras reintentos")
         return sim(url, params, headers)
     corre = lambda i: S.ejecutar(sf, i, get_fn=get, token_fn=lambda c: "x", pausa=0.5, enfriamiento=45, dormir=dormidas.append, log=NADA)  # noqa: E731
-    assert corre(cid) == "error"                                                             # un pedido sin respuesta deja la etapa incompleta: NO se da por completa
+    assert corre(cid) == "parcial"                                                           # un pedido sin respuesta deja la etapa incompleta: NO se da por completa (y no es un error crítico)
     assert 45 in dormidas and dormidas.count(0.5) >= 3                                       # esperó tras el 429 y entre pedidos
     f = S.estado(sf, cid)["corrida"]
-    assert f["fallos"] == 1 and "items IT" in f["error"] and "Reanudar" in f["error"]
+    assert f["estado"] == "parcial" and f["fallos"] == 1 and "items IT" in f["error"] and "Reintentar fallos" in f["error"]
     assert _cant(sf, RmlFallo, corrida_id=cid) == 1                                          # el lote rechazado queda anotado, no se pierde en silencio
     antes = _cant(sf, RmlPublicacion, corrida_id=cid)
     assert S.reanudar(sf, cid, lanzar_fn=lambda i: corre(i)) == cid                          # «Reanudar» reintenta la etapa fallida pidiendo solo lo que falta
@@ -769,7 +769,7 @@ def test_vinculos_si_ecom_falla_no_guarda_nada_por_las_dudas_y_reintentar_pide_s
         return None
 
     cid = _nueva(sf, pasos=("items", "vinculos"), cuentas=("IT",))
-    assert S.ejecutar(sf, cid, get_fn=sim, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA, vinculos_fn=ecom) == "error"     # etapa incompleta: «Reanudar» la repite
+    assert S.ejecutar(sf, cid, get_fn=sim, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA, vinculos_fn=ecom) == "parcial"   # etapa incompleta: datos parciales, no error crítico
     assert len(AlmacenDB(sf, cid).leer_jsonl("vinculos_IT.jsonl")) == 9
     assert _cant(sf, RmlFallo, corrida_id=cid, etapa="vinculos") == 3
     malos.clear()
@@ -778,3 +778,89 @@ def test_vinculos_si_ecom_falla_no_guarda_nada_por_las_dudas_y_reintentar_pide_s
     ext = _E(AlmacenDB(sf, cid), get_fn=sim, token_fn=lambda c: "x", hoy=HOY, log=NADA, vinculos_fn=lambda iid: (pedidas.append(iid), None)[1])
     ext.vinculos("IT")
     assert sorted(pedidas) == sorted(ids[:3])                                                      # solo las que faltaban
+
+
+# ── visitas: ML no acepta date_from anterior a 2 años ─────────────────────────────────────────────
+def _http400(texto):
+    import requests
+    r = requests.Response()
+    r.status_code = 400
+    r._content = ('{"message":"%s","error":"bad_request","status":400}' % texto).encode()
+    return requests.HTTPError("400", response=r)
+
+
+def test_fecha_minima_visitas_nunca_antes_de_dos_anios():
+    from datetime import date
+    from reestructura_ml.extraer import fecha_minima_visitas
+    assert fecha_minima_visitas(date(2026, 12, 9)) == date(2024, 12, 11)
+    assert fecha_minima_visitas(date(2028, 2, 29)) == date(2026, 3, 2)           # 29/02 → 28/02 + margen
+    assert (date(2026, 12, 9) - fecha_minima_visitas(date(2026, 12, 9))).days < 730
+
+
+def test_ultimo_tramo_se_acorta_y_no_falla(sf, sim):
+    from datetime import date
+    from reestructura_ml.extraer import fecha_minima_visitas
+    ids = _ids_it(sim)
+    pedidos = []
+
+    def get(url, params, headers):
+        if url.endswith("/items/visits"):
+            pedidos.append(params["date_from"])
+            if date.fromisoformat(params["date_from"]) < fecha_minima_visitas(HOY):
+                import requests
+                raise _http400("Invalid request Message: invalid time window, date_from must not be earlier than 2 years")
+        return sim(url, params, headers)
+    cid = _nueva(sf, pasos=("items", "visitas"), cuentas=("IT",))
+    assert S.ejecutar(sf, cid, get_fn=get, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA) == "completa"
+    assert min(pedidos) >= fecha_minima_visitas(HOY).isoformat() and _cant(sf, RmlFallo, corrida_id=cid) == 0
+    reg = AlmacenDB(sf, cid).leer_jsonl("visitas_IT.jsonl")
+    assert {r["tramo"] for r in reg} == set(range(8)) and PEND.calcular(AlmacenDB(sf, cid), ("IT",))["IT"]["visitas_parciales"] == []
+
+
+def test_si_ml_aun_rechaza_corre_un_dia_y_reintenta_sin_anotar_fallos(sf, sim):
+    from datetime import date, timedelta
+    from reestructura_ml.extraer import fecha_minima_visitas
+    limite = fecha_minima_visitas(HOY) + timedelta(days=2)               # ML es más estricta de lo previsto
+    pedidos = []
+
+    def get(url, params, headers):
+        if url.endswith("/items/visits"):
+            pedidos.append(params["date_from"])
+            if date.fromisoformat(params["date_from"]) < limite:
+                raise _http400("Invalid request Message: invalid time window, date_from must not be earlier than 2 years")
+        return sim(url, params, headers)
+    cid = _nueva(sf, pasos=("items", "visitas"), cuentas=("IT",))
+    assert S.ejecutar(sf, cid, get_fn=get, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA) == "completa"
+    assert _cant(sf, RmlFallo, corrida_id=cid) == 0 and min(date.fromisoformat(x) for x in pedidos[-12:]) >= limite
+
+
+def test_rechazo_de_ventana_persistente_queda_parcial_y_el_panel_lo_cuenta(sf, sim):
+    def get(url, params, headers):
+        if url.endswith("/items/visits") and params["date_from"] < "2025-01-01":
+            raise _http400("Invalid request Message: invalid time window, date_from must not be earlier than 2 years")
+        return sim(url, params, headers)
+    cid = _nueva(sf, pasos=("items", "visitas"), cuentas=("IT",))
+    S.ejecutar(sf, cid, get_fn=get, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA)
+    p = PEND.calcular(AlmacenDB(sf, cid), ("IT",))["IT"]
+    assert len(p["visitas_ventana_2_anios"]) == len(p["visitas_parciales"]) > 0
+    assert PEND.resumen({"IT": p})["IT"]["visitas_ventana_2_anios"] == len(p["visitas_parciales"])
+
+
+def test_reintentar_fallos_completa_visitas_parciales_y_baja_vinculos(sf, sim):
+    estado = {"ml_estricta": True}
+
+    def get(url, params, headers):
+        if url.endswith("/items/visits") and estado["ml_estricta"] and params["date_from"] < "2025-01-01":
+            raise _http400("Invalid request Message: invalid time window, date_from must not be earlier than 2 years")
+        return sim(url, params, headers)
+    cid = _nueva(sf, pasos=("items", "visitas"), cuentas=("IT",))
+    S.ejecutar(sf, cid, get_fn=get, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA)
+    r0 = PEND.resumen(PEND.calcular(AlmacenDB(sf, cid), ("IT",)))["IT"]
+    assert r0["visitas_parciales"] > 0 and r0["visitas_ventana_2_anios"] == r0["visitas_parciales"] and r0["sin_vinculo_ecom"] > 0
+    assert S.estado(sf, cid)["corrida"]["estado"] == "parcial"                       # terminó, con datos parciales: no es «error»
+    estado["ml_estricta"] = False                                                      # ML acepta la ventana (o el código ya la acorta)
+    vinc = []
+    S.reintentar_fallos(sf, cid, lanzar_fn=lambda i: S.ejecutar(sf, i, get_fn=get, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA,
+                                                              vinculos_fn=lambda iid: (vinc.append(iid), None)[1]))
+    r1 = PEND.resumen(PEND.calcular(AlmacenDB(sf, cid), ("IT",)))["IT"]
+    assert r1["visitas_parciales"] == 0 and r1["visitas_ventana_2_anios"] == 0 and vinc            # visitas completas y después bajó la etapa de vínculos

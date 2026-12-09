@@ -2976,21 +2976,22 @@ async function rmlRefrescar(){
   const pg=qs('page-reestructura-ml');if(!pg||!pg.classList.contains('active'))return;
   try{
     const c=(await rmlLlamar('/estado')).corrida;RML.corrida=c;RML.fallos=0;RML.n401=0;
-    const ES={en_curso:'En curso',completa:'Completa',error:'Error',cancelada:'Cancelada'};
+    const ES={en_curso:'En curso',completa:'Completa',parcial:'Completa con datos parciales',error:'Error crítico (la extracción se cortó)',cancelada:'Cancelada'};
     if(!c){qs('rml-estado').textContent='Todavía no se hizo ninguna extracción.';qs('rml-barra').style.width='0';qs('rml-detalle').textContent='';qs('rml-fallos').textContent='';}
     else{
       const pub=Object.entries(c.publicaciones||{}).map(([k,v])=>k+': '+v.toLocaleString('es-AR')).join(' · ');
       qs('rml-estado').innerHTML='<b>'+ES[c.estado]+'</b>'+(c.estado==='en_curso'&&c.etapa?' — '+acEsc(c.etapa)+(c.cuenta_actual?' ('+acEsc(c.cuenta_actual)+')':''):'')+' · iniciada por '+acEsc(c.iniciado_por||'?')+' · corte '+acEsc(c.hoy);
-      const pct=c.estado==='completa'?100:(c.total?Math.round(100*c.hecho/c.total):0);qs('rml-barra').style.width=pct+'%';
+      const pct=(c.estado==='completa'||c.estado==='parcial')?100:(c.total?Math.round(100*c.hecho/c.total):0);qs('rml-barra').style.width=pct+'%';
       qs('rml-detalle').textContent=(c.total?c.hecho.toLocaleString('es-AR')+' de '+c.total.toLocaleString('es-AR')+(c.detalle?' · '+c.detalle:''):c.detalle||'')+(pub?(c.total||c.detalle?' · ':'')+'Publicaciones bajadas → '+pub:'')+(c.visitas_pedidos_por_publicacion?' · Visitas: '+c.visitas_pedidos_por_publicacion+' pedido(s) por publicación'+(Object.keys(c.publicaciones||{}).length?' (≈ '+(Object.values(c.publicaciones).reduce((x,y)=>x+y,0)*c.visitas_pedidos_por_publicacion).toLocaleString('es-AR')+' en total)':''):'')+(c.estado==='en_curso'&&c.latido_hace_seg!=null&&c.latido_hace_seg>120?' · ⚠ sin latido hace '+c.latido_hace_seg+' s (se retoma sola; si no, «Reanudar»)':'');
       qs('rml-fallos').innerHTML=c.fallos?'⚠ '+c.fallos+' pedido(s) que ML rechazó o no respondió (los datos pueden estar incompletos). Por tipo: '+(c.fallos_resumen||[]).slice(0,6).map(f=>'<b>'+acEsc(f.etapa+(f.cuenta?' '+f.cuenta:''))+'</b> · HTTP '+(f.http_status==null?'sin respuesta':f.http_status)+' · '+f.cantidad+' × ('+acEsc(f.parametros||f.error)+')'+(f.ejemplo?' — ML dijo: «'+acEsc(f.ejemplo.slice(0,110))+'»':'')).join('<br>')+'.':'';
       if((c.rechazos||[]).length)qs('rml-fallos').innerHTML+='<br>Publicaciones que ML rechaza de forma definitiva al bajarlas: '+c.rechazos.map(r=>acEsc(r.cuenta)+' · '+acEsc(r.estado)+' · HTTP '+r.http_status+' · '+r.cantidad+(r.motivo?' ('+acEsc(r.motivo)+')':'')).join('; ')+'.';
-      if(c.estado==='error')qs('rml-fallos').innerHTML+=' <b>'+acEsc(c.error)+'</b>';
+      if(c.estado==='error'||c.estado==='parcial'){const pe=c.pendientes||{},it=Object.entries(pe).map(([k,d])=>acEsc(k)+': '+(d.con_datos||0).toLocaleString('es-AR')+' de '+(d.ids||0).toLocaleString('es-AR')+(d.sin_datos_pendientes?'':' (completos)')).join(' · ');
+        qs('rml-fallos').innerHTML+=' <b>'+acEsc(c.error)+'</b>'+(it?'<br>Datos de ítem → '+it+'. El estado distingue: «Error crítico» = se cortó una etapa; «Completa con datos parciales» = terminó pero ML no respondió algunos pedidos. En los dos casos «Reintentar fallos» pide solo lo que falta.':'');}
     }
     rmlPendientes(c);
     const adm=rmlEsAdmin(),run=c&&c.estado==='en_curso';
     qs('rml-reintentar').disabled=!!run||!c;{const ba=qs('rml-analizar');if(ba){ba.disabled=!!run||!c;ba.style.display=adm?'':'none';}}
-    qs('rml-acciones').style.display=adm?'flex':'none';{const av=qs('rml-aviso');if(av)av.textContent=adm?'':'Iniciar o reanudar la extracción es solo del administrador: ingresá con el usuario admin.';}qs('rml-iniciar').disabled=!!run;qs('rml-reanudar').disabled=!(c&&(c.estado==='error'||run));
+    qs('rml-acciones').style.display=adm?'flex':'none';{const av=qs('rml-aviso');if(av)av.textContent=adm?'':'Iniciar o reanudar la extracción es solo del administrador: ingresá con el usuario admin.';}qs('rml-iniciar').disabled=!!run;qs('rml-reanudar').disabled=!(c&&(c.estado==='error'||c.estado==='parcial'||run));
   }catch(e){
     qs('rml-estado').textContent='No se pudo leer el estado: '+e.message;RML.fallos++;
     if(e.status===401&&++RML.n401>1){clearTimeout(RML.timer);return;}   // 401 repetido: no insiste (hay que ingresar de nuevo y reabrir la pantalla)
@@ -3015,7 +3016,7 @@ function rmlPendientes(c){
   const el=qs('rml-pendientes');if(!el)return;
   if(!c||!c.pendientes){el.innerHTML=c&&c.fallos_estado&&c.fallos_estado.error?'No se pudo calcular qué quedó sin datos: '+acEsc(c.fallos_estado.error):'';return;}
   const n=x=>(x||0).toLocaleString('es-AR');
-  const filas=Object.entries(c.pendientes).map(([k,d])=>'<tr><td><b>'+acEsc(k)+'</b></td><td>'+n(d.ids)+'</td><td>'+n(d.con_datos)+'</td><td>'+n(d.sin_datos_pendientes)+'</td><td>'+n(d.sin_datos_rechazadas)+'</td><td>'+n(d.sin_vinculo_ecom)+'</td><td>'+n(d.sin_visitas)+(d.visitas_parciales?' (+'+n(d.visitas_parciales)+' parciales)':'')+'</td><td>'+n(d.ventanas_faltantes)+'</td></tr>').join('');
+  const filas=Object.entries(c.pendientes).map(([k,d])=>'<tr><td><b>'+acEsc(k)+'</b></td><td>'+n(d.ids)+'</td><td>'+n(d.con_datos)+'</td><td>'+n(d.sin_datos_pendientes)+'</td><td>'+n(d.sin_datos_rechazadas)+'</td><td>'+n(d.sin_vinculo_ecom)+'</td><td>'+n(d.sin_visitas)+(d.visitas_parciales?' (+'+n(d.visitas_parciales)+' parciales'+(d.visitas_ventana_2_anios?'; <span title="ML rechazó el pedido: date_from no puede ser anterior a 2 años. El último tramo ahora se acorta: «Reintentar fallos» lo completa">'+n(d.visitas_ventana_2_anios)+' por el límite de 2 años de ML</span>':'')+')':'')+'</td><td>'+n(d.ventanas_faltantes)+'</td></tr>').join('');
   const fe=c.fallos_estado||{};
   const ant=(c.fallos_corridas_anteriores||[]).map(x=>acEsc(x.corrida)+': '+n(x.fallos)).join(' · ');
   el.innerHTML='<b>Qué quedó sin datos (esta corrida)</b><table class="tbl" style="margin:6px 0"><thead><tr><th>Cuenta</th><th>Publicaciones</th><th>Con datos de ítem</th><th>Sin datos (pendientes)</th><th>Sin datos (ML las rechaza)</th><th>Sin consultar a Ecom (vinculación)</th><th>Sin visitas</th><th>Ventanas de ventas sin bajar</th></tr></thead><tbody>'+filas+'</tbody></table>'

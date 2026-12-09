@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from datetime import date
 
-from .extraer import BORDES_VISITAS, ESTADOS_DEFECTO, ventanas_esperadas
+from .extraer import BORDES_VISITAS, ESTADOS_DEFECTO, es_error_ventana_2_anios, ventanas_esperadas
 
 CUENTAS = ("IT", "MT")
 N_TRAMOS = len(BORDES_VISITAS) - 1
@@ -37,6 +37,19 @@ def ventanas_hechas(alm, cuenta: str) -> set[tuple[str, str]]:
     return {(r["desde"], r["hasta"]) for r in alm.leer_jsonl(f"ventas_{cuenta}.jsonl")}
 
 
+def _visitas_por_ventana_2_anios(alm, cuenta: str, parciales: list[str]) -> list[str]:
+    """Publicaciones con visitas parciales cuyo faltante se debe al rechazo de ML «date_from must not be earlier than 2 years» (se anotó un fallo 400 con ese motivo)."""
+    if not parciales:
+        return []
+    afectadas = set()
+    for f in alm.leer_jsonl("fallos.jsonl"):
+        if f.get("etapa") == "visitas" and (f.get("cuenta") or "") == cuenta and es_error_ventana_2_anios(f.get("http_status"), f.get("cuerpo") or ""):
+            m = re.match(r"tramo \d+, (\S+)", str(f.get("detalle") or ""))
+            if m:
+                afectadas.add(m.group(1))
+    return [i for i in parciales if i in afectadas]
+
+
 def calcular(alm, cuentas=CUENTAS) -> dict:
     """-> {cuenta: {ids, con_datos, sin_datos[...], rechazadas{id:{http,motivo,estado}}, sin_visitas[...], visitas_parciales[...], ventanas_faltantes[(desde,hasta)], estados_sin_ids[...]}}.
     Las listas son para trabajar; `resumen()` deja solo los conteos."""
@@ -52,7 +65,8 @@ def calcular(alm, cuentas=CUENTAS) -> dict:
         vinc = {r["id"] for r in alm.leer_jsonl(f"vinculos_{c}.jsonl")}
         hechas = ventanas_hechas(alm, c)
         falta_v = [(a.isoformat(), b.isoformat()) for a, b in ventanas_esperadas(hoy) if (a.isoformat(), b.isoformat()) not in hechas] if hoy else []
-        out[c] = {"ids": len(ids), "con_datos": len(con), "sin_datos": [i for i in ids if i not in con and i not in rech], "rechazadas": rech,
+        parciales = [i for i in con if vis.get(i) and len(vis[i]) < N_TRAMOS]
+        out[c] = {"visitas_ventana_2_anios": _visitas_por_ventana_2_anios(alm, c, parciales), "ids": len(ids), "con_datos": len(con), "sin_datos": [i for i in ids if i not in con and i not in rech], "rechazadas": rech,
                   "sin_vinculo": [i for i in con if i not in vinc], "sin_visitas": [i for i in con if not vis.get(i)], "visitas_parciales": [i for i in con if vis.get(i) and len(vis[i]) < N_TRAMOS],
                   "ventanas_faltantes": falta_v, "estados_sin_ids": [e for e in ESTADOS_DEFECTO if e not in guardado] if guardado or ids else list(ESTADOS_DEFECTO)}
     return out
@@ -61,8 +75,24 @@ def calcular(alm, cuentas=CUENTAS) -> dict:
 def resumen(p: dict) -> dict:
     """Solo conteos, para el panel."""
     return {c: {"ids": d["ids"], "con_datos": d["con_datos"], "sin_datos_pendientes": len(d["sin_datos"]), "sin_datos_rechazadas": len(d["rechazadas"]),
-                "sin_vinculo_ecom": len(d["sin_vinculo"]), "sin_visitas": len(d["sin_visitas"]), "visitas_parciales": len(d["visitas_parciales"]), "ventanas_faltantes": len(d["ventanas_faltantes"]),
+                "sin_vinculo_ecom": len(d["sin_vinculo"]), "sin_visitas": len(d["sin_visitas"]), "visitas_parciales": len(d["visitas_parciales"]), "visitas_ventana_2_anios": len(d["visitas_ventana_2_anios"]), "ventanas_faltantes": len(d["ventanas_faltantes"]),
                 "estados_sin_ids": d["estados_sin_ids"]} for c, d in p.items()}
+
+
+def faltantes(p: dict, pasos) -> list[str]:
+    """Lo que sigue sin datos en las etapas que SÍ se corrieron (`pasos`), en palabras: sirve para decidir «completa» vs «completa con datos parciales». Las publicaciones que ML rechaza
+    de forma definitiva no cuentan (no hay nada más que pedir)."""
+    out = []
+    for c, d in p.items():
+        if "items" in pasos and (d["sin_datos"] or d["estados_sin_ids"]):
+            out.append(f"items {c}: {len(d['sin_datos'])} sin datos")
+        if "ventas" in pasos and d["ventanas_faltantes"]:
+            out.append(f"ventas {c}: {len(d['ventanas_faltantes'])} ventanas sin bajar")
+        if "visitas" in pasos and (d["sin_visitas"] or d["visitas_parciales"]):
+            out.append(f"visitas {c}: {len(d['sin_visitas'])} sin visitas, {len(d['visitas_parciales'])} parciales")
+        if "vinculos" in pasos and d["sin_vinculo"]:
+            out.append(f"vínculos {c}: {len(d['sin_vinculo'])} sin consultar a Ecom")
+    return out
 
 
 def hay_pendientes(p: dict) -> bool:

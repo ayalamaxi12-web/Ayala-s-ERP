@@ -25,6 +25,25 @@ ESTADOS_DEFECTO = ("active", "paused", "under_review", "inactive")
 # Límites de los períodos (en días hacia atrás desde `hoy`): 0-90, 0-365, 365-455 (mismo período del año anterior), 365-730 (12-24 meses previos).
 BORDES_VISITAS = (0, 90, 182, 274, 365, 455, 547, 638, 730)
 DIAS_HISTORIA = 730
+# `/items/visits` rechaza `date_from` anterior a 2 años (HTTP 400 «invalid time window, date_from must not be earlier than 2 years», visto en producción en el tramo 8 de IT, que pedía
+# «hoy − 729 días»). `date_from` nunca es anterior a «hoy − 2 años + MARGEN_DIAS_VISITAS»; el último tramo se ACORTA en vez de fallar. Si ML todavía lo rechaza, se corre un día más y se repite.
+ANIOS_MAX_VISITAS = 2
+MARGEN_DIAS_VISITAS = 2
+REINTENTOS_VENTANA = 4
+_RE_VENTANA_2_ANIOS = re.compile(r"time window|earlier than 2 years", re.I)
+
+
+def fecha_minima_visitas(hoy: date) -> date:
+    """La fecha más antigua que se le pide a `/items/visits`: hoy − 2 años (29/02 → 28/02) más el margen."""
+    try:
+        base = hoy.replace(year=hoy.year - ANIOS_MAX_VISITAS)
+    except ValueError:
+        base = hoy.replace(year=hoy.year - ANIOS_MAX_VISITAS, day=28)
+    return base + timedelta(days=MARGEN_DIAS_VISITAS)
+
+
+def es_error_ventana_2_anios(status, cuerpo: str) -> bool:
+    return status == 400 and bool(_RE_VENTANA_2_ANIOS.search(cuerpo or ""))
 VENTANA_ORDENES_DIAS = 7
 LIMITE_ORDENES_VENTANA = 4000   # si una ventana trae más órdenes que esto se parte a la mitad (ML limita el offset)
 # `GET /items?ids=` va SIN `attributes`: con ese parámetro ML responde 403 «ResourceDeprecated» (confirmado con «Probar conexión»). Sin él devuelve el cuerpo completo y `_reducir_item` se queda con lo que usa el análisis.
@@ -173,7 +192,7 @@ class Extractor:
     def _headers(self, cuenta: str) -> dict:
         return {"Authorization": f"Bearer {self._token(cuenta)}"}
 
-    def _pedir(self, etapa: str, cuenta: str, detalle: str, url: str, params: dict, headers: dict | None = None, parametros: str = "", corte: bool = True):
+    def _pedir(self, etapa: str, cuenta: str, detalle: str, url: str, params: dict, headers: dict | None = None, parametros: str = "", corte: bool = True, anotar: bool = True):
         """GET tolerante. Devuelve `(datos, None)` si ML respondió bien, o `(None, info)` con `info = {status, cuerpo, transitorio}` si no.
         Todo fallo queda en `fallos.jsonl` / `rml_fallo` con el código HTTP, el cuerpo de ML (sin tokens) y los parámetros del pedido. Si `corte`, `LIMITE_SEGUIDOS` fallos
         seguidos de la etapa sin ningún pedido bueno levantan `EtapaCortada`."""
@@ -182,6 +201,8 @@ class Extractor:
         except (MLSinAcceso, MLCuotaAgotada, requests.RequestException) as e:
             status, cuerpo, trans = describir(e)
             cuerpo = limpiar(cuerpo)
+            if not anotar:      # el llamador decide si lo anota (p. ej. visitas reintenta antes con otra ventana): devuelve el detalle del rechazo
+                return None, {"status": status, "cuerpo": cuerpo, "transitorio": trans, "error": type(e).__name__}
             self.fallos += 1
             if trans:
                 self.pendiente += 1
@@ -192,10 +213,23 @@ class Extractor:
                 if self._seguidos[etapa] >= LIMITE_SEGUIDOS:
                     raise EtapaCortada(f"{etapa} {cuenta}: ML rechazó {LIMITE_SEGUIDOS} pedidos seguidos sin aceptar ninguno (último: HTTP {status} {motivo(cuerpo) or 'sin cuerpo'}; pedido: {parametros or detalle}). "
                                        "Es algo sistemático: usá «Probar conexión» para ver qué responde ML antes de reanudar.") from e
-            return None, {"status": status, "cuerpo": cuerpo, "transitorio": trans}
+            return None, {"status": status, "cuerpo": cuerpo, "transitorio": trans, "error": type(e).__name__}
         if corte:
             self._seguidos[etapa] = 0
         return d, None
+
+    def _anotar_rechazo(self, etapa: str, cuenta: str, detalle: str, info: dict, parametros: str = "") -> None:
+        """Anota un rechazo que se pidió con `anotar=False` (mismo registro y mismo corte por rechazos seguidos que `_pedir`)."""
+        self.fallos += 1
+        if info.get("transitorio"):
+            self.pendiente += 1
+        self.alm.anexar("fallos.jsonl", {"etapa": etapa, "cuenta": cuenta, "detalle": detalle, "error": info.get("error", "HTTPError"), "http_status": info.get("status"),
+                                          "cuerpo": info.get("cuerpo", ""), "parametros": parametros})
+        self.log(f"  ! {etapa} {cuenta}: {info.get('error', 'HTTPError')} HTTP {info.get('status')} en {detalle} (anotado en fallos)")
+        self._seguidos[etapa] = self._seguidos.get(etapa, 0) + 1
+        if self._seguidos[etapa] >= LIMITE_SEGUIDOS:
+            raise EtapaCortada(f"{etapa} {cuenta}: ML rechazó {LIMITE_SEGUIDOS} pedidos seguidos sin aceptar ninguno (último: HTTP {info.get('status')} {motivo(info.get('cuerpo', '')) or 'sin cuerpo'}; "
+                               f"pedido: {parametros or detalle}). Es algo sistemático: usá «Probar conexión» para ver qué responde ML antes de reanudar.")
 
     def _intentar(self, etapa: str, cuenta: str, detalle: str, url: str, params: dict, headers: dict | None = None, parametros: str = ""):
         """GET tolerante: devuelve None (y anota el fallo con código y cuerpo) si ML rechaza o no responde tras los reintentos."""
@@ -357,21 +391,35 @@ class Extractor:
         nada si se corta. Una respuesta que no se reconoce o un rechazo se anota con código y cuerpo; nunca se guarda un 0 por las dudas."""
         ids = [r["id"] for r in self.alm.leer_jsonl(f"items_{cuenta}.jsonl")]
         hechos = {(r["tramo"], i) for r in self.alm.leer_jsonl(f"visitas_{cuenta}.jsonl") for i in r["visitas"]}
+        minimo = fecha_minima_visitas(self.hoy)      # ML no acepta date_from anterior a 2 años: el último tramo se acorta
         for t in range(len(BORDES_VISITAS) - 1):
             a, b = BORDES_VISITAS[t], BORDES_VISITAS[t + 1]
             # El tramo t cubre los días «hace a» .. «hace b-1» (b-a días): el 0 es hoy. Mismo criterio que `analizar` para ventas.
             desde = self.hoy - timedelta(days=b - 1)
             hasta = self.hoy - timedelta(days=a)
+            if hasta < minimo:      # tramo entero fuera de lo que ML deja pedir: no hay nada que pedir
+                self.log(f"{cuenta}: visitas tramo {t} ({desde}..{hasta}) queda fuera del límite de {ANIOS_MAX_VISITAS} años (desde {minimo}): se omite")
+                continue
             pend = [i for i in ids if (t, i) not in hechos]
-            self.log(f"{cuenta}: visitas tramo {t} ({desde}..{hasta}), {len(pend)} publicaciones")
+            if desde < minimo:
+                self.log(f"{cuenta}: visitas tramo {t} acortado: date_from {desde} → {minimo} (límite de {ANIOS_MAX_VISITAS} años de ML)")
+            self.log(f"{cuenta}: visitas tramo {t} ({max(desde, minimo)}..{hasta}), {len(pend)} publicaciones")
             for k, grupo in enumerate(_lotes(pend, 50)):
                 self.progreso("visitas", cuenta, k * 50, len(pend), f"tramo {t + 1} de {len(BORDES_VISITAS) - 1}")
                 bajadas: dict[str, int] = {}
                 for iid in grupo:
-                    d, info = self._pedir("visitas", cuenta, f"tramo {t}, {iid}", f"{API}/items/visits", {"ids": iid, "date_from": desde.isoformat(), "date_to": hasta.isoformat()},
-                                          parametros="un ítem por pedido")
+                    for _ in range(REINTENTOS_VENTANA):
+                        d, info = self._pedir("visitas", cuenta, f"tramo {t}, {iid}", f"{API}/items/visits",
+                                              {"ids": iid, "date_from": max(desde, minimo).isoformat(), "date_to": hasta.isoformat()}, parametros="un ítem por pedido", anotar=False)
+                        if info is not None and es_error_ventana_2_anios(info.get("status"), info.get("cuerpo")) and minimo < hasta:
+                            minimo += timedelta(days=1)       # ML cuenta los 2 años distinto de lo previsto: se corre un día y se repite (el ajuste vale para el resto de la etapa)
+                            self.log(f"  ! visitas {cuenta}: ML rechazó la ventana de 2 años; date_from mínimo → {minimo}")
+                            continue
+                        break
                     if info is not None:
+                        self._anotar_rechazo("visitas", cuenta, f"tramo {t}, {iid}", info, "un ítem por pedido")
                         continue
+                    self._seguidos["visitas"] = 0
                     v = self._parsear_visitas(d)
                     if iid not in v:
                         self.fallos += 1
@@ -383,7 +431,7 @@ class Extractor:
                         continue
                     bajadas[iid] = v[iid]
                 if bajadas:
-                    self.alm.anexar(f"visitas_{cuenta}.jsonl", {"tramo": t, "visitas": bajadas})
+                    self.alm.anexar(f"visitas_{cuenta}.jsonl", {"tramo": t, "visitas": bajadas, "desde": max(desde, minimo).isoformat()})
         return len(self.alm.leer_jsonl(f"visitas_{cuenta}.jsonl"))
 
     # ── 3b. vinculación con Ecom (MLA → SKU y cantidad del pack) ──────────────────────────────────────────
