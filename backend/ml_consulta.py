@@ -65,11 +65,15 @@ def _un_solo_sku(skus: str | None) -> str | None:
     return toks[0] if toks and len(set(toks)) == 1 and len(toks) == 1 else None
 
 
-def tabla_envio_real(filas: list[dict], hoy: date, dias: int, minimo: int = MINIMO_ORDENES) -> dict:
-    """`filas`: dicts con `skus_vendidos, unidades, costo_envio, es_full, canal_de_venta, fecha`. Devuelve
+def tabla_envio_real(filas: list[dict], hoy: date, dias: int, minimo: int = MINIMO_ORDENES, factores: dict | None = None) -> dict:
+    """`filas`: dicts con `skus_vendidos, unidades, costo_envio, es_full, canal_de_venta, fecha` (y `item_ml` si hay `factores`).
+    `factores` (opcional): {item_ml: unidades base por unidad vendida de esa publicación (pack = su cantidad), None si no se pudo resolver}. Con `factores`, el tramo
+    se mide en UNIDADES BASE (unidades × factor) y las órdenes cuya publicación no tiene vínculo se descartan (`sin_vinculo`). Devuelve
     {"ventana_dias", "descartadas": {motivo: n}, "tramos": [{sku, tramo, n_ordenes, n_usadas, outliers, sin_cargo, mediana, p25, p75, min, max, suficiente}]}."""
     desde = hoy - timedelta(days=dias)
     desc = {"fuera_de_ventana": 0, "no_ml": 0, "full_o_sin_dato": 0, "varios_sku": 0, "sin_unidades": 0}
+    if factores is not None:
+        desc["sin_vinculo"] = 0
     grupos: dict[tuple[str, str], list[float]] = {}
     sin_cargo: dict[tuple[str, str], int] = {}
     for f in filas:
@@ -88,6 +92,12 @@ def tabla_envio_real(filas: list[dict], hoy: date, dias: int, minimo: int = MINI
             desc["varios_sku"] += 1
             continue
         u = int(f.get("unidades") or 0)
+        if factores is not None and u >= 1:
+            fac = factores.get(f.get("item_ml"))
+            if not fac:
+                desc["sin_vinculo"] += 1
+                continue
+            u *= int(fac)
         t = tramo_de(u) if u >= 1 else None
         if not t:
             desc["sin_unidades"] += 1
@@ -113,9 +123,9 @@ def tabla_envio_real(filas: list[dict], hoy: date, dias: int, minimo: int = MINI
     return {"ventana_dias": dias, "minimo_ordenes": minimo, "descartadas": desc, "tramos": out}
 
 
-def comparar_ventanas(filas: list[dict], hoy: date, ventanas: tuple[int, int] = (90, 180)) -> list[dict]:
+def comparar_ventanas(filas: list[dict], hoy: date, ventanas: tuple[int, int] = (90, 180), factores: dict | None = None) -> list[dict]:
     """Mediana por (sku, tramo) en las dos ventanas y su diferencia relativa (solo donde ambas tienen muestra suficiente)."""
-    a, b = (tabla_envio_real(filas, hoy, d) for d in ventanas)
+    a, b = (tabla_envio_real(filas, hoy, d, factores=factores) for d in ventanas)
     idx_b = {(r["sku"], r["tramo"]): r for r in b["tramos"]}
     res = []
     for r in a["tramos"]:
@@ -128,6 +138,41 @@ def comparar_ventanas(filas: list[dict], hoy: date, ventanas: tuple[int, int] = 
     return res
 
 
+# ── Factor de pack (vínculo de Ecom) ──────────────────────────────────────────
+
+_FACTOR_CACHE: dict[str, int | None] = {}      # item_ml -> unidades base por unidad vendida (None = sin vínculo resoluble); vive mientras corra el proceso
+
+
+def factor_de_vinculo(fp, sku: str | None = None) -> int | None:
+    """Unidades base por unidad vendida según la vinculación de Ecom (`FactorPack`): una sola cantidad posible → esa; si Ecom no vincula o hay varias
+    cantidades distintas (variantes con cantidades diferentes y no se sabe cuál) → None (no se adivina)."""
+    if fp is None:
+        return None
+    qs = {int(q) for q in (getattr(fp, "item_sku", None) or {}).values() if q}
+    if not qs and getattr(fp, "variantes", None):
+        qs = {int(v["qty"]) for v in fp.variantes if v.get("qty") and (not sku or str(v.get("sku") or "").strip().lower() == sku)}
+    return qs.pop() if len(qs) == 1 else None
+
+
+def resolver_factores(item_ids: list[str], factor_fn, maximo: int = 120, cache: dict | None = None) -> dict:
+    """Resuelve el factor de cada publicación con `factor_fn(item_id)` (una consulta a Ecom por publicación, solo lectura), con tope por llamada:
+    lo resuelto queda en caché y una nueva llamada sigue donde quedó. Devuelve {"factores", "pendientes", "error"}."""
+    cache = _FACTOR_CACHE if cache is None else cache
+    hechos, error = 0, None
+    for iid in item_ids:
+        if iid in cache:
+            continue
+        if hechos >= maximo:
+            break
+        try:
+            cache[iid] = factor_fn(iid)
+        except Exception as ex:                           # noqa: BLE001 — se informa el tipo, nunca secretos
+            error = type(ex).__name__
+            break
+        hechos += 1
+    return {"factores": {i: cache[i] for i in item_ids if i in cache}, "pendientes": sum(1 for i in item_ids if i not in cache), "error": error}
+
+
 # ── Lectura de una publicación ────────────────────────────────────────────────
 
 def _precio_publico(p: dict) -> dict:
@@ -135,6 +180,45 @@ def _precio_publico(p: dict) -> dict:
     return {"id": p.get("id"), "tipo": p.get("type"), "monto": p.get("amount"), "regular": p.get("regular_amount"), "moneda": p.get("currency_id"),
             "min_unidades": c.get("min_purchase_unit"), "max_unidades": c.get("max_purchase_unit"), "contexto": c.get("context_restrictions"),
             "desde": c.get("start_time"), "hasta": c.get("end_time"), "mayorista": bool(c.get("min_purchase_unit"))}
+
+
+CONFIRMADO, SUPUESTO = "CONFIRMADO", "SUPUESTO"
+
+
+def rotular_publicacion(res: dict, cuenta: str) -> list[dict]:
+    """Lista plana {dato, valor, estado, fuente} para la pantalla. CONFIRMADO = lo devolvió ML en ESTA consulta (respuesta real de la API);
+    SUPUESTO = no hay dato de la API: es una regla que se asume y hay que confirmar con una orden o publicación real."""
+    from ml_full import SELLERS
+    D = []
+    def c(dato, valor, fuente): D.append({"dato": dato, "valor": valor, "estado": CONFIRMADO, "fuente": fuente})
+    def sp(dato, valor, fuente): D.append({"dato": dato, "valor": valor, "estado": SUPUESTO, "fuente": fuente})
+    c("Cuenta que la leyó", cuenta, "ML dejó leerla con el token de esa cuenta")
+    c("Es nuestra", "sí" if str(res.get("vendedor")) == str(SELLERS.get(cuenta)) else "no coincide el vendedor", "seller_id de GET /items/{id} contra la cuenta")
+    c("Título", res.get("titulo"), "GET /items/{id}")
+    c("Precio publicado (1 unidad)", res.get("precio"), "GET /items/{id}")
+    c("Tipo de publicación", res.get("tipo_publicacion"), "GET /items/{id}")
+    c("Stock publicado", res.get("stock"), "GET /items/{id}")
+    e = res.get("envio") or {}
+    c("Tipo de envío", f"gratis: {e.get('gratis')} · logística: {e.get('logistica')} · modo: {e.get('modo')}", "GET /items/{id} → shipping")
+    if "precios_error" in res:
+        sp("Escalas de precio", f"no se pudieron leer ({res['precios_error']})", "GET /items/{id}/prices")
+    else:
+        may = [p for p in res.get("precios") or [] if p.get("mayorista")]
+        c("Escalas de precio (mayorista)", [{"desde_unidades": p["min_unidades"], "precio": p["monto"]} for p in may] or "ninguna: ML no devolvió precios por cantidad",
+          "GET /items/{id}/prices con show-all-prices (respuesta real)")
+        base = next((p["monto"] for p in res.get("precios") or [] if not p.get("mayorista") and p.get("monto")), res.get("precio"))
+        for p in may:
+            if base:
+                c(f"Descuento de la escala ≥{p['min_unidades']} u.", f"{(1 - p['monto'] / base) * 100:.1f}% contra el precio de 1 unidad", "calculado con los precios devueltos por ML")
+    if "cotizacion_error" in res:
+        sp("Cotización de envío", f"ML no la devolvió ({res['cotizacion_error']})", "GET /items/{id}/shipping_options")
+    else:
+        c("Cotización de envío (1 unidad, CP de prueba)", res.get("cotizacion_envio") or "sin opciones", "GET /items/{id}/shipping_options (respuesta real)")
+    sp("Costo de envío con más de 1 unidad", "la API cotiza 1 unidad: cuánto cuesta enviar N unidades no está confirmado", "se mide con órdenes reales (tabla de envío real)")
+    sp("Quién puede comprar a precio mayorista", "se asume solo empresas con factura A", "sin dato de la API en esta consulta")
+    sp("Quién financia el descuento por escala", "se asume que lo absorbe el vendedor", "sin dato de la API en esta consulta")
+    sp("Comisión de ML sobre precio mayorista", "se asume el mismo % sobre el precio efectivamente pagado", "confirmar con una orden mayorista real")
+    return D
 
 
 def leer_publicacion(ml, mla: str, cuenta: str | None = None, zip_code: str = "1425") -> dict:
@@ -166,6 +250,7 @@ def leer_publicacion(ml, mla: str, cuenta: str | None = None, zip_code: str = "1
             res["cotizacion_nota"] = "SUPUESTO sin verificar: ML cotiza para 1 unidad hacia el CP indicado; no recibe cantidad."
         except Exception as ex:                                   # noqa: BLE001
             res["cotizacion_error"] = type(ex).__name__
+        res["datos"] = rotular_publicacion(res, c)
         return res
     raise LookupError(f"ML no dejó leer {mla} con ninguna cuenta propia ({errores or 'sin respuesta'}).")
 
@@ -202,21 +287,85 @@ async def publicacion(request: Request, mla: str, cuenta: str | None = None, cp:
         raise HTTPException(status_code=404, detail=str(ex))
 
 
-@router.get("/envio-real")
-async def envio_real(request: Request, sku: str | None = None, minimo: int = MINIMO_ORDENES):
-    """Tabla en las dos ventanas (90 y 180 días) + diferencia. Con `sku` filtra a ese SKU."""
-    _admin(request)
+def _filas_ventas(sku: str | None):
     from rentabilidad import db as _db
     from rentabilidad.models import VentaEcom
+    hoy = date.today()
+    with _db.sesion() as s:
+        q = s.query(VentaEcom.skus_vendidos, VentaEcom.unidades, VentaEcom.costo_envio, VentaEcom.es_full, VentaEcom.canal_de_venta,
+                    VentaEcom.fecha_creacion_venta, VentaEcom.item_ml).filter(VentaEcom.fecha_creacion_venta >= hoy - timedelta(days=180), VentaEcom.excluido.is_(False))
+        if sku:
+            q = q.filter(VentaEcom.skus_vendidos.ilike(sku.strip()))
+        return hoy, [{"skus_vendidos": r[0], "unidades": r[1], "costo_envio": r[2], "es_full": r[3], "canal_de_venta": r[4], "fecha": r[5], "item_ml": r[6]} for r in q.all()]
 
-    def _leer():
-        hoy = date.today()
-        with _db.sesion() as s:
-            q = s.query(VentaEcom.skus_vendidos, VentaEcom.unidades, VentaEcom.costo_envio, VentaEcom.es_full, VentaEcom.canal_de_venta,
-                        VentaEcom.fecha_creacion_venta).filter(VentaEcom.fecha_creacion_venta >= hoy - timedelta(days=180), VentaEcom.excluido.is_(False))
-            if sku:
-                q = q.filter(VentaEcom.skus_vendidos.ilike(sku.strip()))
-            filas = [{"skus_vendidos": r[0], "unidades": r[1], "costo_envio": r[2], "es_full": r[3], "canal_de_venta": r[4], "fecha": r[5]} for r in q.all()]
-        return {"ventana_90": tabla_envio_real(filas, hoy, 90, minimo), "ventana_180": tabla_envio_real(filas, hoy, 180, minimo),
-                "comparacion": comparar_ventanas(filas, hoy), "ordenes_leidas": len(filas)}
-    return await run_in_threadpool(_leer)
+
+def correr_envio_real(sku: str | None, minimo: int, packs: bool, maximo_consultas: int, factor_fn=None, filas_fn=_filas_ventas) -> dict:
+    hoy, filas = filas_fn(sku)
+    out = {"ordenes_leidas": len(filas), "unidad": "base" if packs else "orden", "minimo_ordenes": minimo}
+    factores = None
+    if packs:
+        from collections import Counter
+        cand = Counter(f["item_ml"] for f in filas if f.get("item_ml") and _es_ml(f.get("canal_de_venta")) and f.get("es_full") is False and _un_solo_sku(f.get("skus_vendidos")))
+        ids = [i for i, _ in cand.most_common()]
+        if factor_fn is None:
+            def factor_fn(iid):
+                from ml_full import EcomFullAdapter
+                from rentabilidad.ingesta_ecom_api import EcomApiClient
+                return factor_de_vinculo(_ADAPTADOR.setdefault("a", EcomFullAdapter(EcomApiClient())).factor_pack(iid))
+        r = resolver_factores(ids, factor_fn, maximo_consultas)
+        factores = r["factores"]
+        out["vinculos"] = {"publicaciones": len(ids), "resueltas": sum(1 for v in factores.values() if v), "sin_vinculo": sum(1 for v in factores.values() if not v),
+                           "pendientes": r["pendientes"], "error": r["error"]}
+    out.update({"ventana_90": tabla_envio_real(filas, hoy, 90, minimo, factores), "ventana_180": tabla_envio_real(filas, hoy, 180, minimo, factores),
+                "comparacion": comparar_ventanas(filas, hoy, factores=factores)})
+    return out
+
+
+_ADAPTADOR: dict = {}
+
+
+@router.get("/envio-real")
+async def envio_real(request: Request, sku: str | None = None, minimo: int = MINIMO_ORDENES, packs: bool = True, max_consultas: int = 120):
+    """Tabla en las dos ventanas (90 y 180 días) + diferencia. `packs=true` mide en unidades base con el vínculo de Ecom (una consulta por publicación, con tope por llamada)."""
+    _admin(request)
+    return await run_in_threadpool(lambda: correr_envio_real(sku, minimo, packs, max(1, min(max_consultas, 500))))
+
+
+def excel_envio_real(res: dict) -> bytes:
+    from io import BytesIO
+    from openpyxl import Workbook
+    wb = Workbook()
+    cols = ["sku", "tramo", "n_ordenes", "con_cargo", "n_usadas", "outliers", "sin_cargo", "mediana", "p25", "p75", "min", "max", "suficiente"]
+    for nombre, clave in (("90 días", "ventana_90"), ("180 días", "ventana_180")):
+        ws = wb.active if nombre == "90 días" else wb.create_sheet()
+        ws.title = nombre
+        ws.append([f"Unidad del tramo: {res['unidad']} · mínimo {res['minimo_ordenes']} órdenes · costo en $ por orden (órdenes con envío a cargo)"])
+        ws.append(cols)
+        for r in res[clave]["tramos"]:
+            ws.append([r.get(c) for c in cols])
+        ws.append([])
+        ws.append(["Descartadas"] + [f"{k}: {v}" for k, v in res[clave]["descartadas"].items()])
+    ws = wb.create_sheet("Comparación 90 vs 180")
+    cmp_ = res["comparacion"]
+    cabeza = list(cmp_[0].keys()) if cmp_ else ["sku", "tramo", "mediana_90", "mediana_180", "n_90", "n_180", "dif_pct"]
+    ws.append(cabeza)
+    for r in cmp_:
+        ws.append([r.get(c) for c in cabeza])
+    ws = wb.create_sheet("Criterios")
+    for t in ["Solo órdenes de Mercado Libre, de un solo SKU, que no son Full.", "Tramos por unidades de la orden (base con el vínculo de Ecom cuando 'unidad' = base): 1, 2-5, 6-11, 12+.",
+              "Mínimo de órdenes por tramo para considerar la muestra suficiente.", "Outliers: regla de Tukey (fuera de p25-1,5·IQR a p75+1,5·IQR).",
+              "El costo sale de las órdenes con envío a cargo del vendedor (costo > 0); las de costo 0 se cuentan aparte (sin_cargo).",
+              "Es una tabla de consulta: no cambia ningún cálculo del motor."]:
+        ws.append([t])
+    b = BytesIO()
+    wb.save(b)
+    return b.getvalue()
+
+
+@router.get("/envio-real.xlsx")
+async def envio_real_xlsx(request: Request, sku: str | None = None, minimo: int = MINIMO_ORDENES, packs: bool = True, max_consultas: int = 120):
+    from fastapi import Response
+    _admin(request)
+    res = await run_in_threadpool(lambda: correr_envio_real(sku, minimo, packs, max(1, min(max_consultas, 500))))
+    data = await run_in_threadpool(lambda: excel_envio_real(res))
+    return Response(content=data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": 'attachment; filename="envio_real.xlsx"'})
