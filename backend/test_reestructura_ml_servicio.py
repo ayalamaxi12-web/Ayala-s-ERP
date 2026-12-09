@@ -53,6 +53,7 @@ def sim():
 def _correr(sf, sim, cid, **kw):
     kw.setdefault("pausa", 0)
     kw.setdefault("enfriamiento", 0)
+    kw.setdefault("vinculos_fn", lambda iid: None)          # Ecom simulado: «sin vincular» (sin red)
     return S.ejecutar(sf, cid, get_fn=sim, token_fn=lambda c: "x", tc_fn=TC_FN, ecom_fn=lambda: {"costos": {}}, log=NADA, **kw)
 
 

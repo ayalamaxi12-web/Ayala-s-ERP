@@ -27,7 +27,7 @@ VENCE_SEG = 120          # un latido más viejo que esto = el hilo que corría l
 LATIDO_SEG = 15
 PROGRESO_SEG = 2
 VIGILA_SEG = 60
-PASOS_DEFECTO = ("items", "ventas", "visitas", "categorias", "catalogo", "reputacion", "tc", "ecom")
+PASOS_DEFECTO = ("items", "ventas", "visitas", "vinculos", "categorias", "catalogo", "reputacion", "tc", "ecom")
 CUENTAS_DEFECTO = ("IT", "MT")
 ESTADOS_FINALES = ("completa", "error", "cancelada")
 
@@ -131,7 +131,7 @@ def reclamar(sesion_fn, corrida_id: str, ahora: float | None = None, forzar: boo
 
 
 def ejecutar(sesion_fn, corrida_id: str, get_fn=None, token_fn=None, pausa: float = PAUSA_EXTRACCION_SEG, enfriamiento: float = ENFRIAMIENTO_429_SEG,
-             dormir: Callable[[float], None] = time.sleep, reloj: Callable[[], float] = time.time, ecom_fn=None, tc_fn=None, yo: str = INSTANCIA, log=print) -> str:
+             dormir: Callable[[float], None] = time.sleep, reloj: Callable[[], float] = time.time, ecom_fn=None, tc_fn=None, yo: str = INSTANCIA, log=print, vinculos_fn=None) -> str:
     """Avanza la corrida hasta terminarla. Devuelve «completa», «error» o «interrumpida» (otra instancia la tomó / se canceló: no se toca el estado)."""
     if not reclamar(sesion_fn, corrida_id, reloj(), yo=yo):
         return "interrumpida"
@@ -160,7 +160,7 @@ def ejecutar(sesion_fn, corrida_id: str, get_fn=None, token_fn=None, pausa: floa
 
     alm = AlmacenDB(sesion_fn, corrida_id)
     ext = Extractor(alm, get_fn=get_fn, token_fn=token_fn, hoy=hoy, log=lambda t: log(f"[reestructura_ml] {t}"), tc_fn=tc_fn,
-                    pausa=pausa, enfriamiento=enfriamiento, dormir=dormir, control=control, progreso=progreso)
+                    pausa=pausa, enfriamiento=enfriamiento, dormir=dormir, control=control, progreso=progreso, vinculos_fn=vinculos_fn)
     ext.cuentas = list(cuentas)
 
     incompletas: list[str] = []
@@ -187,6 +187,7 @@ def ejecutar(sesion_fn, corrida_id: str, get_fn=None, token_fn=None, pausa: floa
             paso("items", c, lambda c=c: ext.publicaciones(c, estados))
             paso("ventas", c, lambda c=c: ext.ventas(c))
             paso("visitas", c, lambda c=c: ext.visitas(c))
+            paso("vinculos", c, lambda c=c: ext.vinculos(c))
         paso("categorias", "", ext.categorias)
         paso("catalogo", "", ext.catalogo)
         paso("reputacion", "", ext.reputacion)
@@ -247,7 +248,7 @@ def reanudar(sesion_fn, corrida_id: str | None = None, lanzar_fn=None) -> str:
     return cid
 
 
-PASOS_REINTENTO = ("items", "ventas", "visitas", "categorias", "catalogo")
+PASOS_REINTENTO = ("items", "ventas", "visitas", "vinculos", "categorias", "catalogo")
 
 
 def reintentar_fallos(sesion_fn, corrida_id: str | None = None, lanzar_fn=None) -> dict:
