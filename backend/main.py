@@ -268,7 +268,8 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "time": datetime.now().isoformat()}
+    # `commit`: versión desplegada (Railway la informa), para saber si un arreglo ya está en producción. No es secreto.
+    return {"status": "ok", "time": datetime.now().isoformat(), "commit": (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or "")[:10] or None}
 
 @app.post("/auth/check")
 def auth_check():
@@ -673,13 +674,13 @@ def _campanas_analizar_sync(contenido: bytes, tc: str | None, margen_objetivo: s
         leido = campanas_ml_xlsx.leer_promociones(contenido)
     except campanas_ml_xlsx.ExcelInvalido as e:
         raise HTTPException(status_code=422, detail=str(e))
-    objetivo, avisos = _campanas_objetivo(margen_objetivo), []
+    objetivo, avisos, avisos_detalle = _campanas_objetivo(margen_objetivo), [], []
     if cuenta and cuenta not in SELLERS:
         raise HTTPException(status_code=422, detail=f"Cuenta desconocida: {cuenta!r} (opciones: {list(SELLERS)})")
     filas = leido["filas"]
     ids = [f["ITEM_ID"] for f in filas]
     try:
-        det, av = campanas_ml_cuentas.detectar(ids)
+        det, av = campanas_ml_cuentas.detectar(ids, detalle=avisos_detalle)
         avisos += av
     except Exception as e:  # sin token / ML caído: se sigue sin cuenta
         det = {}
@@ -690,7 +691,7 @@ def _campanas_analizar_sync(contenido: bytes, tc: str | None, margen_objetivo: s
         comisiones_ml, av = campanas_ml_comision.comisiones(
             {f["ITEM_ID"]: {"category_id": (det.get(f["ITEM_ID"]) or {}).get("category_id"),
                             "listing_type_id": (det.get(f["ITEM_ID"]) or {}).get("listing_type_id"),
-                            "precio": f.get("ORIGINAL_PRICE")} for f in filas})
+                            "precio": f.get("ORIGINAL_PRICE")} for f in filas}, detalle=avisos_detalle)
         avisos += av
     except Exception as e:  # noqa: BLE001
         avisos.append(f"No se pudo leer la comisión real de ML ({type(e).__name__}: {e}): se usa la tabla por categoría.")
@@ -736,7 +737,7 @@ def _campanas_analizar_sync(contenido: bytes, tc: str | None, margen_objetivo: s
     if cuenta:
         resumen = {**resumen, "sugerida": cuenta, "elegida": True}
     return {**r, "campana": leido["campana"], "tipo": leido["tipo"], "col_editable": leido["col_editable"],
-            "avisos": leido["avisos"] + avisos, "cuentas": resumen,
+            "avisos": leido["avisos"] + avisos, "avisos_detalle": avisos_detalle, "cuentas": resumen,
             "comisiones_ml": sorted({(c["categoria"], c["tipo"], float(c["pct"]) * 100) for c in comisiones_ml.values()})}
 
 @app.post("/campanas-ml/analizar")

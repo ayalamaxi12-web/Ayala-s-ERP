@@ -51,7 +51,7 @@ def parsear(resp, listing_type_id: str, precio) -> tuple[Decimal | None, dict]:
 
 
 def comisiones(items: dict[str, dict], get_fn: Callable | None = None, token_fn: Callable[[str], str] | None = None,
-               workers: int = 6) -> tuple[dict, list[str]]:
+               workers: int = 6, detalle: list[str] | None = None) -> tuple[dict, list[str]]:
     """`items`: {item_id: {category_id, listing_type_id, precio}}. Devuelve
     ({item_id: {pct, categoria, tipo, raw}}, avisos). Un par que falla no tira el resto: esas publicaciones quedan sin dato."""
     get_fn, token_fn = get_fn or _get_real, token_fn or token_de
@@ -74,14 +74,19 @@ def comisiones(items: dict[str, dict], get_fn: Callable | None = None, token_fn:
         return par, pct, raw, (None if pct is not None else f"{cat}/{lt}: respuesta de ML sin comisión válida")
 
     out: dict = {}
+    fallidos: list[str] = []
     with ThreadPoolExecutor(max_workers=workers) as ex:
         for par, pct, raw, error in ex.map(uno, list(pares.items())):
             if error:
-                avisos.append(f"Comisión real de ML no disponible para {error}")
+                fallidos.append(error)
                 continue
             (cat, lt), lista = par
             for iid, _ in lista:
                 out[iid] = {"pct": pct, "categoria": cat, "tipo": lt, "raw": raw}
+    if fallidos:
+        avisos.append(f"{len(fallidos)} combinaciones categoría/tipo sin comisión real de ML: se usa la tabla por categoría")
+        if detalle is not None:
+            detalle.extend(fallidos)
     sin = [i for i, d in items.items() if i not in out]
     if sin and not avisos:
         avisos.append(f"{len(sin)} publicaciones sin categoría/tipo de ML: sin comisión real")

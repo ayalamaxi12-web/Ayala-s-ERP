@@ -33,7 +33,7 @@ def cli(db_multihilo, monkeypatch):
     monkeypatch.setattr(rdb, "sesion", sesion)
     monkeypatch.setattr(api, "_datos_sku_fn", lambda avisos: (lambda sku: DatosSku(d("2"), d("1.21"), "Laura", "Insumo", None)))
     monkeypatch.setattr(api, "_resolver_tc", lambda tc: d("1500"))
-    monkeypatch.setattr(campanas_ml_cuentas, "detectar", lambda ids: (
+    monkeypatch.setattr(campanas_ml_cuentas, "detectar", lambda ids, detalle=None: (
         {"MLA1": {"seller_id": SELLERS["IT"], "cuenta": "IT", "sku_ml": None},
          "MLA2": {"seller_id": SELLERS["IT"], "cuenta": "IT", "sku_ml": "SKU-1"}}, []))
     monkeypatch.delenv("ERP_API_KEY", raising=False)
@@ -113,7 +113,7 @@ def test_analizar_devuelve_los_parametros_y_el_costo_para_recalcular_en_la_panta
 
 def test_analizar_lee_la_comision_real_de_ml_y_simular_respeta_la_que_manda_la_pantalla(cli, monkeypatch):
     import campanas_ml_comision
-    monkeypatch.setattr(campanas_ml_comision, "comisiones", lambda items: (
+    monkeypatch.setattr(campanas_ml_comision, "comisiones", lambda items, detalle=None: (
         {i: {"pct": d("0.15"), "categoria": "MLA-X", "tipo": "gold_special", "raw": {}} for i in items}, []))
     j = cli.post("/campanas-ml/analizar", files={"archivo": ("a.xlsx", _ml_sintetico())}).json()
     f = j["filas"][1]
@@ -130,7 +130,7 @@ def test_analizar_lee_la_comision_real_de_ml_y_simular_respeta_la_que_manda_la_p
 def test_si_ml_no_responde_cae_a_la_tabla_y_avisa(cli, monkeypatch):
     import campanas_ml_comision
 
-    def boom(items):
+    def boom(items, detalle=None):
         raise RuntimeError("sin red")
     monkeypatch.setattr(campanas_ml_comision, "comisiones", boom)
     j = cli.post("/campanas-ml/analizar", files={"archivo": ("a.xlsx", _ml_sintetico())}).json()
