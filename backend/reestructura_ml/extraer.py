@@ -136,8 +136,9 @@ class Extractor:
     def __init__(self, almacen: Almacen, get_fn: GetFn | None = None, token_fn: Callable[[str], str] | None = None,
                  hoy: date | None = None, log: Callable[[str], None] = print, tc_fn: Callable[[], dict] | None = None,
                  pausa: float = 0.0, enfriamiento: float = 0.0, dormir: Callable[[float], None] = time.sleep,
-                 control: Callable[[], None] | None = None, progreso: Callable[..., None] | None = None):
+                 control: Callable[[], None] | None = None, progreso: Callable[..., None] | None = None, vinculos_fn: Callable[[str], object] | None = None):
         self.alm = almacen
+        self._vinculos_fn = vinculos_fn
         self._get_base = get_fn or _get_real
         self._pausa, self._enfriamiento, self._dormir = pausa, enfriamiento, dormir
         self._control = control or (lambda: None)       # se llama antes de cada pedido: latido y corte (levanta Interrumpida)
@@ -384,6 +385,45 @@ class Extractor:
                 if bajadas:
                     self.alm.anexar(f"visitas_{cuenta}.jsonl", {"tramo": t, "visitas": bajadas})
         return len(self.alm.leer_jsonl(f"visitas_{cuenta}.jsonl"))
+
+    # ── 3b. vinculación con Ecom (MLA → SKU y cantidad del pack) ──────────────────────────────────────────
+    def vinculos(self, cuenta: str) -> int:
+        """Por publicación con datos: la vinculación que Ecom tiene de ese MLA (`EcomFullAdapter.factor_pack`, la MISMA fuente del módulo Full): SKU(s) y cantidad del pack, y por variante
+        si Ecom la trae. «Sin vincular» es una respuesta válida y se guarda como tal; una consulta que falla (Ecom caído, sin credenciales…) se anota y NO se guarda: «Reanudar» la repite.
+        SOLO LECTURA sobre Ecom. Una fila por publicación en `vinculos_<cuenta>.jsonl`."""
+        ids = [r["id"] for r in self.alm.leer_jsonl(f"items_{cuenta}.jsonl")]
+        hechos = {r["id"] for r in self.alm.leer_jsonl(f"vinculos_{cuenta}.jsonl")}
+        pend = [i for i in ids if i not in hechos]
+        if not pend:
+            return len(hechos)
+        if self._vinculos_fn is None:
+            from ml_full import EcomFullAdapter
+            from rentabilidad.ingesta_ecom_api import EcomApiClient
+            adaptador = EcomFullAdapter(EcomApiClient())
+            self._vinculos_fn = adaptador.factor_pack
+        self.log(f"{cuenta}: vinculación con Ecom, {len(pend)} publicaciones")
+        for k, grupo in enumerate(_lotes(pend, 50)):
+            self.progreso("vinculos", cuenta, k * 50, len(pend), "consultando Ecom")
+            filas = []
+            for iid in grupo:
+                self._control()
+                try:
+                    fp = self._vinculos_fn(iid)
+                except Exception as e:  # noqa: BLE001 — Ecom no respondió: se anota (sin secretos: solo tipo y código) y queda pendiente
+                    self.fallos += 1
+                    self.pendiente += 1
+                    cod = getattr(getattr(e, "response", None), "status_code", None)
+                    self.alm.anexar("fallos.jsonl", {"etapa": "vinculos", "cuenta": cuenta, "detalle": iid, "error": type(e).__name__, "http_status": cod if isinstance(cod, int) else None,
+                                                      "cuerpo": limpiar(str(e))[:300], "parametros": "una publicación por consulta a Ecom"})
+                    self._seguidos["vinculos"] = self._seguidos.get("vinculos", 0) + 1
+                    if self._seguidos["vinculos"] >= LIMITE_SEGUIDOS:
+                        raise EtapaCortada(f"vinculos {cuenta}: Ecom falló {LIMITE_SEGUIDOS} veces seguidas ({type(e).__name__}); revisá la conexión con Ecom y usá «Reanudar».") from e
+                    continue
+                self._seguidos["vinculos"] = 0
+                filas.append({"id": iid, "vinculada": fp is not None, "item_sku": dict(fp.item_sku) if fp else {}, "variantes": list(fp.variantes) if fp else []})
+            for f in filas:
+                self.alm.anexar(f"vinculos_{cuenta}.jsonl", f)
+        return len(self.alm.leer_jsonl(f"vinculos_{cuenta}.jsonl"))
 
     # ── 4. categorías, catálogo (por GTIN) y reputación ─────────────────────────────────────────────────────────────────────────────
     def categorias(self) -> int:

@@ -63,7 +63,7 @@ def plan_cuotas(tags: list[str] | None) -> int | None:
     return max(n) if n else None
 
 
-def costo_de_publicacion(skus: list[str], costos: dict, cantidad: float | None) -> tuple[float | None, float | None, str | None]:
+def costo_de_publicacion(skus: list[str], costos: dict, cantidad: float | None, kit: dict | None = None) -> tuple[float | None, float | None, str | None]:
     """(costo USD total, factor IVA, motivo si no se puede). Variantes con costos distintos = ambiguo: no se elige uno al azar (misma regla que `costos_ecom`)."""
     if not skus:
         return None, None, "sin SKU"
@@ -78,6 +78,10 @@ def costo_de_publicacion(skus: list[str], costos: dict, cantidad: float | None) 
             return None, None, f"{s}: sin IVA (21 % / 10,5 %) en Ecom"
         cs.add(c["costo_usd"])
         ivas.add(c["iva_factor"])
+    if kit:                                         # kit de productos distintos vinculados en Ecom: la suma de cantidad × costo de cada uno
+        if len(ivas) > 1:
+            return None, None, "kit con IVA distinto entre sus productos"
+        return sum((kit.get(norm_sku(s)) or 1) * costos[norm_sku(s)]["costo_usd"] for s in skus), ivas.pop(), None
     if len(cs) > 1:
         return None, None, "variantes con costos distintos: el costo de la publicación es ambiguo"
     if len(ivas) > 1:
@@ -95,10 +99,24 @@ def calcular(precio, costo_usd: float, iva_factor: float, plan: int | None, tc: 
             "margen_monto": float(d.rentabilidad), "margen_pct": float(d.rentabilidad / d.venta_sin_iva) if d.venta_sin_iva else None}
 
 
+def cantidad_pack(f: dict, cantidades: dict) -> tuple[float | None, float | None]:
+    """Unidades del SKU en la publicación (pack), de la vinculación de Ecom (la misma fuente del módulo Full): se usa solo si el SKU de Ecom coincide con el que se está costeando.
+    Si Ecom trae cantidades distintas para las variantes, no se elige una: queda sin cantidad (se costea 1) y se avisa en `vinculo_ecom`. Respaldo: el CSV de vínculos (`cantidades`)."""
+    qs = {q for k, q in (f.get("ecom_pares") or {}).items() if k in f["skus_norm"]}
+    if f.get("vinculo_ecom") == "coincide" and not f.get("kit") and len(qs) == 1:
+        q = qs.pop()
+        return q, q
+    if f.get("vinculo_ecom") == "coincide" and len(qs) > 1:
+        f["vinculo_ecom"] = "cantidades distintas entre variantes"
+        return None, None
+    c = cantidades.get(f["id"].upper()) if "ecom" in f["fuente_sku"] else None
+    return c, c
+
+
 def margen_de_fila(f: dict, costos: dict, cantidades: dict, P: dict, par: ParametrosMotor) -> None:
     """Completa en `f` (una publicación): costo_usd, iva_factor, plan_cuotas, margen_motivo y la cuenta (o None si no se puede)."""
     vacio = {k: None for k in ("precio_sin_iva", "costo_producto", "c_comision", "c_cuotas", "c_costo_fijo", "c_envio", "c_cheque", "c_iibb", "c_orden", "margen_monto", "margen_pct")}
-    f.update(vacio, costo_usd=None, iva_factor=None, margen_motivo=None)
+    f.update(vacio, costo_usd=None, iva_factor=None, margen_motivo=None, pack_qty=None)
     f["plan_cuotas"] = plan_cuotas(f["tags"])
     if f["estado_match"] == "sin match":
         f["margen_motivo"] = "sin SKU"
@@ -107,8 +125,8 @@ def margen_de_fila(f: dict, costos: dict, cantidades: dict, P: dict, par: Parame
     elif not f["precio"] or f["precio"] <= 0:
         f["margen_motivo"] = "sin precio"
     else:
-        cant = cantidades.get(f["id"].upper()) if "ecom" in f["fuente_sku"] else None
-        costo, iva, motivo = costo_de_publicacion(f["skus"], costos, cant)
+        cant, f["pack_qty"] = cantidad_pack(f, cantidades)
+        costo, iva, motivo = costo_de_publicacion(f["skus"], costos, cant, f.get("kit"))
         f["costo_usd"], f["iva_factor"], f["margen_motivo"] = costo, iva, motivo
         if motivo is None:
             if f["plan_cuotas"] is not None and f"cuota_{f['plan_cuotas']}" not in P:

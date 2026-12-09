@@ -49,10 +49,11 @@ def calcular(alm, cuentas=CUENTAS) -> dict:
         con = ids_con_datos(alm, c)
         rech = alm.leer_json(f"items_rechazados_{c}.json", {}) or {}
         vis = _visitas_por_item(alm, c)
+        vinc = {r["id"] for r in alm.leer_jsonl(f"vinculos_{c}.jsonl")}
         hechas = ventanas_hechas(alm, c)
         falta_v = [(a.isoformat(), b.isoformat()) for a, b in ventanas_esperadas(hoy) if (a.isoformat(), b.isoformat()) not in hechas] if hoy else []
         out[c] = {"ids": len(ids), "con_datos": len(con), "sin_datos": [i for i in ids if i not in con and i not in rech], "rechazadas": rech,
-                  "sin_visitas": [i for i in con if not vis.get(i)], "visitas_parciales": [i for i in con if vis.get(i) and len(vis[i]) < N_TRAMOS],
+                  "sin_vinculo": [i for i in con if i not in vinc], "sin_visitas": [i for i in con if not vis.get(i)], "visitas_parciales": [i for i in con if vis.get(i) and len(vis[i]) < N_TRAMOS],
                   "ventanas_faltantes": falta_v, "estados_sin_ids": [e for e in ESTADOS_DEFECTO if e not in guardado] if guardado or ids else list(ESTADOS_DEFECTO)}
     return out
 
@@ -60,12 +61,12 @@ def calcular(alm, cuentas=CUENTAS) -> dict:
 def resumen(p: dict) -> dict:
     """Solo conteos, para el panel."""
     return {c: {"ids": d["ids"], "con_datos": d["con_datos"], "sin_datos_pendientes": len(d["sin_datos"]), "sin_datos_rechazadas": len(d["rechazadas"]),
-                "sin_visitas": len(d["sin_visitas"]), "visitas_parciales": len(d["visitas_parciales"]), "ventanas_faltantes": len(d["ventanas_faltantes"]),
+                "sin_vinculo_ecom": len(d["sin_vinculo"]), "sin_visitas": len(d["sin_visitas"]), "visitas_parciales": len(d["visitas_parciales"]), "ventanas_faltantes": len(d["ventanas_faltantes"]),
                 "estados_sin_ids": d["estados_sin_ids"]} for c, d in p.items()}
 
 
 def hay_pendientes(p: dict) -> bool:
-    return any(d["sin_datos"] or d["sin_visitas"] or d["visitas_parciales"] or d["ventanas_faltantes"] or d["estados_sin_ids"] for d in p.values())
+    return any(d["sin_datos"] or d["sin_vinculo"] or d["sin_visitas"] or d["visitas_parciales"] or d["ventanas_faltantes"] or d["estados_sin_ids"] for d in p.values())
 
 
 _RE_ID = re.compile(r"\b([A-Z]{3}\d{6,})\b")
@@ -81,6 +82,7 @@ def clasificar_fallos(filas: list[dict], alm, p: dict) -> dict:
         return cache[c]
 
     ventas = {c: ventanas_hechas(alm, c) for c in p}
+    vinc_ids = {c: {r["id"] for r in alm.leer_jsonl(f"vinculos_{c}.jsonl")} for c in p}
     con = {c: ids_con_datos(alm, c) for c in p}
     cats, gt, rep = alm.leer_json("categorias.json", {}) or {}, alm.leer_json("catalogo_gtin.json", {}) or {}, alm.leer_json("reputacion.json", {}) or {}
 
@@ -94,6 +96,8 @@ def clasificar_fallos(filas: list[dict], alm, p: dict) -> dict:
             m = re.match(r"tramo (\d+), (\S+)", d)
             if m and c in p:
                 return "resuelto" if (int(m.group(1)), m.group(2)) in vis_pares(c) else "pendiente"
+        elif e == "vinculos":
+            return "resuelto" if d in vinc_ids.get(c, set()) else "pendiente"
         elif e == "ventas":
             m = re.match(r"(\d{4}-\d\d-\d\d)\.\.(\d{4}-\d\d-\d\d)", d)
             if m and c in p:
