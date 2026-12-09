@@ -368,3 +368,73 @@ def test_cambiar_tc_en_parametros_recalcula_el_margen(corrida, tmp_path):
         if f["margen_monto"] is not None:
             assert w2[f"{COL['costo_producto']}{r}"].value == pytest.approx(f["costo_usd"] * 3000, abs=0.1)
             assert w2[f"{COL['margen_monto']}{r}"].value < f["margen_monto"]
+
+
+# ── vinculación Ecom (la del módulo Full): SKU cuando seller_custom_field no alcanza, variantes y cantidad real del pack ──
+def _vinc(item_sku=None, variantes=None, vinculada=True, id="MLA9"):
+    return {"id": id, "vinculada": vinculada, "item_sku": item_sku or {}, "variantes": variantes or []}
+
+
+def _it(**k):
+    return {"id": "MLA9", "seller_custom_field": None, "attributes": {}, "variations": [], "title": "t", **k}
+
+
+def test_ecom_resuelve_el_sku_cuando_el_seller_custom_field_falta_y_trae_la_cantidad_del_pack():
+    r = resolver_sku(_it(), _inv(), {}, _vinc({"CB435A": 2}), "MT")
+    assert r["skus"] == ["CB435A"] and r["estado_match"] == "ok" and r["fuente_sku"] == "ecom" and r["ecom_pares"] == {"cb435a": 2} and r["vinculo_ecom"] == "coincide"
+
+
+def test_seller_custom_field_manda_y_ecom_solo_aporta_la_cantidad_si_coincide_el_sku():
+    r = resolver_sku(_it(seller_custom_field="CB435A"), _inv(), {}, _vinc({"cb435a": 3}), "MT")
+    assert r["skus"] == ["CB435A"] and r["fuente_sku"] == "seller_custom_field" and r["vinculo_ecom"] == "coincide"
+    r = resolver_sku(_it(seller_custom_field="OTRO"), _inv(), {}, _vinc({"CB435A": 3}), "MT")
+    assert r["skus"] == ["OTRO"] and r["vinculo_ecom"] == "distinto del SKU de ML"                  # no se mezcla la cantidad de otro SKU
+    assert resolver_sku(_it(), _inv(), {}, _vinc(vinculada=False), "MT")["estado_match"] == "sin match"
+    assert resolver_sku(_it(), _inv(), {}, None, "MT")["vinculo_ecom"] == "sin consulta a Ecom"
+
+
+def test_variantes_se_resuelven_con_las_de_ecom_por_atributos_como_en_full():
+    it = _it(variations=[{"id": 1, "combinaciones": [{"name": "Color", "value_name": "Negro"}], "attributes": {}},
+                         {"id": 2, "combinaciones": [{"name": "Color", "value_name": "Blanco"}], "attributes": {}}])
+    ecom = _vinc({"P": 1}, [{"atributos": {"Color": "Negro"}, "sku": "P-NEG", "qty": 1, "parent_sku": "P"}, {"atributos": {"Color": "Blanco"}, "sku": "P-BLA", "qty": 1, "parent_sku": "P"}])
+    r = resolver_sku(it, {"por_sku": {}, "variantes_de": {}}, {}, ecom, "IT")
+    assert sorted(r["skus"]) == ["P-BLA", "P-NEG"] and r["estado_match"] == "ok" and "ecom (variante)" in r["fuente_sku"]
+    ecom2 = _vinc({"P": 1}, [{"atributos": {"Color": "Negro"}, "sku": "P-NEG", "qty": 1, "parent_sku": "P"}])    # Ecom no trae la Blanca: no se inventa
+    r = resolver_sku(it, {"por_sku": {}, "variantes_de": {}}, {}, ecom2, "IT")
+    assert r["estado_match"] == "variante sin resolver" and r["variantes_sin_resolver"] == 1 and "P-NEG" in r["skus"]
+
+
+def _fila_margen(ecom_row, sku_ml=None, costos=None):
+    from reestructura_ml.margen import margen_de_fila, parametros_motor
+    P = cargar_params() | {"tc": 1500.0}
+    sku = resolver_sku(_it(seller_custom_field=sku_ml), _inv(), {}, ecom_row, "MT")
+    f = {"id": "MLA9", "tags": [], "estado_match": sku["estado_match"], "precio": 100000, "skus": sku["skus"], "skus_norm": [k.lower() for k in sku["skus"]], "fuente_sku": sku["fuente_sku"],
+         "ecom_pares": sku["ecom_pares"], "kit": sku["kit"], "vinculo_ecom": sku["vinculo_ecom"], "ventas_365": 0}
+    margen_de_fila(f, costos, {}, P, parametros_motor(P))
+    return f
+
+
+COSTOS = {"cb435a": {"sku": "CB435A", "costo_usd": 10.0, "iva_factor": 1.21, "estado": "ok"}, "otro": {"sku": "OTRO", "costo_usd": 4.0, "iva_factor": 1.21, "estado": "ok"}}
+
+
+def test_el_margen_usa_la_cantidad_real_del_pack_de_ecom():
+    uno = _fila_margen(_vinc({"CB435A": 1}), costos=COSTOS)
+    dos = _fila_margen(_vinc({"CB435A": 2}), costos=COSTOS)
+    assert uno["pack_qty"] == 1 and dos["pack_qty"] == 2 and dos["costo_usd"] == 2 * uno["costo_usd"] == 20.0
+    assert dos["margen_monto"] < uno["margen_monto"]                                              # el pack cuesta el doble: menos margen al mismo precio
+    sin = _fila_margen(None, sku_ml="CB435A", costos=COSTOS)                                       # sin vinculación: 1 unidad, nada inventado
+    assert sin["costo_usd"] == 10.0 and sin["pack_qty"] is None
+    otro = _fila_margen(_vinc({"CB435A": 5}), sku_ml="OTRO", costos=COSTOS)                        # la cantidad es de otro SKU: no se aplica
+    assert otro["costo_usd"] == 4.0 and otro["vinculo_ecom"] == "distinto del SKU de ML"
+
+
+def test_kit_de_productos_distintos_suma_cantidad_por_costo():
+    f = _fila_margen(_vinc({"CB435A": 2, "OTRO": 3}), costos=COSTOS)
+    assert f["kit"] == {"cb435a": 2, "otro": 3} and f["costo_usd"] == 2 * 10 + 3 * 4 and f["margen_motivo"] is None
+
+
+def test_la_vinculacion_no_toca_la_clasificacion(corrida):
+    from reestructura_ml.analizar import clasificar
+    P = cargar_params()
+    for f in corrida["res"]["filas"][:40]:
+        assert clasificar(f, P) == f["clase"]                                                     # la clase sigue saliendo solo de ventas/visitas/edad
