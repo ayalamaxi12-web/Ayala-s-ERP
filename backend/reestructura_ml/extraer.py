@@ -93,6 +93,16 @@ class Almacen:
             f.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
 
+def ventanas_esperadas(hoy: date) -> list[tuple[date, date]]:
+    """Las ventanas de 7 días de las órdenes pagas que cubren los últimos 24 meses (las mismas que baja `Extractor.ventas` y que revisan los pendientes y el análisis)."""
+    out, d = [], hoy - timedelta(days=DIAS_HISTORIA)
+    while d <= hoy:
+        h = min(d + timedelta(days=VENTANA_ORDENES_DIAS - 1), hoy)
+        out.append((d, h))
+        d = h + timedelta(days=1)
+    return out
+
+
 def _lotes(seq: list, n: int) -> Iterable[list]:
     for i in range(0, len(seq), n):
         yield seq[i:i + n]
@@ -316,13 +326,7 @@ class Extractor:
     def ventas(self, cuenta: str) -> int:
         """24 meses de ventas, en ventanas de 7 días. Cada ventana terminada queda en `ventas_<cuenta>.jsonl`."""
         hechas = {(r["desde"], r["hasta"]) for r in self.alm.leer_jsonl(f"ventas_{cuenta}.jsonl")}
-        inicio = self.hoy - timedelta(days=DIAS_HISTORIA)
-        ventanas = []
-        d = inicio
-        while d <= self.hoy:
-            h = min(d + timedelta(days=VENTANA_ORDENES_DIAS - 1), self.hoy)
-            ventanas.append((d, h))
-            d = h + timedelta(days=1)
+        ventanas = ventanas_esperadas(self.hoy)
         pend = [(a, b) for a, b in ventanas if (a.isoformat(), b.isoformat()) not in hechas]
         self.log(f"{cuenta}: ventas, {len(pend)} de {len(ventanas)} ventanas por bajar")
         for k, (a, b) in enumerate(pend):

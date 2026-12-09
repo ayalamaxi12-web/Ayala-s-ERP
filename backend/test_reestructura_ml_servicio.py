@@ -574,3 +574,105 @@ def test_describir_ventana_time_window_con_la_forma_real_informada():
     assert "results: 2 elementos" in t and "coincide" in t and "NO coincide" not in t
     assert "NO coincide" in _describir_ventana({**d, "total_visits": 99})
     assert "results: None" in _describir_ventana({"total_visits": 3})
+
+
+# ── qué quedó sin datos y «Reintentar fallos» ─────────────────────────────────
+from reestructura_ml import pendientes as PEND   # noqa: E402
+from reestructura_ml.analizar import analizar, construir_filas  # noqa: E402
+from reestructura_ml.ecom import cargar_inventario, cargar_vinculos  # noqa: E402
+
+
+def _rechazar_2(sf, sim):
+    ids = _ids_it(sim)
+    cid = _nueva(sf, pasos=("items",), cuentas=("IT",))
+    S.ejecutar(sf, cid, get_fn=_get_403(sim, {ids[0], ids[1]}), token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA)
+    return cid, ids
+
+
+def test_pendientes_cuenta_sin_datos_rechazadas_sin_visitas_y_ventanas(sf, sim):
+    cid, ids = _rechazar_2(sf, sim)
+    p = PEND.calcular(AlmacenDB(sf, cid), ("IT",))
+    r = PEND.resumen(p)["IT"]
+    assert r["ids"] == 12 and r["con_datos"] == 10 and r["sin_datos_rechazadas"] == 2 and r["sin_datos_pendientes"] == 0
+    assert r["sin_visitas"] == 10 and r["ventanas_faltantes"] > 0                       # esta corrida solo bajó ítems: visitas y ventas están sin bajar
+    assert PEND.hay_pendientes(p)
+
+
+def test_reintentar_fallos_anda_con_la_corrida_completa_pide_solo_lo_pendiente_y_sin_attributes(sf, sim):
+    cid, ids = _rechazar_2(sf, sim)
+    assert S.estado(sf, cid)["corrida"]["estado"] == "completa"
+    pedidos = []
+    lanzadas = []
+    r = S.reintentar_fallos(sf, lanzar_fn=lambda i: lanzadas.append(i))
+    assert r["nada"] is False and r["rechazadas_a_reintentar"] == 2 and lanzadas == [cid]
+    S.ejecutar(sf, cid, get_fn=lambda u, p, h: (pedidos.append((u, dict(p))), sim(u, p, h))[1], token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA)
+    assert _cant(sf, RmlPublicacion, corrida_id=cid) == 12                              # ya ML las entrega: quedaron resueltas
+    assert all("attributes" not in p for _u, p in pedidos)
+    pedidos_items = [p for u, p in pedidos if u.endswith("/items") and "ids" in p]
+    assert pedidos_items and set(",".join(p["ids"] for p in pedidos_items).split(",")) == {ids[0], ids[1]}   # SOLO las dos pendientes, nada de lo bajado
+    assert PEND.resumen(PEND.calcular(AlmacenDB(sf, cid), ("IT",)))["IT"]["sin_datos_rechazadas"] == 0
+
+
+def test_reintentar_fallos_sin_nada_pendiente_no_lanza_nada(sf, sim):
+    cid = _nueva(sf)
+    assert _correr(sf, sim, cid) == "completa"
+    lanzadas = []
+    r = S.reintentar_fallos(sf, lanzar_fn=lambda i: lanzadas.append(i))
+    assert r["nada"] is True and not lanzadas and S.estado(sf, cid)["corrida"]["estado"] == "completa"
+
+
+def test_reintentar_fallos_con_extraccion_en_curso_es_409_y_sin_corrida_404(sf, sim):
+    with pytest.raises(S.NoEncontrada):
+        S.reintentar_fallos(sf, lanzar_fn=NADA)
+    _nueva(sf)
+    with sf() as db:
+        db.execute(RmlCorrida.__table__.update().values(estado="en_curso"))
+    with pytest.raises(S.Ocupado):
+        S.reintentar_fallos(sf, lanzar_fn=NADA)
+
+
+def test_reintentar_fallos_endpoint_solo_admin(cliente, sf, sim):
+    c, h, lanzadas = cliente
+    cid, _ = _rechazar_2(sf, sim)
+    assert c.post("/reestructura-ml/extraccion/reintentar-fallos").status_code == 401
+    assert c.post("/reestructura-ml/extraccion/reintentar-fallos", headers=h("natalia")).status_code == 403
+    r = c.post("/reestructura-ml/extraccion/reintentar-fallos", headers=h("maxx"))
+    assert r.status_code == 200 and r.json()["ok"] is True and lanzadas == [cid]
+    assert c.post("/reestructura-ml/extraccion/reintentar-fallos", headers=h("maxx")).status_code == 409   # ya quedó en curso
+
+
+def test_estado_informa_pendientes_y_separa_fallos_viejos_de_la_corrida_actual(sf, sim):
+    vieja, _ = _rechazar_2(sf, sim)
+    S.cancelar(sf)
+    nueva, _ = _rechazar_2(sf, sim)
+    e = S.estado(sf, nueva)["corrida"]
+    assert e["pendientes"]["IT"]["sin_datos_rechazadas"] == 2
+    assert e["fallos_estado"]["total"] >= 1 and set(e["fallos_estado"]) >= {"resuelto", "definitivo", "pendiente"}
+    assert any(x["corrida"] == vieja for x in e["fallos_corridas_anteriores"])
+
+
+def test_analisis_marca_datos_incompletos_los_manda_a_revisar_y_nunca_a_eliminar_ni_cero(sf, sim, tmp_path):
+    import csv
+    cid, ids = _rechazar_2(sf, sim)
+    alm = AlmacenDB(sf, cid)
+    for nombre, filas in (("inv.csv", sim.ecom_inventario), ("vinc.csv", sim.ecom_vinculos)):
+        with open(tmp_path / nombre, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(filas[0]))
+            w.writeheader()
+            w.writerows(filas)
+    alm.escribir_json("meta.json", {"hoy": HOY.isoformat()})
+    res = analizar(alm, cargar_inventario(str(tmp_path / "inv.csv")), cargar_vinculos(str(tmp_path / "vinc.csv")), tc={"tc": 1500})
+    filas = res["filas"]
+    sin = [f for f in filas if f["id"] in (ids[0], ids[1])]
+    assert len(sin) == 2 and all(f["datos_incompletos"] and f["decision"] == "revisar" and "DATOS INCOMPLETOS" in f["motivo"] for f in sin)
+    assert all(f["ventas_365"] is not None and f["visitas_365"] is None for f in sin)      # visitas faltantes: None, nunca 0
+    assert not [f for f in filas if f["datos_incompletos"] and f["decision"] == "eliminar"]
+    assert res["reportes"]["datos_incompletos"]["IT"] == len(filas)                          # sin ventas bajadas: todas quedan marcadas
+
+
+def test_el_panel_tiene_reintentar_fallos_solo_dentro_de_las_acciones_del_admin_y_muestra_pendientes():
+    html = open("../docs/index.html", encoding="utf-8").read()
+    acc = html[html.index('id="rml-acciones"'):html.index('id="rml-prueba"')]
+    assert 'id="rml-reintentar"' in acc and "rmlAccion('reintentar-fallos')" in acc        # dentro del bloque que se oculta a quien no es admin
+    assert "function rmlPendientes" in html and "fallos_corridas_anteriores" in html and "sin_datos_rechazadas" in html
+    assert "qs('rml-reintentar').disabled=!!run||!c" in html                                # anda con la corrida «Completa»: solo se bloquea si hay una en curso

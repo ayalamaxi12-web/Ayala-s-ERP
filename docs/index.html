@@ -1941,10 +1941,12 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
     <div style="height:10px;background:var(--zebra,#eee);border-radius:99px;margin:10px 0;overflow:hidden"><div id="rml-barra" style="height:100%;width:0;background:var(--mod-texto,#2563eb);transition:width .4s"></div></div>
     <div id="rml-detalle" class="cr-sub"></div>
     <div id="rml-fallos" class="cr-sub" style="margin-top:6px"></div>
+    <div id="rml-pendientes" class="cr-sub" style="margin-top:8px"></div>
     <div id="rml-aviso" class="cr-sub" style="margin-top:6px"></div>
     <div id="rml-acciones" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
       <button type="button" class="btn" id="rml-iniciar" onclick="rmlAccion('iniciar')">Iniciar extracción</button>
       <button type="button" class="btn" id="rml-reanudar" onclick="rmlAccion('reanudar')" title="Si la extracción quedó trabada o en error: retoma sin repetir lo ya bajado">Reanudar</button>
+      <button type="button" class="btn" id="rml-reintentar" onclick="rmlAccion('reintentar-fallos')" title="Vuelve a pedir SOLO lo que quedó sin datos (publicaciones, visitas, ventas), sin repetir lo bajado y sin el parámetro attributes. Anda aunque la corrida figure Completa">Reintentar fallos</button>
       <button type="button" class="btn" id="rml-probar" onclick="rmlProbar()" title="Pide 5 publicaciones por cuenta a Mercado Libre, etapa por etapa, y muestra qué responde cada pedido (solo lectura). Conviene antes de la corrida larga.">Probar conexión</button>
     </div>
     <div id="rml-prueba" style="margin-top:12px"></div>
@@ -2939,7 +2941,9 @@ async function rmlRefrescar(){
       if((c.rechazos||[]).length)qs('rml-fallos').innerHTML+='<br>Publicaciones que ML rechaza de forma definitiva al bajarlas: '+c.rechazos.map(r=>acEsc(r.cuenta)+' · '+acEsc(r.estado)+' · HTTP '+r.http_status+' · '+r.cantidad+(r.motivo?' ('+acEsc(r.motivo)+')':'')).join('; ')+'.';
       if(c.estado==='error')qs('rml-fallos').innerHTML+=' <b>'+acEsc(c.error)+'</b>';
     }
+    rmlPendientes(c);
     const adm=rmlEsAdmin(),run=c&&c.estado==='en_curso';
+    qs('rml-reintentar').disabled=!!run||!c;
     qs('rml-acciones').style.display=adm?'flex':'none';{const av=qs('rml-aviso');if(av)av.textContent=adm?'':'Iniciar o reanudar la extracción es solo del administrador: ingresá con el usuario admin.';}qs('rml-iniciar').disabled=!!run;qs('rml-reanudar').disabled=!(c&&(c.estado==='error'||run));
   }catch(e){
     qs('rml-estado').textContent='No se pudo leer el estado: '+e.message;RML.fallos++;
@@ -2947,6 +2951,18 @@ async function rmlRefrescar(){
   }
   const pg2=qs('page-reestructura-ml');if(!pg2||!pg2.classList.contains('active'))return;   // solo con la pantalla abierta
   clearTimeout(RML.timer);RML.timer=setTimeout(rmlRefrescar,RML.fallos?RML_ESPERAS[Math.min(RML.fallos-1,RML_ESPERAS.length-1)]:(RML.corrida&&RML.corrida.estado==='en_curso')?4000:15000);
+}
+function rmlPendientes(c){
+  const el=qs('rml-pendientes');if(!el)return;
+  if(!c||!c.pendientes){el.innerHTML=c&&c.fallos_estado&&c.fallos_estado.error?'No se pudo calcular qué quedó sin datos: '+acEsc(c.fallos_estado.error):'';return;}
+  const n=x=>(x||0).toLocaleString('es-AR');
+  const filas=Object.entries(c.pendientes).map(([k,d])=>'<tr><td><b>'+acEsc(k)+'</b></td><td>'+n(d.ids)+'</td><td>'+n(d.con_datos)+'</td><td>'+n(d.sin_datos_pendientes)+'</td><td>'+n(d.sin_datos_rechazadas)+'</td><td>'+n(d.sin_visitas)+(d.visitas_parciales?' (+'+n(d.visitas_parciales)+' parciales)':'')+'</td><td>'+n(d.ventanas_faltantes)+'</td></tr>').join('');
+  const fe=c.fallos_estado||{};
+  const ant=(c.fallos_corridas_anteriores||[]).map(x=>acEsc(x.corrida)+': '+n(x.fallos)).join(' · ');
+  el.innerHTML='<b>Qué quedó sin datos (esta corrida)</b><table class="tbl" style="margin:6px 0"><thead><tr><th>Cuenta</th><th>Publicaciones</th><th>Con datos de ítem</th><th>Sin datos (pendientes)</th><th>Sin datos (ML las rechaza)</th><th>Sin visitas</th><th>Ventanas de ventas sin bajar</th></tr></thead><tbody>'+filas+'</tbody></table>'
+   +(fe.total!=null&&!fe.error?'Fallos de esta corrida: <b>'+n(fe.total)+'</b> · resueltos <b>'+n(fe.resuelto)+'</b> · rechazados definitivos <b>'+n(fe.definitivo)+'</b> · pendientes <b>'+n(fe.pendiente)+'</b> <span title="Los lotes de /items solo guardaron el primer id: se evalúa por ese id (aproximado)">(lotes: aproximado, por el primer id)</span>.':'')
+   +(ant?'<br>Registros de corridas anteriores (no cuentan acá): '+ant+'.':'')
+   +'<br>Lo que quede sin datos se marca «datos incompletos» y va a «revisar» en el análisis: nunca se elimina ni se toma como 0 ventas o visitas.';
 }
 async function rmlProbar(){
   const b=qs('rml-probar'),out=qs('rml-prueba');b.disabled=true;out.innerHTML='<span class="cr-sub">Probando con 5 publicaciones por cuenta, etapa por etapa… puede tardar un minuto.</span>';
@@ -2957,7 +2973,7 @@ async function rmlProbar(){
   }catch(e){out.innerHTML='<span class="cr-sub" style="color:#b91c1c">No se pudo probar: '+acEsc(e.message)+'</span>';}
   b.disabled=false;
 }
-async function rmlAccion(a){try{await rmlLlamar('/extraccion/'+a,'POST');toast(a==='iniciar'?'Extracción iniciada':'Extracción reanudada');}catch(e){toast(e.message,'error');}rmlRefrescar();}
+async function rmlAccion(a){try{if(a==='reintentar-fallos'){const r=await rmlLlamar('/extraccion/reintentar-fallos','POST');toast(r.nada?r.mensaje:'Reintentando solo lo pendiente');}else{await rmlLlamar('/extraccion/'+a,'POST');toast(a==='iniciar'?'Extracción iniciada':'Extracción reanudada');}}catch(e){toast(e.message,'error');}rmlRefrescar();}
 
 function goPage(page,el){
   // Módulos jubilados: el link viejo lleva a la pantalla nueva (Intel. Competitiva → Análisis de Competencia, vista Eventos).
