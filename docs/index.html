@@ -1950,6 +1950,9 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
       <button type="button" class="btn" id="rml-probar" onclick="rmlProbar()" title="Pide 5 publicaciones por cuenta a Mercado Libre, etapa por etapa, y muestra qué responde cada pedido (solo lectura). Conviene antes de la corrida larga.">Probar conexión</button>
     </div>
     <div id="rml-prueba" style="margin-top:12px"></div>
+    <div style="margin-top:16px"><b>Análisis (etapa 2)</b> <span class="cr-sub">sobre lo ya extraído; no pide nada a Mercado Libre ni a Ecom.</span>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin:8px 0"><button type="button" class="btn" id="rml-analizar" onclick="rmlAnalizar()">Analizar la última extracción</button><button type="button" class="btn" id="rml-excel" onclick="rmlExcel()" disabled>⬇ Excel</button></div>
+      <div id="rml-analisis" class="cr-sub"></div></div>
   </div>
 </div>
 <div id="page-posventa-ml" class="page">
@@ -2925,7 +2928,7 @@ let RML={timer:null,corrida:null,fallos:0,n401:0};
 const RML_ESPERAS=[3000,6000,12000,30000];   // tras errores seguidos: espera creciente (3, 6, 12, 30 s); un 401 se reintenta una sola vez
 function rmlEsAdmin(){return !SESION||!!(SESION.usuario&&SESION.usuario.rol==='admin');}   // sin sesión = ERP abierto (sin usuarios): alcanza X-ERP-Key; con usuarios, solo admin (el backend lo exige)
 async function rmlLlamar(ruta,metodo){const bu=getBackendUrl();if(!bu)throw new Error('Falta la URL del backend en Configuración.');const r=await fetch(bu+'/reestructura-ml'+ruta,{method:metodo||'GET',headers:{'Content-Type':'application/json'},body:metodo==='POST'?'{}':undefined});const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(d.detail||('Error '+r.status));e.status=r.status;throw e;}return d;}
-async function rmlEntrar(){clearTimeout(RML.timer);RML.fallos=0;RML.n401=0;await rmlRefrescar();}
+async function rmlEntrar(){clearTimeout(RML.timer);RML.fallos=0;RML.n401=0;await rmlRefrescar();rmlAnalisisLeer();}
 async function rmlRefrescar(){
   const pg=qs('page-reestructura-ml');if(!pg||!pg.classList.contains('active'))return;
   try{
@@ -2943,7 +2946,7 @@ async function rmlRefrescar(){
     }
     rmlPendientes(c);
     const adm=rmlEsAdmin(),run=c&&c.estado==='en_curso';
-    qs('rml-reintentar').disabled=!!run||!c;
+    qs('rml-reintentar').disabled=!!run||!c;{const ba=qs('rml-analizar');if(ba){ba.disabled=!!run||!c;ba.style.display=adm?'':'none';}}
     qs('rml-acciones').style.display=adm?'flex':'none';{const av=qs('rml-aviso');if(av)av.textContent=adm?'':'Iniciar o reanudar la extracción es solo del administrador: ingresá con el usuario admin.';}qs('rml-iniciar').disabled=!!run;qs('rml-reanudar').disabled=!(c&&(c.estado==='error'||run));
   }catch(e){
     qs('rml-estado').textContent='No se pudo leer el estado: '+e.message;RML.fallos++;
@@ -2952,6 +2955,19 @@ async function rmlRefrescar(){
   const pg2=qs('page-reestructura-ml');if(!pg2||!pg2.classList.contains('active'))return;   // solo con la pantalla abierta
   clearTimeout(RML.timer);RML.timer=setTimeout(rmlRefrescar,RML.fallos?RML_ESPERAS[Math.min(RML.fallos-1,RML_ESPERAS.length-1)]:(RML.corrida&&RML.corrida.estado==='en_curso')?4000:15000);
 }
+function rmlAnalisisDibujar(r){
+  const el=qs('rml-analisis');if(!el)return;
+  if(!r){el.textContent='Todavía no se corrió el análisis de esta extracción.';qs('rml-excel').disabled=true;return;}
+  qs('rml-excel').disabled=false;const n=x=>(x||0).toLocaleString('es-AR');
+  const filas=Object.entries(r.por_cuenta).map(([k,d])=>'<tr><td><b>'+acEsc(k)+'</b></td><td>'+n(d.publicaciones)+'</td><td>'+Object.entries(d.clases).map(([a,b])=>acEsc(a)+' '+n(b)).join(' · ')+'</td><td>'+Object.entries(d.decisiones).map(([a,b])=>acEsc(a)+' '+n(b)).join(' · ')+'</td><td>'+n(d.datos_incompletos)+'</td></tr>').join('');
+  el.innerHTML=(r.estado_corrida!=='completa'?'<b>⚠ La extracción figura «'+acEsc(r.estado_corrida)+'»: el análisis puede estar incompleto.</b><br>':'')
+   +'<table class="tbl" style="margin:6px 0"><thead><tr><th>Cuenta</th><th>Publicaciones</th><th>Clases</th><th>Decisión propuesta</th><th>Datos incompletos</th></tr></thead><tbody>'+filas+'</tbody></table>'
+   +'Sin match de SKU: <b>'+n(r.sin_match)+'</b> · variantes sin resolver: <b>'+n(r.variantes_sin_resolver)+'</b> · SKUs en ambas cuentas: <b>'+n(r.skus_en_ambas)+'</b> · margen calculado en <b>'+n(r.margen_calculado)+'</b> de '+n(r.total)+' (margen negativo: '+n(r.margen_negativo)+') · TC '+n(r.tc&&r.tc.tc)+' ('+acEsc((r.tc&&r.tc.origen)||'')+')'
+   +'<br>Criterios de ML: '+acEsc(r.origen_criterios||'')+'<br>Las propuestas son solo lectura: nada se escribe en ML ni en Ecom. Lo que falta o no se pudo cruzar va a «revisar», nunca se elimina solo.';
+}
+async function rmlAnalisisLeer(){try{rmlAnalisisDibujar((await rmlLlamar('/analisis')).resumen);}catch(e){const el=qs('rml-analisis');if(el)el.textContent=e.status===404?'Todavía no hay una extracción para analizar.':'No se pudo leer el análisis: '+e.message;}}
+async function rmlAnalizar(){const b=qs('rml-analizar');b.disabled=true;qs('rml-analisis').textContent='Analizando…';try{rmlAnalisisDibujar((await rmlLlamar('/analisis/ejecutar','POST')).resumen);toast('Análisis listo');}catch(e){qs('rml-analisis').textContent=e.message;toast(e.message,'error');}b.disabled=false;}
+async function rmlExcel(){try{const bu=getBackendUrl();if(!bu)throw new Error('Falta la URL del backend en Configuración.');const r=await fetch(bu+'/reestructura-ml/analisis/excel');if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.detail||('Error '+r.status));}const u=URL.createObjectURL(await r.blob());const a=document.createElement('a');a.href=u;a.download='reestructura_ml.xlsx';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),5000);}catch(e){toast(e.message,'error');}}
 function rmlPendientes(c){
   const el=qs('rml-pendientes');if(!el)return;
   if(!c||!c.pendientes){el.innerHTML=c&&c.fallos_estado&&c.fallos_estado.error?'No se pudo calcular qué quedó sin datos: '+acEsc(c.fallos_estado.error):'';return;}
