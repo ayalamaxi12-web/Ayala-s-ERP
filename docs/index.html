@@ -8777,8 +8777,10 @@ function histExtra(data,data2,usar,ctxFn,cfg){
   const cats={};
   new Set([...Object.keys(a1.cat),...Object.keys(a2.cat)]).forEach(c=>{
     const p1=lado(a1.cat[c]),p2=lado(a2.cat[c]),set=skusDe[c]||new Set();let t=0,e=0,g=0,con=0,sin=0;
-    set.forEach(s=>{const k=st(s);if(k){t+=k.t;e+=k.e;g+=k.g;con++;if(k.g<=0)sin++;}});
-    cats[c]={p1,p2,tVar:histVarPct(p1.ticket,p2.ticket),stock:con?{t,e,g,con,total:set.size,sin}:null};
+    const sinLista=[];
+    set.forEach(s=>{const k=st(s);if(k){t+=k.t;e+=k.e;g+=k.g;con++;if(k.g<=0){sin++;sinLista.push({sku:s,g:k.g,f1:a1.sku[s]?a1.sku[s].fact:0,f2:a2.sku[s]?a2.sku[s].fact:0});}}});
+    sinLista.sort((x,y)=>(y.f1>0)-(x.f1>0)||(y.f1+y.f2)-(x.f1+x.f2));   // primero los que vendieron en P1 (vendían y se quedaron sin stock), luego los que solo vendieron en P2
+    cats[c]={p1,p2,tVar:histVarPct(p1.ticket,p2.ticket),stock:con?{t,e,g,con,total:set.size,sin,sinP1:sinLista.filter(x=>x.f1>0).length,sinLista}:null};
   });
   return {skus,cats,cfg,dias1};
 }
@@ -8792,14 +8794,16 @@ function _histCols(usar,sku){const c=[['Stock Táctica',_HIST_TIT_STOCK],['Stock
 function _histThs(usar,sku,estilo){return _histCols(usar,sku).map(([l,t])=>'<th'+(estilo?' style="'+estilo+'"':'')+' title="'+t+'">'+l+'</th>').join('');}
 function _histN(v){return v==null?'-':fmtN(v);}
 function _histVarHTML(v){return v==null?'-':'<span style="color:'+(v>=0?'var(--green)':'var(--red)')+';font-size:9px">'+(v>=0?'↑':'↓')+Math.abs(v).toFixed(1)+'%</span>';}
-function _histTds(x,usar,sku,estilo){
+function _histTds(x,usar,sku,estilo,catId){
   const td=(h,t,c)=>'<td class="mono" style="'+estilo+(c?';'+c:'')+'"'+(t?' title="'+t+'"':'')+'>'+h+'</td>';
   let h='';const s=x&&x.stock;
   if(!s)h+=td('—','Sin dato de stock: el SKU no está en el Sheet de stock o el Sheet no se cargó (falta la API key de Sheets o falló la lectura).')+td('—','')+td('—','');
   else{
     const col=!sku?'':x.flag==='rojo'?'var(--red)':x.flag==='amarillo'?'var(--yellow)':'';
     const tit=sku?(x.flag==='rojo'?'Stock total 0 o negativo. ':x.flag==='amarillo'?'Stock bajo respecto de la venta del período. ':'')+_HIST_TIT_STOCK:_HIST_TIT_STOCK+' Suma de '+s.con+' de '+s.total+' SKUs con dato; '+s.sin+' sin stock hoy.';
-    h+=td(_histN(s.t),_HIST_TIT_STOCK)+td(_histN(s.e),_HIST_TIT_STOCK)+td('<b>'+_histN(s.g)+'</b>'+(!sku&&s.sin?' <span style="color:var(--red);font-size:8px">('+s.sin+' sin stock)</span>':''),tit,col?'color:'+col+';font-weight:700'+(sku&&x.flag==='rojo'?';background:rgba(220,38,38,.12)':sku?';background:rgba(234,179,8,.15)':''):'');
+    const sinTit='SKUs de la categoría con stock total ≤ 0 hoy (Total del Sheet de stock, columna G; incluye negativos). Universo: todos los SKUs con ventas en P1 o P2 en la categoría, no solo los visibles; los que no figuran en el Sheet no se cuentan. Tocá para ver solo esos SKUs.';
+    const sinHtml=!sku&&s.sin?(catId?' <a href="#" onclick="event.stopPropagation();histVerSinStock(\''+catId+'\',\'sin\');return false" title="'+sinTit+'" style="color:var(--red);font-size:8px;text-decoration:underline">('+s.sin+' sin stock)</a>':' <span style="color:var(--red);font-size:8px" title="'+sinTit+'">('+s.sin+' sin stock)</span>'):'';
+    h+=td(_histN(s.t),_HIST_TIT_STOCK)+td(_histN(s.e),_HIST_TIT_STOCK)+td('<b>'+_histN(s.g)+'</b>'+sinHtml,tit,col?'color:'+col+';font-weight:700'+(sku&&x.flag==='rojo'?';background:rgba(220,38,38,.12)':sku?';background:rgba(234,179,8,.15)':''):'');
   }
   const ts=(p)=>p.nSinU?' Hay '+p.nSinU+' orden(es) sin dato de unidades, no incluidas.':'';
   if(usar){h+=td(_histN(x.p1.unid)+' / '+_histN(x.p2.unid),_HIST_TIT_UNID+ts(x.p1)+ts(x.p2))
@@ -8853,17 +8857,22 @@ function buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,ren
     html+='<td><div style="display:flex;align-items:center;gap:6px"><div style="width:60px;height:3px;background:var(--border);border-radius:2px;overflow:hidden"><div style="width:'+pct+'%;height:100%;background:var(--accent);border-radius:2px"></div></div><span style="font-size:9px;font-family:DM Mono,monospace;color:var(--text2)">'+pct+'%</span></div></td>';
     html+='<td><span class="badge '+_rentBadgeClass(rp1)+'">'+(rp1*100).toFixed(1)+'%</span></td>';
     if(useComparison)html+='<td>'+(rp2!==null?'<span class="badge '+_rentBadgeClass(rp2)+'">'+(rp2*100).toFixed(1)+'%</span>':'-')+'</td>';
-    if(extra&&extra.cats[cat])html+=_histTds(extra.cats[cat],useComparison,false,'font-size:10px');
+    if(extra&&extra.cats[cat])html+=_histTds(extra.cats[cat],useComparison,false,'font-size:10px',catId);
     html+='</tr>';
     // Filas colapsables de SKU
     html+='<tr id="'+catId+'" style="display:none"><td colspan="'+((useComparison?8:6)+(extra?_histCols(useComparison,false).length:0))+'" style="padding:0">';
+    html+='<div id="'+catId+'-bn" style="display:none;padding:6px 10px;font-size:10px;background:rgba(220,38,38,.08)"></div>';
     html+='<table style="width:100%;background:var(--surface2)"><thead><tr style="background:rgba(0,157,188,0.08)">';
     html+='<th style="padding:5px 10px;font-size:9px;color:var(--text3)">SKU</th>';
     html+='<th style="padding:5px 10px;font-size:9px;color:var(--text3)">Facturación P1</th>';
     if(useComparison){html+='<th style="padding:5px 10px;font-size:9px;color:var(--text3)">Facturación P2</th><th style="padding:5px 10px;font-size:9px;color:var(--text3)">Var.</th>';}
     html+=useComparison?'<th style="padding:5px 10px;font-size:9px;color:var(--text3)">Rent. % P1</th><th style="padding:5px 10px;font-size:9px;color:var(--text3)">Rent. % P2</th>':'<th style="padding:5px 10px;font-size:9px;color:var(--text3)">Rent. %</th>';
-    html+='<th style="padding:5px 10px;font-size:9px;color:var(--text3)">% cat</th>'+(extra?_histThs(useComparison,true,'padding:5px 10px;font-size:9px;color:var(--text3)'):'')+'</tr></thead><tbody>';
-    topSkus.forEach(([sku,sv])=>{
+    const sc=extra&&extra.cats[cat]&&extra.cats[cat].stock,sinL=sc?sc.sinLista:[],topSet=new Set(topSkus.map(x=>x[0])),sinSet=new Set(sinL.map(x=>x.sku)),vP1=new Set(sinL.filter(x=>x.f1>0).map(x=>x.sku));
+    const thEst='padding:5px 10px;font-size:9px;color:var(--text3)';
+    let thsSku=extra?_histThs(useComparison,true,thEst):'';
+    if(extra)thsSku=thsSku.replace('<th style="'+thEst+'" title="'+_HIST_TIT_STOCK+'">Stock Total</th>','<th style="'+thEst+';cursor:pointer;text-decoration:underline dotted" title="Ordenar por stock total de menor a mayor (quiebres arriba). Tocá de nuevo para volver al orden por facturación." onclick="event.stopPropagation();histOrdenStock(\''+catId+'\')">Stock Total ⇅</th>');
+    html+='<th style="padding:5px 10px;font-size:9px;color:var(--text3)">% cat</th>'+thsSku+'</tr></thead><tbody id="'+catId+'-tb">';
+    const filaSku=(sku,sv,oculta,idx)=>{
       const sv2=skuMap2[sku]||0;
       const svCombinado=sv+sv2;
       const sp=factCombinado>0?(svCombinado/factCombinado*100).toFixed(1):0;
@@ -8877,13 +8886,16 @@ function buildTopCatsHTML(topCats,data,data2,useComparison,totalFact,rentMap,ren
         const skuRent2=(data2||[]).filter(d=>d.skus&&d.skus.some(s=>s===sku)).reduce((s,d)=>s+d.rentabilidad,0);
         skuRentPct2=(skuSin2[sku]||0)>0?(skuRent2/skuSin2[sku]*100):null;
       }
-      html+='<tr><td style="padding:4px 10px;font-family:DM Mono,monospace;font-size:9px;color:var(--accent)">'+sku+'</td>';
+      const gS=extra&&extra.skus[sku]&&extra.skus[sku].stock?extra.skus[sku].stock.g:null;
+      html+='<tr data-sku="1" data-sin="'+(sinSet.has(sku)?1:0)+'" data-v1="'+(vP1.has(sku)?1:0)+'" data-extra="'+(oculta?1:0)+'" data-i="'+idx+'" data-g="'+(gS==null?'':gS)+'"'+(oculta?' style="display:none"':'')+'><td style="padding:4px 10px;font-family:DM Mono,monospace;font-size:9px;color:var(--accent)">'+sku+(sinSet.has(sku)&&!vP1.has(sku)&&useComparison?' <span style="font-size:8px;color:var(--text3)" title="Sin ventas en P1: solo vendió en P2">sin ventas P1</span>':'')+'</td>';
       html+='<td style="padding:4px 10px;font-family:DM Mono,monospace;font-size:9px">'+(sv?fmt$(sv):'-')+'</td>';
       if(useComparison){html+='<td style="padding:4px 10px;font-family:DM Mono,monospace;font-size:9px">'+(sv2?fmt$(sv2):'-')+'</td><td style="padding:4px 10px">'+svarStr+'</td>';}
       html+='<td style="padding:4px 10px;font-size:9px;font-family:DM Mono,monospace;font-weight:700;color:'+_rentInlineColor(skuRentPct1)+'">'+skuRentPct1.toFixed(1)+'%</td>';
       if(useComparison)html+='<td style="padding:4px 10px;font-size:9px;font-family:DM Mono,monospace;font-weight:700;color:'+(skuRentPct2!==null?_rentInlineColor(skuRentPct2):'var(--text3)')+'">'+(skuRentPct2!==null?skuRentPct2.toFixed(1)+'%':'-')+'</td>';
       html+='<td style="padding:4px 10px;font-size:9px;color:var(--text3);font-family:DM Mono,monospace">'+sp+'%</td>'+(extra&&extra.skus[sku]?_histTds(extra.skus[sku],useComparison,true,'padding:4px 10px;font-size:9px'):'')+'</tr>';
-    });
+    };
+    topSkus.forEach(([sku,sv],i)=>filaSku(sku,sv,false,i));
+    sinL.filter(x=>!topSet.has(x.sku)).forEach((x,i)=>filaSku(x.sku,skuMap[x.sku]||0,true,topSkus.length+i));   // los sin stock que no están entre los 15 de la tabla: ocultos hasta filtrar
     html+='</tbody></table></td></tr>';
   });
   html+='</tbody></table></div></div>';
@@ -9039,6 +9051,29 @@ function renderDashboard(inst){
   else{dashCharts.diario=newDiario;dashCharts.canal=newCanal;dashCharts.donut=newDonut;}
 }
 
+// Orden por stock total: de menor a mayor con los SIN dato al final (nunca como 0); estable por el orden original. Pura (se prueba con node).
+function histOrdenarPorStock(items){return items.map((x,k)=>({g:x.g,i:x.i!=null?x.i:k,k})).sort((a,b)=>{const na=a.g==null||a.g==='',nb=b.g==null||b.g==='';return na-nb||(na?0:a.g-b.g)||a.i-b.i;}).map(x=>x.k);}
+// Filtro de la categoría por «sin stock»: modo 'sin' = todos, 'sin1' = vendieron en P1 (vendían y se quedaron sin stock), 'sin0' = sin ventas en P1 (solo vendieron en P2). Pura.
+function histFiltroSinStock(fila,modo){if(!modo)return fila.extra!==1;if(!fila.sin)return false;return modo==='sin'||(modo==='sin1'?fila.v1===1:fila.v1===0);}
+function histFilasDe(catId){const tb=document.getElementById(catId+'-tb');return tb?Array.from(tb.querySelectorAll('tr[data-sku]')):[];}
+function histVerSinStock(catId,modo){
+  const row=document.getElementById(catId),arr=document.getElementById('arr-'+catId);if(!row)return;
+  if(row.style.display==='none'){row.style.display='table-row';if(arr)arr.textContent='▼';}
+  const fs=histFilasDe(catId);let n={sin:0,sin1:0,sin0:0};
+  fs.forEach(r=>{const f={sin:r.dataset.sin==='1',v1:+r.dataset.v1,extra:+r.dataset.extra};r.style.display=histFiltroSinStock(f,modo)?'':'none';});
+  fs.forEach(r=>{if(r.dataset.sin==='1'){n.sin++;if(r.dataset.v1==='1')n.sin1++;else n.sin0++;}});
+  const bn=document.getElementById(catId+'-bn');if(!bn)return;
+  if(!modo){bn.style.display='none';bn.innerHTML='';return;}
+  const b=(m,t)=>'<a href="#" onclick="histVerSinStock(\''+catId+'\',\''+m+'\');return false" style="margin-right:10px;'+(m===modo?'font-weight:700;':'')+'text-decoration:underline">'+t+'</a>';
+  bn.style.display='block';
+  bn.innerHTML='<b>Sin stock hoy (stock total ≤ 0): '+n.sin+' SKU</b> · '+b('sin','Todos ('+n.sin+')')+b('sin1','Vendieron en P1 ('+n.sin1+')')+(n.sin0?b('sin0','Sin ventas en P1, solo P2 ('+n.sin0+')'):'')+' <button type="button" class="btn" style="font-size:9px;padding:2px 10px" onclick="histVerSinStock(\''+catId+'\')">Ver todos los SKUs</button>';
+}
+function histOrdenStock(catId){
+  const tb=document.getElementById(catId+'-tb');if(!tb)return;const fs=histFilasDe(catId);if(!fs.length)return;
+  const porStock=tb.dataset.orden==='stock';tb.dataset.orden=porStock?'':'stock';
+  const idx=porStock?fs.map((r,k)=>({g:null,i:+r.dataset.i,k})).sort((a,b)=>a.i-b.i).map(x=>x.k):histOrdenarPorStock(fs.map(r=>({g:r.dataset.g===''?null:Number(r.dataset.g),i:+r.dataset.i})));
+  idx.forEach(k=>tb.appendChild(fs[k]));
+}
 function toggleCatSkus(id){
   const row=document.getElementById(id);
   const arr=document.getElementById('arr-'+id);
