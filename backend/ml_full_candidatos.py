@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Callable
 
-from ml_full import MLFullClient, _sku_de_item
+from ml_full import MLFullClient, _sku_de_item, items_multiget
 from ml_ofertas import ventas_por_item
 
 _jobs: dict[str, dict] = {}
@@ -40,9 +40,7 @@ def detectar_candidatos_full(
     for i in range(0, len(ids), 20):
         if progreso_cb:
             progreso_cb(i, len(ids), "candidatos")
-        d = ml._get("https://api.mercadolibre.com/items", {
-            "ids": ",".join(ids[i:i + 20]),
-            "attributes": "id,title,permalink,seller_custom_field,available_quantity,attributes,shipping,status"}, headers)
+        d = items_multiget(ml, ids[i:i + 20], cuenta, "id,title,permalink,seller_custom_field,available_quantity,attributes,shipping,status", headers)
         for e in (d or []):
             it = e.get("body") if isinstance(e, dict) and "body" in e else e
             if not it:

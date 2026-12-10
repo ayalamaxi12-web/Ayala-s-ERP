@@ -155,6 +155,84 @@ def _get_real(url: str, params: dict, headers: dict):
     raise MLCuotaAgotada(ultimo or 429)
 
 
+# ── Lectura de `GET /items?ids=` aislando las publicaciones que ML no deja leer (403) ──
+# Basta UNA publicación bloqueada (ajena, en revisión, moderada…) para que ML rechace con 403 el lote entero de 20. Esta es la ÚNICA puerta para esa lectura: la usan todas las pantallas
+# (Full, Mis publicaciones, ofertas, competencia, candidatos, Cyber). El lote se parte a la mitad hasta aislar la publicación; esa se prueba con el token de la otra cuenta y, si tampoco,
+# queda anotada en `ml.items_sin_acceso` («sin permiso») y el resto se lee igual. Nunca levanta por un 403 (si se agota el tope de consultas extra, el sub-lote queda anotado «no aislada»).
+# Solo lectura. Los tokens los maneja `ml._token` (rotan: no se copian).
+PRESUPUESTO_ITEMS_403 = 1500
+TTL_SIN_PERMISO_SEG = 1800
+_SIN_PERMISO: dict[str, float] = {}      # item_id -> cuándo dio 403 aislado (de este proceso): en la próxima lectura no se vuelve a probar durante TTL_SIN_PERMISO_SEG
+MOTIVO_403 = "ML respondió 403 (sin acceso a esta publicación)"
+
+
+def _es_403(e: BaseException) -> bool:
+    return isinstance(e, requests.HTTPError) and getattr(getattr(e, "response", None), "status_code", None) == 403
+
+
+def items_multiget(ml, lote: list[str], cuenta: str, campos: str, headers: dict | None = None, *, reloj=time.time) -> list:
+    """`GET /items?ids=` de un lote (hasta 20) con `attributes=campos` (el cliente lo saca y recorta: ver `ml_items_compat`). Devuelve la lista de entradas como ML ({code, body}).
+    `ml` es cualquier cliente con `_get` y `_token` (MLFullClient y derivados, o un doble de pruebas). Las publicaciones sin permiso quedan en `ml.items_sin_acceso`
+    ([{item_id, cuenta, motivo}]), sin repetirse."""
+    anotadas = ml.__dict__.setdefault("items_sin_acceso", [])
+    if "_presupuesto_items_403" not in ml.__dict__:
+        ml.__dict__["_presupuesto_items_403"] = PRESUPUESTO_ITEMS_403
+    headers = headers or {"Authorization": f"Bearer {ml._token(cuenta)}"}
+    ya = {x["item_id"] for x in anotadas}
+
+    def anotar(iid: str, motivo: str) -> None:
+        if iid not in ya:
+            ya.add(iid)
+            anotadas.append({"item_id": iid, "cuenta": cuenta, "motivo": motivo})
+
+    ahora = reloj()
+    sanos = []
+    for iid in lote:
+        t = _SIN_PERMISO.get(iid)
+        if t is not None and ahora - t < TTL_SIN_PERMISO_SEG:
+            anotar(iid, MOTIVO_403 + " · recordada de una lectura reciente")
+        else:
+            sanos.append(iid)
+    otras = [c for c in SELLERS if c != cuenta]
+
+    def pedir(ids: list[str], hdrs: dict) -> list:
+        return ml._get("https://api.mercadolibre.com/items", {"ids": ",".join(ids), "attributes": campos}, hdrs) or []
+
+    def leer(ids: list[str]) -> list:
+        try:
+            return pedir(ids, headers)
+        except requests.HTTPError as e:
+            if not _es_403(e):
+                raise
+        if len(ids) == 1:
+            for otra in otras:                                    # puede ser una publicación de la otra cuenta: se prueba con su token
+                try:
+                    return pedir(ids, {"Authorization": f"Bearer {ml._token(otra)}"})
+                except requests.HTTPError as e2:
+                    if not _es_403(e2):
+                        raise
+                except Exception:  # noqa: BLE001 -- sin token de la otra cuenta: se sigue sin él
+                    pass
+            _SIN_PERMISO[ids[0]] = reloj()
+            anotar(ids[0], MOTIVO_403)
+            return []
+        if ml.__dict__["_presupuesto_items_403"] <= 0:
+            for iid in ids:
+                anotar(iid, "ML respondió 403 y no se pudo aislar cuál (tope de consultas)")
+            return []
+        ml.__dict__["_presupuesto_items_403"] -= 2
+        m = len(ids) // 2
+        return leer(ids[:m]) + leer(ids[m:])
+
+    return leer(sanos) if sanos else []
+
+
+def resumen_sin_permiso(ml, limite: int = 60) -> dict:
+    """Para mostrar en pantalla: {total, items: [{item_id, cuenta, motivo}] (hasta `limite`)}."""
+    xs = list(getattr(ml, "items_sin_acceso", None) or [])
+    return {"total": len(xs), "items": xs[:limite]}
+
+
 @dataclass
 class ItemFullML:
     """Una fila = una variación (o el ítem entero si no tiene variaciones)
@@ -182,7 +260,7 @@ class MLFullClient:
         self.sin_acceso: list[dict] = []
         self._presupuesto_403 = 150
         self.items_sin_acceso: list[dict] = []      # publicaciones (`/items`) que ML no dejó leer (403): se saltean y se informan
-        self._presupuesto_items_403 = 300
+        self._presupuesto_items_403 = PRESUPUESTO_ITEMS_403
 
     def _operaciones_lote(self, cuenta: str, headers: dict, lote: list[str], desde: str, hasta: str, tipo: str) -> list[dict] | None:
         """Todas las operaciones de UN lote de `inventory_id` (con paginado `scroll`), reducidas a los campos que se usan. `None` = el lote falló
@@ -285,21 +363,8 @@ class MLFullClient:
         return salida
 
     def _lote_items_full(self, lote: list[str], cuenta: str, headers: dict) -> list:
-        """`GET /items?ids=` de un lote. Basta UNA publicación que ML no deje leer (ajena a la cuenta, bloqueada, en revisión…) para que rechace el lote entero con 403: se parte
-        el lote hasta aislarla, se saltea (queda en `items_sin_acceso`) y el resto se lee igual."""
-        try:
-            return self._get("https://api.mercadolibre.com/items", {"ids": ",".join(lote), "attributes": "id,title,inventory_id,seller_custom_field,variations,shipping,attributes"}, headers) or []
-        except requests.HTTPError as e:
-            if getattr(e.response, "status_code", None) != 403:
-                raise
-            if len(lote) == 1:
-                self.items_sin_acceso.append({"item_id": lote[0], "cuenta": cuenta, "motivo": "ML respondió 403 (sin acceso a esta publicación)"})
-                return []
-            if self._presupuesto_items_403 <= 0:
-                raise
-            self._presupuesto_items_403 -= 2
-            mitad = len(lote) // 2
-            return self._lote_items_full(lote[:mitad], cuenta, headers) + self._lote_items_full(lote[mitad:], cuenta, headers)
+        """`GET /items?ids=` de un lote con los campos de Full. Un 403 no tira el lote: ver `items_multiget` (parte el lote, prueba la otra cuenta y anota la publicación en `items_sin_acceso`)."""
+        return items_multiget(self, lote, cuenta, "id,title,inventory_id,seller_custom_field,variations,shipping,attributes", headers)
 
     def stock_fulfillment(self, inventory_id: str, cuenta: str) -> dict:
         headers = {"Authorization": f"Bearer {self._token(cuenta)}"}
