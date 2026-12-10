@@ -25,7 +25,7 @@ def test_lote_de_envios_de_referencia(monkeypatch):
     monkeypatch.setattr(mo, "costo_envio_real_item", lambda ml, item, cuenta, memo=None: {"cost_type": "free", "costo_envio_real": 8500.0, "orden_id": 9, "fecha_venta": "2026-11-10"})
     r = main._costos_envio_lote_sync([{"item_id": "MLA1", "cuenta": "IT"}, {"item_id": "MLA2", "cuenta": "IT"}])
     assert r["costos"] == {"MLA1": {"cost_type": "free", "costo_envio_real": 8500.0, "fecha_venta": "2026-11-10"}}
-    assert r["estado"] == {"requeridos": 2, "resueltos": 1, "sin_venta": 1, "barrido_hecho": True}
+    assert r["estado"] == {"requeridos": 2, "resueltos": 1, "sin_venta": 1, "barrido_hecho": True, "motivos": {"sin_venta_60d": 1, "sin_shipping": 0, "fallo": {}, "pendiente": 0}}
     mo._ultima_venta_cache.clear()
     assert main._costos_envio_lote_sync([{"item_id": "MLA1"}])["estado"]["barrido_hecho"] is False      # sin barrido no hay referencia
 

@@ -1843,7 +1843,17 @@ def costo_envio_real_item(ml: MLFullClient, item_id: str, cuenta: str, memo: dic
     (todavía no corrido, o sin ventas recientes)."""
     entrada = _ultima_venta_cache.get(item_id)
     if not entrada:
-        return None
+        # Fuente real: la base (tarea diaria `ml_envios`, sobrevive a deploys). Con costo guardado no se pide nada a ML; si la fila tiene el envío pendiente o falló, se
+        # resuelve en vivo como antes; sin fila (sin venta pagada en 60 días) o sin shipping_id (carrito/pack) no hay dato.
+        import ml_envios
+        fila = ml_envios.buscar(item_id)
+        if not fila:
+            return None
+        if fila["estado"] == "ok" and fila["costo_envio_real"] is not None:
+            return {"cost_type": fila["cost_type"], "costo_envio_real": fila["costo_envio_real"], "orden_id": fila["orden_id"], "fecha_venta": fila["fecha"]}
+        if not fila["shipping_id"]:
+            return None
+        entrada = {"shipping_id": fila["shipping_id"], "orden_id": fila["orden_id"], "fecha": fila["fecha"]}
     costo = costo_envio_real(ml, cuenta, entrada["shipping_id"], memo)
     return {**costo, "orden_id": entrada["orden_id"], "fecha_venta": entrada["fecha"]}
 
