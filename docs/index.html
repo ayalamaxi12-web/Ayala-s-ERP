@@ -109,6 +109,16 @@ input[type=date]:focus,input[type=text]:focus,select.fi:focus{border-color:var(-
 #ac-main{display:flex;gap:14px;align-items:flex-start;}
 .ac-aside{position:sticky;top:70px;flex:none;width:420px;max-height:calc(100vh - 82px);overflow-y:auto;background:var(--surface);border:1px solid var(--accent);border-radius:var(--r-tarjeta);padding:12px 14px;font-family:'DM Mono',monospace;font-size:11px;}
 .table-wrap tr.ac-sel td{background:rgba(0,157,188,.09);}
+.lm-quien{display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:12px}.lm-mis{display:flex;gap:6px;align-items:center;cursor:pointer}
+.lm-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}.lm-tab{flex:1 1 150px;text-align:left;padding:10px 12px;border:1px solid var(--border);border-radius:var(--r-recuadro);background:var(--surface);cursor:pointer;font-family:inherit;color:var(--text)}
+.lm-tab[aria-selected=true]{border-color:var(--accent);box-shadow:var(--sombra-tarjeta,none)}.lm-tab[disabled]{opacity:.5;cursor:not-allowed}.lm-tab b{display:block;font-size:12px}.lm-tab small{color:var(--text3);font-size:10px}
+.lm-barra{height:5px;border-radius:99px;background:var(--border);margin-top:6px;overflow:hidden}.lm-barra i{display:block;height:100%;background:var(--accent)}
+.lm-filtros{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:10px}.lm-filtros label{display:flex;flex-direction:column;gap:2px;font-size:10px;color:var(--text3)}
+.lm-filtros input,.lm-filtros select{font-size:12px;padding:4px 6px;min-height:32px!important;width:auto}.lm-filtros input[size="5"]{width:72px}.lm-tabla td select{font-size:11px;padding:2px 4px;max-width:104px}.lm-chip{border:1px solid var(--border);border-radius:var(--r-chip);padding:4px 10px;font-size:11px;cursor:pointer;background:transparent;color:var(--text2)}.lm-chip[aria-pressed=true]{background:var(--accent);color:#fff;border-color:var(--accent)}
+.lm-tabla{width:100%;border-collapse:collapse;font-size:11px}.lm-tabla th{text-align:left;font-size:10px;color:var(--text3);padding:4px 6px;white-space:nowrap}.lm-tabla td{padding:5px 6px;border-top:1px solid var(--border);vertical-align:top}
+.lm-tabla td.n{text-align:right;font-family:'DM Mono',monospace}.lm-tit{max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.lm-aviso{display:inline-block;font-size:9px;padding:1px 6px;border-radius:99px;background:rgba(217,164,0,.18);color:var(--yellow,#9a7400);margin-left:4px}
+.lm-barra-acc{position:sticky;bottom:0;display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:8px 10px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-recuadro);margin:8px 0}
+.lm-confirm{border:2px solid var(--accent);border-radius:var(--r-recuadro);padding:12px;margin:8px 0;background:var(--surface)}.lm-confirm .alerta{border-left:4px solid var(--red,#c0392b);padding:6px 10px;margin:8px 0;font-size:12px}
 .ac-frow{display:grid;grid-template-columns:86px 88px 1fr auto;gap:6px;align-items:center;padding:3px 0;border-bottom:1px solid rgba(30,37,53,.7);}
 .ac-frow input{width:100%;min-width:0;background:var(--surface2);border:1px solid var(--border);border-radius:var(--r-control);padding:3px 6px;color:var(--text);font-family:'DM Mono',monospace;font-size:11px;text-align:right;}
 .ac-sel2{background:var(--surface2);border:1px solid var(--border);color:var(--text2);border-radius:var(--r-control);font-size:10px;padding:2px 3px;width:78px;font-family:'DM Mono',monospace;}
@@ -1132,6 +1142,7 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
     <a href="#" class="sidebar-item" data-page="campanas-ml" data-mod="ml" onclick="goPage('campanas-ml',this);return false;"><span class="icon" data-ico="megaphone" aria-hidden="true"></span>Campañas ML</a>
     <a href="#" class="sidebar-item" data-page="analisis-competencia" data-mod="ml" onclick="goPage('analisis-competencia',this);return false;"><span class="icon" data-ico="search" aria-hidden="true"></span>Análisis de Competencia</a>
     <a href="#" class="sidebar-item" data-page="reestructura-ml" data-mod="ml" onclick="goPage('reestructura-ml',this);return false;"><span class="icon" data-ico="list" aria-hidden="true"></span>Reestructura ML</a>
+    <a href="#" class="sidebar-item" data-page="limpieza-ml" data-mod="ml" onclick="goPage('limpieza-ml',this);return false;"><span class="icon" data-ico="check-circle" aria-hidden="true"></span>Limpieza ML</a>
   </div>
   <div class="sidebar-section">
     <div class="sidebar-section-label">Otros markets</div>
@@ -1986,6 +1997,14 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
 </div>
 
 <!-- ACCESOS: usuarios y módulos que ve cada uno (solo admin) -->
+<div id="page-limpieza-ml" class="page">
+  <div class="cr-cab"><div><h2 class="cr-tit" style="color:var(--text)">Limpieza ML</h2><p class="cr-sub">Decidí qué publicaciones limpiar, SKU por SKU. <b>Fase 1: solo guarda decisiones en el ERP; no escribe nada en Mercado Libre.</b> Sale de lo ya extraído y analizado en Reestructura ML.</p></div>
+    <div class="lm-quien"><label for="lm-quien">Quién soy <select id="lm-quien" class="ac-sel2" onchange="lmQuienSet(this.value)" title="Queda registrado como «decidido por» en el historial"></select></label>
+      <label class="lm-mis"><input type="checkbox" id="lm-mis" onchange="lmMisSet(this.checked)"> Mis pendientes</label></div></div>
+  <div id="lm-sync" class="cr-sub" style="margin-bottom:8px"></div>
+  <div id="lm-tabs" class="lm-tabs" role="tablist"></div>
+  <div id="lm-cola"></div>
+</div>
 <div id="page-consulta-ml" class="page">
   <div class="cr-cab"><div><h2 class="cr-tit" style="color:var(--text)">Consulta ML</h2><p class="cr-sub">Solo administrador y solo lectura: no escribe en Mercado Libre ni en Ecom, no cambia ningún cálculo y no muestra tokens ni claves. Cada dato dice si está CONFIRMADO (lo devolvió ML en esta consulta o salió de órdenes reales) o es un SUPUESTO por confirmar.</p></div></div>
   <div class="card" style="margin-bottom:14px"><div class="card-title">Publicación: escalas de precio y envío</div>
@@ -2655,7 +2674,7 @@ function ico(n,sz){sz=sz||16;return `<svg aria-hidden="true" focusable="false" w
 function icoHidratar(root){(root||document).querySelectorAll('[data-ico]').forEach(e=>{if(!e.firstChild)e.innerHTML=ico(e.getAttribute('data-ico'),parseInt(e.getAttribute('data-size'))||18);});}
 icoHidratar();
 const MODULO_MK={'verificar-ml':'ml','full-ml':'ml','ofertas-margen':'ml','ofertas-ml':'ml','campanas-ml':'ml','analisis-competencia':'ml','fravega':'fravega','megatone':'megatone','oncity':'oncity'};   // páginas de la sección Mercado Libre → tema ml (barra «GLOBAL × Mercado Libre», ítem activo, botones y encabezados en amarillo/azul de ML); los demás marketplaces, cuando existan sus módulos
-const PAGINAS_ESTILO_NUEVO=new Set(['ventas-hoy','ayala-core','pricing','verificar-ecom','verificar-tactica','dashboard','historico','cobranzas','brasil','fravega','megatone','oncity','analisis-competencia','reestructura-ml','verificar-ml','full-ml','ofertas-margen','ofertas-ml','campanas-ml','intel-entidades','intel-referencias','intel-mix','distribucion','proyeccion','config','reglas','mltools']);   // páginas con la capa de estilo compartida (body[data-nuevo]); el resto sigue con el estilo oscuro viejo hasta su PR
+const PAGINAS_ESTILO_NUEVO=new Set(['ventas-hoy','ayala-core','pricing','verificar-ecom','verificar-tactica','dashboard','historico','cobranzas','brasil','fravega','megatone','oncity','analisis-competencia','reestructura-ml','verificar-ml','full-ml','ofertas-margen','ofertas-ml','campanas-ml','intel-entidades','intel-referencias','intel-mix','distribucion','proyeccion','config','reglas','mltools','limpieza-ml']);   // páginas con la capa de estilo compartida (body[data-nuevo]); el resto sigue con el estilo oscuro viejo hasta su PR
 
 // Rename visual de cuentas -- pedido de Maxx 2026-09-17: "IT"/"MT" pasan a
 // verse como "Group"/"Arg" en pantalla. SOLO texto visible -- las claves
@@ -3080,12 +3099,113 @@ function goPage(page,el){
   if(page==='full-ml')fullFotoCargar();
   if(page==='posventa-ml')posventaIniciar();
   if(page==='reestructura-ml')rmlEntrar();
+  if(page==='limpieza-ml')lmEntrar();
   if(page==='consulta-ml')cmlEntrar();
   if(page==='ofertas-ml'){ofertasTab('IT');if(ofertasData.IT.length||ofertasData.MT.length)ofertasRender();}
   if(page==='ofertas-margen'){ofmCfgLoad();if(ofmResult)ofmRender();cargarTablasML().then(()=>{if(ofmResult)ofmRender();});}
   if(page==='ayala-core'){if(!ayalaCoreLoaded)ayalaCoreLoad();ayalaCoreAutoRecalcularMontar();ayalaCoreSkuMontar();ayalaCoreMercadoMontar();acBloquesMontar();ayalaCoreTarifasCargar();}
   if(page==='pricing'&&!PR.cargado)pricingSync().then(pricingLoad);
 }
+
+// ══ LIMPIEZA ML — fase 1: decidir la limpieza de publicaciones por colas. SOLO guarda decisiones en el ERP (GET/POST /limpieza-ml/*); no escribe nada en Mercado Libre. Etapa A: cola 1 «Eliminar seguras».
+// «Quién soy» (selector de arriba, en localStorage `lm_quien`) se manda como `usuario` y queda como «decidido por» en el historial; con login activo manda la sesión.
+const LM_RESP=['Natalia','Maca','Maxi Inglese','Maxx'];
+const LM_COLAS=[['eliminar','1 · Eliminar seguras'],['sectorizacion','2 · Sectorización'],['duplicado','3 · SKUs duplicados'],['catalogo','4 · Catálogo'],['manual','5 · Revisión manual']];
+const LM={quien:'',mis:false,tab:'eliminar',pag:1,porPag:50,filtros:{estado:'pendientes',cuenta:'',categoria_id:'',estado_ml:'',pausadas_sin_stock:false,visitas_min:'',visitas_max:'',edad_min:'',responsable:'',q:'',orden:'edad'},sel:new Set(),todo:false,total:0,filas:[],paginas:1,resumen:null,cats:[],confirm:null,timer:null};
+function lmEsc(t){return acEsc(t);}
+function lmQuienGet(){try{const q=localStorage.getItem('lm_quien')||'';return LM_RESP.includes(q)?q:'';}catch(e){return '';}}
+function lmQuienSet(v){LM.quien=LM_RESP.includes(v)?v:'';try{localStorage.setItem('lm_quien',LM.quien);}catch(e){}lmCabecera();lmResumenCargar();lmColaCargar();}
+function lmMisSet(b){LM.mis=!!b;LM.pag=1;lmColaCargar();}
+// Cuerpo de filtros para el servidor: vacíos fuera (los números como enteros), «mis pendientes» = responsable yo.
+function lmFiltrosBody(f,mis){const o={};for(const k of Object.keys(f)){const v=f[k];if(v===''||v==null||v===false)continue;o[k]=['visitas_min','visitas_max','edad_min'].includes(k)?parseInt(v,10):v;}if(mis)o.mis=true;return o;}
+// Margen o visitas faltantes = «sin dato» (nunca 0).
+function lmNum(v,f){return v==null?'<span style="color:var(--text3)" title="El dato no está disponible">sin dato</span>':(f?f(v):fmtN(v));}
+async function lmLlamar(ruta,metodo,cuerpo){const bu=getBackendUrl();if(!bu)throw new Error('Falta la URL del backend en Configuración.');
+  const r=await fetch(bu+'/limpieza-ml'+ruta,{method:metodo||'GET',headers:{'Content-Type':'application/json'},body:cuerpo!==undefined?JSON.stringify(cuerpo):undefined});
+  const d=await r.json().catch(()=>({}));if(!r.ok){const det=d.detail;const e=new Error(det&&det.mensaje?det.mensaje:(typeof det==='string'?det:('Error '+r.status)));e.status=r.status;if(det&&det.codigo){e.codigo=det.codigo;e.detalle=det.detalle;}throw e;}return d;}
+function lmUsuarioQs(){return '?usuario='+encodeURIComponent(LM.quien);}
+async function lmEntrar(){LM.quien=lmQuienGet();lmCabecera();await lmResumenCargar();await lmColaCargar();}
+function lmCabecera(){const s=qs('lm-quien');if(s)s.innerHTML='<option value="">— elegí —</option>'+LM_RESP.map(n=>`<option ${n===LM.quien?'selected':''}>${lmEsc(n)}</option>`).join('');const m=qs('lm-mis');if(m)m.checked=LM.mis;}
+async function lmResumenCargar(){
+  try{LM.resumen=await lmLlamar('/resumen'+lmUsuarioQs());}catch(e){qs('lm-sync').textContent=e.message;return;}
+  const r=LM.resumen,sy=qs('lm-sync');
+  sy.innerHTML=(r.sincronizado?`Datos sincronizados: ${fmtN(r.publicaciones)} publicaciones del último análisis.`:'<b>Todavía no hay datos.</b> Corré «Analizar» en Reestructura ML y después «Sincronizar».')+
+    (rmlEsAdmin()?` <button type="button" class="btn-xs" onclick="lmSincronizar()" title="Copia el último análisis a esta pantalla. No pide nada a ML ni a Ecom y conserva las decisiones ya tomadas">Sincronizar</button>`:'');
+  lmTabsRender();
+}
+function lmTabsRender(){const r=LM.resumen;if(!r)return;
+  qs('lm-tabs').innerHTML=LM_COLAS.map(([k,t])=>{const c=r.colas[k]||{};const pc=c.total?Math.round(c.decididas/c.total*100):0;
+    return `<button type="button" role="tab" class="lm-tab" aria-selected="${LM.tab===k}" ${c.activa?'':'disabled'} onclick="lmTab('${k}')"><b>${t}</b>`+
+      (c.activa?`<small>${fmtN(c.pendientes)} pendientes · ${fmtN(c.decididas)}/${fmtN(c.total)} decididas${LM.quien?` · mías ${fmtN(c.mis_pendientes)}`:''}</small><div class="lm-barra"><i style="width:${pc}%"></i></div>`:'<small>Próxima etapa</small>')+'</button>';}).join('');}
+function lmTab(k){LM.tab=k;lmTabsRender();lmColaCargar();}
+async function lmSincronizar(){try{const r=await lmLlamar('/sincronizar','POST',{usuario:LM.quien});toast(`Sincronizado: ${r.publicaciones} publicaciones, ${r.creadas} propuestas nuevas.`);await lmResumenCargar();LM.pag=1;await lmColaCargar();}catch(e){toast(e.message,'error');}}
+async function lmColaCargar(){
+  if(LM.tab!=='eliminar'){return;}
+  const box=qs('lm-cola');if(!box)return;
+  if(LM.resumen&&!LM.resumen.sincronizado){box.innerHTML='';return;}
+  if(!LM.cats.length){try{LM.cats=(await lmLlamar('/colas/eliminar/categorias'+lmUsuarioQs())).categorias;}catch(e){}}
+  try{const d=await lmLlamar('/colas/eliminar'+lmUsuarioQs()+'&pagina='+LM.pag+'&por_pagina='+LM.porPag,'POST',lmFiltrosBody(LM.filtros,LM.mis&&!!LM.quien));
+    LM.total=d.total;LM.filas=d.filas;LM.paginas=d.paginas;}catch(e){box.innerHTML=`<div class="cr-sub">${lmEsc(e.message)}</div>`;return;}
+  lmCola1Render();
+}
+function lmFiltroSet(k,v,esperar){LM.filtros[k]=v;LM.pag=1;LM.sel.clear();LM.todo=false;LM.confirm=null;clearTimeout(LM.timer);if(esperar){LM.timer=setTimeout(lmColaCargar,350);}else lmColaCargar();}
+function lmFiltrosHtml(){const f=LM.filtros,sel=(k,ops)=>`<select onchange="lmFiltroSet('${k}',this.value)">`+ops.map(([v,t])=>`<option value="${lmEsc(v)}" ${String(f[k])===String(v)?'selected':''}>${lmEsc(t)}</option>`).join('')+'</select>';
+  return `<div class="lm-filtros">
+    <label>Cuenta${sel('cuenta',[['','Todas'],['IT','GROUP (IT)'],['MT','ARG (MT)']])}</label>
+    <label>Categoría${sel('categoria_id',[['','Todas']].concat(LM.cats.map(c=>[c.id,`${c.nombre} (${c.n})`])))}</label>
+    <label>Estado en ML${sel('estado_ml',[['','Todos'],['active','Activa'],['paused','Pausada'],['closed','Cerrada']])}</label>
+    <label>Visitas ≥<input type="text" inputmode="numeric" size="5" value="${lmEsc(f.visitas_min)}" onchange="lmFiltroSet('visitas_min',this.value,1)"></label>
+    <label>Visitas ≤<input type="text" inputmode="numeric" size="5" value="${lmEsc(f.visitas_max)}" onchange="lmFiltroSet('visitas_max',this.value,1)"></label>
+    <label>Edad ≥ (días)<input type="text" inputmode="numeric" size="5" value="${lmEsc(f.edad_min)}" onchange="lmFiltroSet('edad_min',this.value,1)"></label>
+    <label>Estado de la decisión${sel('estado',[['pendientes','Pendientes'],['decididas','Decididas'],['todas','Todas']])}</label>
+    <label>Responsable${sel('responsable',[['','Todos'],['sin','Sin asignar']].concat(LM_RESP.map(n=>[n,n])))}</label>
+    <label>Buscar<input type="text" size="16" placeholder="MLA, SKU o título" value="${lmEsc(f.q)}" oninput="lmFiltroSet('q',this.value,1)"></label>
+    <label>Ordenar${sel('orden',[['edad','Más viejas'],['visitas','Más visitas'],['ventas','Más ventas'],['categoria','Categoría'],['titulo','Título']])}</label>
+    <button type="button" class="lm-chip" aria-pressed="${!!f.pausadas_sin_stock}" onclick="lmFiltroSet('pausadas_sin_stock',!LM.filtros.pausadas_sin_stock)" title="Publicaciones pausadas en ML y sin stock">Pausadas sin stock</button></div>`;}
+function lmFilaHtml(x){const dec=x.estado!=='propuesta',marc=LM.sel.has(x.item_id)||LM.todo;
+  const av=(x.ventas_90>0?`<span class="lm-aviso" title="Vendió en los últimos 90 días: la eliminación pide una confirmación aparte">vendió 90 d</span>`:'')+(x.es_unica_activa?`<span class="lm-aviso" title="Es la única publicación activa de su SKU">única activa</span>`:'');
+  const resp=`<select onchange="lmAsignar(['${x.item_id}'],this.value)" ${x.estado==='ejecutada'?'disabled':''}><option value="">—</option>${LM_RESP.map(n=>`<option ${n===x.responsable?'selected':''}>${lmEsc(n)}</option>`).join('')}</select>`;
+  const est=dec?`<b>${x.decision==='eliminar'?'Eliminar':'Mantener'}</b> · ${lmEsc(x.decidido_por)}<br><small>${lmEsc((x.decidido_en||'').slice(0,16).replace('T',' '))}</small>${x.estado==='decidida'?` <button type="button" class="btn-xs" onclick="lmDeshacer(['${x.item_id}'])">Deshacer</button>`:' · ejecutada'}`:'propuesta';
+  return `<tr><td><input type="checkbox" ${marc?'checked':''} ${dec||LM.todo?'disabled':''} onchange="lmSelSet('${x.item_id}',this.checked)" aria-label="Seleccionar ${lmEsc(x.item_id)}"></td>
+    <td><div class="lm-tit" title="${lmEsc(x.titulo)}">${lmEsc(x.titulo)}</div><a href="${lmEsc(x.permalink||'#')}" target="_blank" rel="noopener">${lmEsc(x.item_id)} ↗</a>${av}</td><td>${lmEsc(x.sku)||'<span style="color:var(--text3)">sin SKU</span>'}</td>
+    <td>${x.cuenta==='IT'?'GROUP':'ARG'} · ${lmEsc(x.estado_ml)}</td><td>${lmEsc(x.categoria)}</td><td class="n">${fmtN(x.stock)}</td><td>${lmEsc(x.forma_venta)}</td>
+    <td class="n">${fmtN(x.ventas_365)}</td><td class="n">${lmNum(x.visitas_365)}</td><td class="n">${lmNum(x.edad_dias)}</td><td>${resp}</td><td>${est}</td></tr>`;}
+function lmCola1Render(){const box=qs('lm-cola');if(!box)return;const n=LM.todo?LM.total:LM.sel.size;
+  const pend=LM.filas.some(x=>x.estado==='propuesta'),selPag=LM.filas.filter(x=>x.estado==='propuesta');
+  box.innerHTML=`<div class="card" style="margin-bottom:14px"><h3 class="card-title" style="margin:0 0 4px">Eliminar seguras</h3><p class="cr-sub" style="margin:0 0 10px">Publicaciones que la herramienta propone eliminar (sin ventas en 365 días). Elegí un lote y aprobá o descartá: no se elimina nada en ML.</p>
+    ${lmFiltrosHtml()}
+    <div class="cr-sub" style="margin:4px 0">${fmtN(LM.total)} publicaciones con estos filtros${selPag.length&&LM.total>selPag.length&&!LM.todo?` · <a href="#" onclick="lmSelTodo(true);return false">Seleccionar las ${fmtN(LM.total)} de todas las páginas</a>`:''}${LM.todo?` · <b>Seleccionadas todas (${fmtN(LM.total)})</b> <a href="#" onclick="lmSelTodo(false);return false">quitar</a>`:''}</div>
+    <div class="table-wrap"><table class="lm-tabla"><thead><tr><th><input type="checkbox" onchange="lmSelPagina(this.checked)" ${pend?'':'disabled'} aria-label="Seleccionar la página"></th><th>Publicación</th><th>SKU</th><th>Cuenta · Estado ML</th><th>Categoría</th><th>Stock</th><th>Forma de venta</th><th>Ventas 365 (u.)</th><th>Visitas</th><th>Edad (d)</th><th>Responsable</th><th>Decisión</th></tr></thead>
+      <tbody>${LM.filas.length?LM.filas.map(lmFilaHtml).join(''):'<tr><td colspan="12" style="padding:16px;color:var(--text3)">No hay publicaciones con estos filtros.</td></tr>'}</tbody></table></div>
+    <div style="display:flex;gap:10px;align-items:center;margin-top:8px"><button type="button" class="btn" ${LM.pag<=1?'disabled':''} onclick="lmPagina(-1)">‹ Anterior</button><span class="cr-sub">Página ${LM.pag} de ${LM.paginas}</span><button type="button" class="btn" ${LM.pag>=LM.paginas?'disabled':''} onclick="lmPagina(1)">Siguiente ›</button>
+      <span style="flex:1"></span><button type="button" class="btn" onclick="lmExcel()" title="Lo decidido y todavía no ejecutado, para revisar antes de la fase 2">Exportar decisiones aprobadas (Excel)</button></div>
+    ${n?`<div class="lm-barra-acc"><b>${fmtN(n)} seleccionada${n>1?'s':''}</b><select id="lm-asig"><option value="">Asignar a…</option>${LM_RESP.map(r=>`<option>${lmEsc(r)}</option>`).join('')}<option value="__nadie">Sin responsable</option></select><button type="button" class="btn-xs" onclick="lmAsignarSel()">Asignar</button>
+      <button type="button" class="btn" style="border-color:var(--red,#c0392b);color:var(--red,#c0392b)" onclick="lmConfirmarAbrir('eliminar')">Aprobar eliminación de los seleccionados</button><button type="button" class="btn" onclick="lmConfirmarAbrir('mantener')" title="No eliminar: queda decidida como «mantener»">Mantener (descartar propuesta)</button></div>`:''}
+    <div id="lm-confirm">${LM.confirm?lmConfirmHtml():''}</div></div>`;}
+function lmPagina(d){LM.pag=Math.max(1,Math.min(LM.paginas,LM.pag+d));LM.confirm=null;lmColaCargar();}
+function lmSelSet(id,b){if(b)LM.sel.add(id);else LM.sel.delete(id);LM.todo=false;LM.confirm=null;lmCola1Render();}
+function lmSelPagina(b){LM.todo=false;LM.confirm=null;LM.filas.filter(x=>x.estado==='propuesta').forEach(x=>{if(b)LM.sel.add(x.item_id);else LM.sel.delete(x.item_id);});lmCola1Render();}
+function lmSelTodo(b){LM.todo=!!b;if(b)LM.sel.clear();LM.confirm=null;lmCola1Render();}
+// Cuerpo común de una acción sobre la selección: ids elegidos, o «todo lo filtrado» (ids vacío + los filtros).
+function lmSelBody(extra){const o={usuario:LM.quien,ids:LM.todo?[]:Array.from(LM.sel),filtros:LM.todo?Object.assign({},lmFiltrosBody(LM.filtros,LM.mis&&!!LM.quien),{estado:'pendientes'}):undefined};return Object.assign(o,extra||{});}
+function lmFaltaQuien(){if(LM.quien)return false;toast('Elegí arriba quién sos: la decisión queda registrada a tu nombre.','error');return true;}
+async function lmAsignar(ids,r){if(lmFaltaQuien())return;try{await lmLlamar('/colas/eliminar/responsable','POST',{usuario:LM.quien,ids:ids,responsable:r});await lmResumenCargar();await lmColaCargar();}catch(e){toast(e.message,'error');}}
+async function lmAsignarSel(){const v=qs('lm-asig').value;if(!v)return;if(lmFaltaQuien())return;try{const r=await lmLlamar('/colas/eliminar/responsable','POST',lmSelBody({responsable:v==='__nadie'?'':v}));toast(`Asignadas: ${r.asignadas}`);LM.sel.clear();LM.todo=false;await lmResumenCargar();await lmColaCargar();}catch(e){toast(e.message,'error');}}
+// Resumen ANTES de confirmar: cuántas, de qué cuenta y los avisos que piden una confirmación aparte (ventas en 90 días, única activa del SKU).
+async function lmConfirmarAbrir(accion){if(lmFaltaQuien())return;try{const p=await lmLlamar('/colas/eliminar/previsualizar','POST',lmSelBody({accion:accion}));LM.confirm={accion:accion,p:p};}catch(e){toast(e.message,'error');return;}lmCola1Render();const c=qs('lm-confirm');if(c)c.scrollIntoView({block:'nearest'});}
+function lmConfirmHtml(){const c=LM.confirm,p=c.p,el=c.accion==='eliminar',cu=Object.keys(p.por_cuenta).map(k=>`${fmtN(p.por_cuenta[k])} de ${k==='IT'?'GROUP (IT)':'ARG (MT)'}`).join(' · ');
+  const lista=(a)=>a.slice(0,8).map(x=>`<li>${lmEsc(x.item_id)} — ${lmEsc(x.titulo)}${x.ventas_90!=null?` (${x.ventas_90} u. en 90 días)`:''}</li>`).join('')+(a.length>8?`<li>… y ${a.length-8} más</li>`:'');
+  return `<div class="lm-confirm"><b>${el?'Aprobar la eliminación de':'Marcar como «mantener»'} ${fmtN(p.total)} publicación${p.total!==1?'es':''}</b><div class="cr-sub">${cu||'—'}${p.ya_decididas?` · ${p.ya_decididas} ya estaban decididas (se saltean: primero «Deshacer»)`:''}</div>
+    ${el&&p.ventas_90.length?`<div class="alerta"><b>${p.ventas_90.length} vendieron en los últimos 90 días.</b> Confirmalo aparte:<ul style="margin:4px 0 4px 18px">${lista(p.ventas_90)}</ul><label><input type="checkbox" id="lm-c90"> Sí, quiero eliminar publicaciones que vendieron en los últimos 90 días</label></div>`:''}
+    ${el&&p.sin_activas.length?`<div class="alerta"><b>${p.sin_activas.length} ${p.sin_activas.length>1?'son':'es'} la ÚNICA publicación activa de su SKU</b> (el SKU quedaría sin publicación activa):<ul style="margin:4px 0 4px 18px">${lista(p.sin_activas)}</ul><label><input type="checkbox" id="lm-cua"> Entiendo que esos SKUs quedan sin publicación activa</label></div>`:''}
+    <div style="display:flex;gap:10px;margin-top:8px"><button type="button" class="btn" onclick="lmDecidir()">Confirmar</button><button type="button" class="btn" onclick="LM.confirm=null;lmCola1Render()">Cancelar</button></div></div>`;}
+async function lmDecidir(){const c=LM.confirm;if(!c)return;const p=c.p,c90=qs('lm-c90'),cua=qs('lm-cua');
+  if(c.accion==='eliminar'&&((p.ventas_90.length&&!(c90&&c90.checked))||(p.sin_activas.length&&!(cua&&cua.checked)))){toast('Falta marcar la confirmación aparte.','error');return;}
+  try{const r=await lmLlamar('/colas/eliminar/decidir','POST',lmSelBody({accion:c.accion,esperado:p.total,confirmo_ventas_90:!!(c90&&c90.checked),confirmo_unica_activa:!!(cua&&cua.checked)}));
+    toast(`Decididas: ${r.decididas}${r.omitidas?` · saltadas: ${r.omitidas}`:''}`);LM.confirm=null;LM.sel.clear();LM.todo=false;await lmResumenCargar();await lmColaCargar();}
+  catch(e){if(e.codigo==='seleccion_cambio'){LM.confirm=null;await lmColaCargar();}toast(e.message,'error');}}
+async function lmDeshacer(ids){if(lmFaltaQuien())return;try{const r=await lmLlamar('/colas/eliminar/deshacer','POST',{usuario:LM.quien,ids:ids});toast(r.deshechas?'Decisión deshecha.':(r.ajenas_omitidas?'Solo quien decidió (o un administrador) puede deshacerla.':'No se pudo deshacer (¿ya ejecutada?).'),r.deshechas?'success':'error');await lmResumenCargar();await lmColaCargar();}catch(e){toast(e.message,'error');}}
+async function lmExcel(){try{const bu=getBackendUrl();if(!bu)throw new Error('Falta la URL del backend en Configuración.');const r=await fetch(bu+'/limpieza-ml/exportar.xlsx'+lmUsuarioQs());if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error((d.detail&&d.detail.mensaje)||d.detail||('Error '+r.status));}const u=URL.createObjectURL(await r.blob());const a=document.createElement('a');a.href=u;a.download='limpieza_ml_decisiones.xlsx';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),5000);}catch(e){toast(e.message,'error');}}
 
 // ══ PROYECCIÓN 2027 — tablero SOLO LECTURA (proyeccion_dashboard.js). Los datos salen del backend (GET /proyeccion-2027/dashboard, exige X-ERP-Key: el wrapper
 // de fetch ya la agrega); no se commitean al repo ni a docs/. El componente no escribe nada en ningún canal.

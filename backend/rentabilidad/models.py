@@ -786,3 +786,88 @@ class RmlFallo(Base):
     cuerpo: Mapped[str] = mapped_column(String(600), default="")                   # cuerpo de la respuesta de ML, sin tokens (`ml_http.limpiar`)
     parametros: Mapped[str] = mapped_column(String(200), default="")               # qué se pidió (p. ej. «con attributes», «un solo ítem»): para saber qué dispara el rechazo
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class LmPublicacion(Base):
+    """«Limpieza ML», fase 1: copia consultable del último análisis de Reestructura ML (una fila por publicación) para filtrar y paginar en SQL. Se reemplaza entera al sincronizar;
+    las decisiones viven aparte (`LmDecision`) y no se pierden. Margen y visitas en NULL = «sin dato» (nunca 0)."""
+
+    __tablename__ = "lm_publicacion"
+
+    item_id: Mapped[str] = mapped_column(String(24), primary_key=True)
+    corrida_id: Mapped[str] = mapped_column(String(36), index=True)
+    cuenta: Mapped[str] = mapped_column(String(8), index=True)                        # IT (GROUP) | MT (ARG)
+    sku_key: Mapped[str] = mapped_column(String(80), default="", index=True)          # primer SKU normalizado ('' = sin SKU)
+    sku: Mapped[str] = mapped_column(String(200), default="")
+    titulo: Mapped[str] = mapped_column(String(300), default="")
+    categoria_id: Mapped[str] = mapped_column(String(24), default="", index=True)
+    categoria: Mapped[str] = mapped_column(String(200), default="")
+    estado_ml: Mapped[str] = mapped_column(String(16), default="", index=True)
+    precio: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
+    stock: Mapped[int] = mapped_column(Integer, default=0)
+    forma_venta: Mapped[str] = mapped_column(String(80), default="")
+    es_full: Mapped[bool] = mapped_column(Boolean, default=False)
+    clase: Mapped[str] = mapped_column(String(20), default="")
+    decision: Mapped[str] = mapped_column(String(24), default="", index=True)         # decisión PROPUESTA por la herramienta
+    motivo: Mapped[str] = mapped_column(Text, default="")
+    ventas_90: Mapped[int] = mapped_column(Integer, default=0)
+    ventas_365: Mapped[int] = mapped_column(Integer, default=0)
+    ventas_monto_365: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
+    visitas_365: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    edad_dias: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    margen_pct: Mapped[Decimal | None] = mapped_column(Numeric(10, 6), nullable=True)
+    margen_monto: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
+    estado_match: Mapped[str] = mapped_column(String(24), default="")
+    catalogo_estado: Mapped[str] = mapped_column(String(32), default="")
+    catalogo_actual: Mapped[str] = mapped_column(String(32), default="")
+    catalogo_destino: Mapped[str] = mapped_column(String(32), default="")
+    catalogo_motivo: Mapped[str] = mapped_column(Text, default="")
+    gtin: Mapped[str] = mapped_column(String(32), default="")
+    pack_qty: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    permalink: Mapped[str] = mapped_column(String(300), default="")
+    datos_incompletos: Mapped[str] = mapped_column(Text, default="")
+    extra: Mapped[str] = mapped_column(Text, default="{}")                            # JSON: skus_norm, fuente_sku, variantes_sin_resolver, sku_en_ambas, kit (colas 3 a 5)
+
+
+class LmDecision(Base):
+    """Una decisión por (cola, clave): clave = MLA (eliminar), categoría (sectorización) o SKU (duplicados/catálogo/manual). propuesta → decidida → (fase 2) ejecutada.
+    Fase 1 NO escribe nada en Mercado Libre: `ejecutado_*` queda reservado para la fase 2 (solo admin)."""
+
+    __tablename__ = "lm_decision"
+    __table_args__ = (UniqueConstraint("cola", "clave", name="uq_lm_decision_cola_clave"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    cola: Mapped[str] = mapped_column(String(16), index=True)                         # eliminar | sectorizacion | duplicado | catalogo | manual
+    clave: Mapped[str] = mapped_column(String(120))
+    sku_key: Mapped[str] = mapped_column(String(80), default="", index=True)
+    propuesta: Mapped[str] = mapped_column(Text, default="{}")                        # JSON: lo que sugirió la herramienta
+    decision: Mapped[str] = mapped_column(String(24), default="")                     # eliminar | mantener | fusionar | ARG | GROUP | ambas | …
+    destino: Mapped[str] = mapped_column(String(60), default="")                      # fusionar → MLA destino; catálogo → producto; manual → SKU asignado
+    estado: Mapped[str] = mapped_column(String(12), default="propuesta", index=True)  # propuesta | decidida | ejecutada
+    responsable: Mapped[str] = mapped_column(String(40), default="", index=True)
+    decidido_por: Mapped[str] = mapped_column(String(40), default="")
+    decidido_en: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    confirmo_ventas_90: Mapped[bool] = mapped_column(Boolean, default=False)
+    confirmo_unica_activa: Mapped[bool] = mapped_column(Boolean, default=False)
+    nota: Mapped[str] = mapped_column(String(300), default="")
+    ejecutado_en: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)    # fase 2
+    ejecutado_por: Mapped[str] = mapped_column(String(40), default="")                # fase 2
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class LmDecisionHist(Base):
+    """Auditoría de «Limpieza ML»: quién propuso, decidió, deshizo o reasignó, y cuándo (con el estado anterior)."""
+
+    __tablename__ = "lm_decision_hist"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    decision_id: Mapped[int] = mapped_column(Integer, index=True)
+    cola: Mapped[str] = mapped_column(String(16), default="")
+    clave: Mapped[str] = mapped_column(String(120), default="")
+    accion: Mapped[str] = mapped_column(String(16), default="")                       # propone | decide | deshace | asigna
+    usuario: Mapped[str] = mapped_column(String(40), default="")
+    en: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    antes: Mapped[str] = mapped_column(Text, default="")
+    despues: Mapped[str] = mapped_column(Text, default="")
+    nota: Mapped[str] = mapped_column(String(300), default="")
