@@ -48,11 +48,12 @@ def test_una_llamada_por_par_categoria_tipo_con_el_precio_mediano():
 
 
 def test_un_par_que_falla_no_tira_el_resto():
+    det = []
     def get(url, params, headers):
         if params["category_id"] == "MLA2":
             raise RuntimeError("503")
         return _resp(meli=15.0)
 
     out, av = cc.comisiones({"A": {"category_id": "MLA1", "listing_type_id": "gold_special", "precio": 100},
-                             "B": {"category_id": "MLA2", "listing_type_id": "gold_special", "precio": 100}}, get, lambda c: "T")
-    assert "A" in out and "B" not in out and any("MLA2" in a and "503" in a for a in av)
+                             "B": {"category_id": "MLA2", "listing_type_id": "gold_special", "precio": 100}}, get, lambda c: "T", detalle=det)
+    assert "A" in out and "B" not in out and len(av) == 1 and "1 combinaciones" in av[0] and any("MLA2" in d and "503" in d for d in det)

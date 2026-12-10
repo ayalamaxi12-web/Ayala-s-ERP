@@ -41,8 +41,57 @@ def test_lotes_de_20_y_un_lote_caido_no_tira_el_resto():
             raise RuntimeError("503")
         return [{"code": 200, "body": {"id": i, "seller_id": int(SELLERS["IT"])}} for i in params["ids"].split(",")]
 
-    det, av = cc.detectar(ids, get, lambda c: "T", workers=1)
-    assert sorted(llamadas) == [5, 20, 20] and len(det) == 25 and any("503" in a for a in av)
+    det_, detalle = [], []
+    det, av = cc.detectar(ids, get, lambda c: "T", workers=1, detalle=detalle)
+    assert sorted(llamadas) == [5, 20, 20] and len(det) == 25
+    assert av == ["1 lote sin consultar a ML (el resto sí se leyó)"] and any("503" in d for d in detalle)
+
+
+def test_muchos_lotes_caidos_dan_un_solo_renglon_con_la_cuenta():
+    ids = [f"MLA{i}" for i in range(200)]
+
+    def get(url, params, headers):
+        raise RuntimeError("503")
+
+    detalle = []
+    det, av = cc.detectar(ids, get, lambda c: "T", workers=1, detalle=detalle)
+    assert det == {} and av == ["10 lotes sin consultar a ML (el resto sí se leyó)"] and detalle == ["10 × RuntimeError: 503"]
+
+
+def _403():
+    import requests
+
+    class R:
+        status_code = 403
+    return requests.HTTPError("403", response=R())
+
+
+def test_un_403_en_el_lote_se_aisla_y_el_resto_se_lee():
+    ids = [f"MLA{i}" for i in range(20)]
+
+    def get(url, params, headers):
+        lote = params["ids"].split(",")
+        if "MLA7" in lote:
+            raise _403()
+        return [{"code": 200, "body": {"id": i, "seller_id": int(SELLERS["IT"])}} for i in lote]
+
+    detalle = []
+    det, av = cc.detectar(ids, get, lambda c: "T", workers=1, detalle=detalle)
+    assert len(det) == 19 and "MLA7" not in det
+    assert av == ["1 publicación que ML no deja leer (403, sin permiso): quedan sin cuenta ni SKU de ML"] and "MLA7" in detalle[0]
+
+
+def test_el_item_con_403_se_prueba_con_el_token_de_la_otra_cuenta():
+    toks = {c: "T_" + c for c in SELLERS}
+
+    def get(url, params, headers):
+        lote = params["ids"].split(",")
+        if "MLA3" in lote and headers["Authorization"] == "Bearer T_" + list(SELLERS)[0]:
+            raise _403()
+        return [{"code": 200, "body": {"id": i, "seller_id": int(SELLERS["MT"])}} for i in lote]
+
+    det, av = cc.detectar(["MLA1", "MLA2", "MLA3", "MLA4"], get, lambda c: toks[c], workers=1)
+    assert set(det) == {"MLA1", "MLA2", "MLA3", "MLA4"} and av == []
 
 
 def test_resumen_cuenta_sugerida_por_mayoria():
