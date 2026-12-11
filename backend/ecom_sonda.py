@@ -92,7 +92,7 @@ def ubicar(cliente, numero: str, dia: date) -> dict | None:
                 break
             for o in lote:
                 if str(o.get("customOrderId") or "") == numero:
-                    return {"tab": tab, "pagina": page, "id": o["id"], "owner": o.get("owner")}
+                    return {"tab": tab, "pagina": page, "id": o["id"], "owner": o.get("owner"), "customOrderId": str(o.get("customOrderId"))}
     return None
 
 
@@ -282,6 +282,8 @@ def leer_por_campo(cliente, tab: str, dia: date, pagina: int, specs: list[dict],
     res: dict = {}
 
     def hoja(sp, data, errs):
+        # Cada valor se asigna por el `id` que trae SU PROPIA fila, nunca por posición: entre una consulta y otra la página puede
+        # reordenarse o correrse (entran órdenes nuevas) y por posición el valor de una orden terminaba en la vecina (1460682 → 1460683).
         filas = ((data.get("orders") or {}).get("find") or {}).get("data") or []
         errores: dict = {}
         for e in errs:
@@ -291,15 +293,18 @@ def leer_por_campo(cliente, tab: str, dia: date, pagina: int, specs: list[dict],
             if idx is None:
                 errores = {i: msg for i in ids}
                 break
-            if idx < len(ids):
-                errores[ids[idx]] = msg
+            fila = filas[idx] if idx < len(filas) else None
+            if fila and fila.get("id") is not None:
+                errores[str(fila["id"])] = msg
+            elif idx < len(ids):                                   # la fila vino nula (el error anuló la fila): no hay id propio, solo la posición
+                errores[ids[idx]] = msg + " [fila ubicada por posición]"
         valores = {}
-        for k, f in enumerate(filas):
-            if f and k < len(ids) and ids[k] not in errores:
+        for f in filas:
+            if f and f.get("id") is not None and str(f["id"]) not in errores:
                 try:
-                    valores[ids[k]] = sp["get"](f)
+                    valores[str(f["id"])] = sp["get"](f)
                 except Exception as e:  # noqa: BLE001
-                    errores[ids[k]] = f"{type(e).__name__}"
+                    errores[str(f["id"])] = f"{type(e).__name__}"
         res[sp["nombre"]] = {"valores": valores, "errores": errores}
 
     def rec(grupo):
@@ -640,7 +645,8 @@ def sondear(cliente, numero: str, dia: date, ml_get: Callable[[str, str], dict] 
     if not u:
         res.update(encontrada=False, aviso=f"No encontré la orden {numero} creada el {dia.isoformat()} en las pestañas {', '.join(TABS)}: revisá la fecha.")
         return res
-    res.update(encontrada=True, owner=u["owner"], bloques={}, errores={}, candidatos=[])
+    res.update(encontrada=True, owner=u["owner"], bloques={}, errores={}, candidatos=[],
+               orden_verificada={"pedida": str(numero).strip(), "customOrderId_en_ecom": u["customOrderId"], "id_interno": str(u["id"]), "exacta": u["customOrderId"] == str(numero).strip()})
     cont = [0]
     por_campo = leer_por_campo(cliente, u["tab"], dia, u["pagina"], especificaciones(esq), cont)
     res["campos"] = _fila_de(por_campo, str(u["id"]))

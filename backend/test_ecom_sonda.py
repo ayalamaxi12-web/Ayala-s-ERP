@@ -230,3 +230,22 @@ def test_comparar_liberacion_ecom_contra_mp():
         return (200, [], {"money_release_date": "2026-12-20T10:00:00.000-04:00", "status": "approved"}) if cuenta == "MT" else (404, [])
     r = S.comparar_liberacion(FakeEcom(), mp, S.introspeccionar(FakeEcom()), date(2026, 12, 11))
     assert r and r[0]["coinciden"]["money_release_date"] is True and r[0]["coinciden"]["status"] is True and r[0]["coinciden"]["money_release_status"] is None
+
+
+def test_los_valores_se_asignan_por_el_id_de_la_fila_y_no_por_posicion():
+    """La página vuelve en otro orden en la 2.ª consulta: cada valor debe quedar en SU orden (regresión 1460682 → 1460683)."""
+    base = [{"id": "71", "customOrderId": "1460682", "owner": "MlShipping"}, {"id": "72", "customOrderId": "1460683", "owner": "MlShipping"}]
+    cambiada = [{"id": "72", "owner": "VALOR-DE-72"}, {"id": "71", "owner": "VALOR-DE-71"}]
+
+    class Fake:
+        def graphql(self, q, v=None):
+            return {"orders": {"find": {"pageInfo": {"count": 2}, "data": base if "customOrderId" in q else cambiada}}}
+    esq = {"Order": {"campos": [{"nombre": "owner", "tipo": "String", "kind": "SCALAR", "con_args": False}]}, "ownerData_tipos": {}}
+    from datetime import date as d
+    r = S.leer_por_campo(Fake(), "closed", d(2026, 12, 11), 1, S.especificaciones(esq), [0])
+    assert r["Order.owner"]["valores"] == {"72": "VALOR-DE-72", "71": "VALOR-DE-71"}
+
+
+def test_la_orden_pedida_se_ubica_por_customorderid_exacto():
+    r = S.sondear(FakeEcom(), "1309999", date(2026, 12, 10), _ml)
+    assert r["orden_verificada"]["exacta"] is True and r["orden_verificada"]["customOrderId_en_ecom"] == "1309999"
