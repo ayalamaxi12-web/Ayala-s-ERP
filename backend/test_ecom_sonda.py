@@ -84,5 +84,41 @@ def test_consulta_ml_tiene_la_caja_del_numero_de_venta():
     src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "index.html"), encoding="utf-8").read()
     assert 'id="cml-ev-orden"' in src and 'onclick="cmlEcomVenta()"' in src
     f = extraer_funcion(src, "cmlEcomVenta")
-    assert "/ml-consulta/ecom-venta-ml?orden=" in f and "cmlGet(" in f
+    assert "/ml-consulta/ecom-venta-ml?" in f and "operaciones=" in f and "cmlGet(" in f
     assert "cmlRotulo(c.ml||'SUPUESTO')" in extraer_funcion(src, "cmlEcomVentaHtml")
+
+
+def test_ubica_el_numero_por_su_valor_aunque_venga_en_una_lista_con_comas():
+    bloques = {"orden": {"channelOperationId": "2000020146036038, 2000020146032392,2000020146034094", "owner": "MlShipping"}}
+    u = S.ubicar_valores(bloques, ["2000020146032392", "2000020146034094", "999"])
+    assert {x["numero"] for x in u} == {"2000020146032392", "2000020146034094"}
+    assert all(x["rutas"] == ["orden.channelOperationId"] for x in u)
+    assert [c["valor"] for c in S.recolectar(bloques["orden"], "orden")] == ["2000020146036038", "2000020146032392", "2000020146034094"]
+
+
+def _ml_carrito(url, cuenta):
+    mapa = {"2000020146036038": 1, "2000020146032392": 2, "2000020146034094": 3}
+    n = url.rsplit("/", 1)[1]
+    if cuenta == "IT" and n in mapa:
+        return {"id": int(n), "status": "paid", "pack_id": 2000016591547999, "shipping": {"id": 48802180000}, "payments": [{"id": 777, "status": "approved", "transaction_amount": 10}]}
+    raise RuntimeError("403")
+
+
+def test_tres_ordenes_del_mismo_carrito_comparten_pack_envio_y_pago():
+    r = S.validar_operaciones(["2000020146036038", "2000020146032392", "2000020146034094"], _ml_carrito, "2000016591547999")
+    assert r["mismo_pack"] is True and r["mismos_pagos"] is True and r["mismo_envio"] is True
+    assert len(r["pack_esperado"]["coincide"]) == 3 and r["operacion_mp"]["es_pack"] is True and r["operacion_mp"]["es_id_de_pago"] is False
+
+
+def test_orden_que_ml_no_reconoce_queda_sin_confirmar_y_el_pack_distinto_se_detecta():
+    def ml(url, cuenta):
+        n = url.rsplit("/", 1)[1]
+        if n == "2000020146194220" and cuenta == "MT":
+            return {"id": int(n), "status": "paid", "pack_id": 2000016591547521, "payments": [{"id": 5551234}]}
+        if n == "2000020146194221" and cuenta == "MT":
+            return {"id": int(n), "status": "paid", "pack_id": 2000016591540000, "payments": [{"id": 5551235}]}
+        raise RuntimeError("404")
+    r = S.validar_operaciones(["2000020146194220", "2000020146194221", "2000020146190000"], ml, "2000016591547521")
+    assert [f["reconocida"] for f in r["filas"]] == [True, True, False]
+    assert r["mismo_pack"] is False and r["mismos_pagos"] is False
+    assert r["pack_esperado"]["coincide"] == ["2000020146194220"]

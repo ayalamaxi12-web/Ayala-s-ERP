@@ -140,9 +140,12 @@ def recolectar(obj, ruta: str = "") -> list[dict]:
         for i, v in enumerate(obj):
             out += recolectar(v, f"{ruta}[{i}]")
     elif obj is not None and not isinstance(obj, bool):
-        motivo = _parece(obj)
-        if motivo:
-            out.append({"ruta": ruta, "valor": str(obj).strip(), "pinta": motivo})
+        texto = str(obj).strip()
+        partes = [x for x in re.split(r"[,;\s]+", texto) if x] if isinstance(obj, str) and len(texto) > 16 else [texto]
+        for parte in partes:
+            motivo = _parece(parte)
+            if motivo:
+                out.append({"ruta": ruta, "valor": parte, "pinta": motivo + (" (viene dentro de una lista separada por comas)" if len(partes) > 1 else "")})
     return out
 
 
@@ -175,7 +178,58 @@ def probar_en_ml(candidatos: list[dict], ml_get: Callable[[str, str], dict], cue
         c.update(res)
 
 
-def sondear(cliente, numero: str, dia: date, ml_get: Callable[[str, str], dict] | None = None) -> dict:
+def numeros_de(texto: str | None) -> list[str]:
+    return list(dict.fromkeys(x for x in re.split(r"[,;\s]+", texto or "") if x))
+
+
+def ubicar_valores(bloques: dict, numeros: list[str]) -> list[dict]:
+    """Dónde, en lo que devolvió Ecom para la orden, aparece cada número buscado (por el VALOR, no por el nombre del campo)."""
+    import json
+    out = []
+    for nombre, fila in bloques.items():
+        plano = json.dumps(fila, ensure_ascii=False, default=str)
+        for n in numeros:
+            if n in plano:
+                rutas = [c["ruta"] for c in recolectar(fila, nombre) if c["valor"] == n]
+                out.append({"numero": n, "bloque": nombre, "rutas": rutas or [nombre]})
+    return out
+
+
+def validar_operaciones(numeros: list[str], ml_get: Callable[[str, str], dict], pack_esperado: str | None = None, cuentas=("IT", "MT")) -> dict:
+    """Prueba cada número con GET /orders/{id} (solo lectura) en cada cuenta y compara pack y pagos entre ellos: ¿son del mismo carrito y del mismo pago de MP?"""
+    filas = []
+    for n in numeros[:10]:
+        fila = {"numero": n, "reconocida": False, "intentos": []}
+        for cu in cuentas:
+            try:
+                d = ml_get(f"https://api.mercadolibre.com/orders/{n}", cu) or {}
+            except Exception as e:  # noqa: BLE001 -- el motivo se muestra sin tokens
+                fila["intentos"].append(f"{cu}: {type(e).__name__}")
+                continue
+            if not d.get("id"):
+                fila["intentos"].append(f"{cu}: sin datos")
+                continue
+            pagos = [{"id": p.get("id"), "estado": p.get("status"), "monto": p.get("transaction_amount"), "total_pagado": p.get("total_paid_amount"),
+                      "fecha_aprobado": p.get("date_approved")} for p in d.get("payments") or []]
+            fila.update(reconocida=True, cuenta=cu, estado=d.get("status"), pack_id=str(d["pack_id"]) if d.get("pack_id") else None,
+                        envio_id=str(((d.get("shipping") or {}).get("id")) or "") or None, total=d.get("total_amount"), pagado=d.get("paid_amount"),
+                        fecha=d.get("date_closed") or d.get("date_created"), pagos=pagos, items=[(i.get("item") or {}).get("id") for i in d.get("order_items") or []])
+            break
+        filas.append(fila)
+    ok = [f for f in filas if f["reconocida"]]
+    packs = {f["pack_id"] for f in ok}
+    pagos = [tuple(sorted(str(p["id"]) for p in f["pagos"])) for f in ok]
+    res = {"filas": filas, "mismo_pack": len(ok) > 1 and len(packs) == 1 and None not in packs if len(ok) > 1 else None,
+           "mismos_pagos": len(set(pagos)) == 1 if len(ok) > 1 else None, "mismo_envio": len({f["envio_id"] for f in ok}) == 1 if len(ok) > 1 else None}
+    if pack_esperado:
+        res["pack_esperado"] = {"valor": pack_esperado, "coincide": [f["numero"] for f in ok if f["pack_id"] == pack_esperado]}
+    # a qué corresponde la «Operación» de MP: se compara con los ids de pago y con el pack
+    res["operacion_mp"] = {"es_id_de_pago": any(str(p["id"]) == n for f in ok for p in f["pagos"] for n in numeros),
+                           "es_pack": bool(pack_esperado) and pack_esperado in packs}
+    return res
+
+
+def sondear(cliente, numero: str, dia: date, ml_get: Callable[[str, str], dict] | None = None, numeros: list[str] | None = None) -> dict:
     esq = introspeccionar(cliente)
     res = {"orden": str(numero), "fecha": dia.isoformat(), "esquema": {
         "Order": [c["nombre"] + ":" + str(c["tipo"]) for c in esq["Order"]["campos"]],
@@ -202,6 +256,8 @@ def sondear(cliente, numero: str, dia: date, ml_get: Callable[[str, str], dict] 
         fila = {k: v for k, v in fila.items() if k != "id"} if nombre == "orden" else fila.get(nombre if nombre != "ownerData" else "ownerData")
         res["bloques"][nombre] = fila
         res["candidatos"] += recolectar(fila, nombre)
+    if numeros:
+        res["ubicados"] = ubicar_valores(res["bloques"], numeros)
     if ml_get:
         probar_en_ml(res["candidatos"], ml_get)
     res["resumen"] = [c for c in res["candidatos"] if c.get("ml") == "CONFIRMADO"]
@@ -218,22 +274,34 @@ def _ml_get_real():
 
 
 @router.get("/ecom-venta-ml")
-async def ecom_venta_ml(request: Request, orden: str, fecha: str):
+async def ecom_venta_ml(request: Request, orden: str | None = None, fecha: str | None = None, operaciones: str | None = None, pack: str | None = None):
+    """`orden` + `fecha`: ubica en Ecom el campo que trae el número de venta (y lo busca por `operaciones`, el «# Operación Canal» del Excel, si se pasa).
+    `operaciones` solo (sin orden): prueba esos números en ML (pack, envío, pagos) sin tocar Ecom. `pack`: el que se ve en la pantalla de ventas de ML."""
     import ml_consulta
     ml_consulta._admin(request)
-    try:
-        dia = date.fromisoformat(fecha)
-    except ValueError:
-        raise HTTPException(status_code=422, detail="fecha: AAAA-MM-DD (el día en que se creó la orden en Ecom).")
-    if not re.fullmatch(r"[A-Za-z0-9-]{3,20}", orden.strip()):
-        raise HTTPException(status_code=422, detail="orden: el «Numero Orden» de Ecom.")
-    from rentabilidad.ingesta_ecom_api import EcomApiClient
+    nums = numeros_de(operaciones)
+    if any(not _ES_NUM.match(n) for n in nums):
+        raise HTTPException(status_code=422, detail="operaciones: números de 9 a 16 dígitos separados por coma.")
+    if pack and not _ES_NUM.match(pack.strip()):
+        raise HTTPException(status_code=422, detail="pack: número de 9 a 16 dígitos.")
+    if not orden and not nums:
+        raise HTTPException(status_code=422, detail="Pasá la orden de Ecom con su fecha, o los números de operación.")
+    res: dict = {}
+    if orden:
+        try:
+            dia = date.fromisoformat(fecha or "")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="fecha: AAAA-MM-DD (el día en que se creó la orden en Ecom).")
+        if not re.fullmatch(r"[A-Za-z0-9-]{3,20}", orden.strip()):
+            raise HTTPException(status_code=422, detail="orden: el «Numero Orden» de Ecom.")
+        from rentabilidad.ingesta_ecom_api import EcomApiClient
 
-    def correr():
-        return sondear(EcomApiClient(), orden.strip(), dia, _ml_get_real())
-    try:
-        return await run_in_threadpool(correr)
-    except HTTPException:
-        raise
-    except Exception as e:  # noqa: BLE001 -- sin credenciales de Ecom, Ecom caído, etc.: mensaje sin secretos
-        raise HTTPException(status_code=502, detail=f"No se pudo consultar Ecom: {type(e).__name__}: {str(e)[:160]}")
+        def correr():
+            return sondear(EcomApiClient(), orden.strip(), dia, _ml_get_real(), nums)
+        try:
+            res = await run_in_threadpool(correr)
+        except Exception as e:  # noqa: BLE001 -- sin credenciales de Ecom, Ecom caído, etc.: mensaje sin secretos
+            raise HTTPException(status_code=502, detail=f"No se pudo consultar Ecom: {type(e).__name__}: {str(e)[:160]}")
+    if nums:
+        res["ml"] = await run_in_threadpool(validar_operaciones, nums, _ml_get_real(), (pack or "").strip() or None)
+    return res
