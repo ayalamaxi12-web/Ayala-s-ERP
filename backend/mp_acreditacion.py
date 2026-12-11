@@ -151,9 +151,12 @@ def _texto_envio(j: dict) -> str:
                                        j.get("payment_type_id"), j.get("payment_method_id")) if x)
 
 
-def es_pago_de_envio(j: dict, cuenta: str | None = None, tag_ecom: str | None = None) -> tuple[bool, str | None]:
+def es_pago_de_envio(j: dict, cuenta: str | None = None, tag_ecom: str | None = None, costo_envio: float | None = None) -> tuple[bool, str | None]:
     """¿Es el pago del COSTO DE ENVÍO y no el de la venta? (bool, señal). Señal fuerte: texto de MP o etiqueta de Ecom que dice envío/shipping/flete.
     Señal media: el cobrador no es la cuenta vendedora Y el pago no tiene orden de ML asociada. Una sola señal media no alcanza si no hay `cuenta` conocida."""
+    bruto = _num(j.get("transaction_amount"))
+    if costo_envio and bruto is not None and abs(bruto - costo_envio) <= 0.05:
+        return True, f"el monto bruto del pago ({bruto}) es el costo de envío de la orden en Ecom ({costo_envio})"
     if tag_ecom and _RE_ENVIO.search(str(tag_ecom)):
         return True, f"etiqueta de Ecom «{tag_ecom}»"
     t = _texto_envio(j)
@@ -168,7 +171,7 @@ def es_pago_de_envio(j: dict, cuenta: str | None = None, tag_ecom: str | None = 
     return False, None
 
 
-def clasificar_pago(j: dict, cuenta: str | None = None, tag_ecom: str | None = None) -> dict:
+def clasificar_pago(j: dict, cuenta: str | None = None, tag_ecom: str | None = None, costo_envio: float | None = None) -> dict:
     """De UN pago de MP: tipo, fecha de liberación y los TRES montos: liberado / pendiente / devuelto. Solo campos no personales.
     El neto es `net_received_amount` tal cual (ya descuenta cargos y retenciones). Con reembolso se reduce en proporción (reembolso total = 0); `in_mediation` queda PENDIENTE aunque ya se haya liberado."""
     st = str(j.get("status") or "").lower()
@@ -184,7 +187,8 @@ def clasificar_pago(j: dict, cuenta: str | None = None, tag_ecom: str | None = N
     if devuelto_total and not reemb:
         reemb = monto or 0.0
     ratio = min(1.0, reemb / monto) if (reemb and monto) else (1.0 if devuelto_total else 0.0)
-    envio, senal = es_pago_de_envio(j, cuenta, tag_ecom)
+    envio, senal = es_pago_de_envio(j, cuenta, tag_ecom, costo_envio)
+    parcial_no_validado = bool(reemb and monto and reemb < monto - 0.005 and not devuelto_total)
     if st in ("refunded", "charged_back", "in_mediation") or reemb > 0 or contracargo or "refund" in det:
         tipo = "devuelto"
     elif st == "approved" and mrs == "released":
@@ -204,7 +208,7 @@ def clasificar_pago(j: dict, cuenta: str | None = None, tag_ecom: str | None = N
             liberado = efectivo
     return {"tipo": tipo, "status": st, "status_detail": det, "money_release_status": mrs, "fecha": _iso_ar(j.get("money_release_date")), "neto_api": neto_api,
             "liberado": liberado if neto_api is not None else None, "pendiente": pendiente if neto_api is not None else None, "devuelto": round(reemb, 2),
-            "desglose": dg, "reembolsado": round(reemb, 2) or None, "contracargo": contracargo, "es_envio": envio, "senal_envio": senal}
+            "desglose": dg, "reembolsado": round(reemb, 2) or None, "contracargo": contracargo, "es_envio": envio, "senal_envio": senal, "reembolso_parcial_no_validado": parcial_no_validado}
 
 
 def consolidar(pagos: list[dict]) -> dict:
@@ -228,7 +232,7 @@ def consolidar(pagos: list[dict]) -> dict:
     if estado == PARCIAL:
         fechas = [p["fecha"] for p in venta if p["tipo"] != "acreditado" and p["fecha"]] or fechas
     return {"estado": estado, "fecha": max(fechas) if fechas else None, "liberado": suma("liberado"), "pendiente": suma("pendiente"), "devuelto": suma("devuelto"), "neto_api": suma("neto_api"),
-            "ids_venta": [p["id"] for p in venta if "id" in p], "envio": [{"id": p.get("id"), "neto_api": p.get("neto_api"), "senal": p.get("senal_envio")} for p in envio]}
+            "reembolso_parcial_no_validado": any(p.get("reembolso_parcial_no_validado") for p in venta), "ids_venta": [p["id"] for p in venta if "id" in p], "envio": [{"id": p.get("id"), "neto_api": p.get("neto_api"), "senal": p.get("senal_envio")} for p in envio]}
 
 
 # ───────────────────────── Sheet ─────────────────────────
@@ -500,6 +504,49 @@ def ecom_pagos(cliente, dias: set[date], progreso: Callable[[str], None] = lambd
     return pagos, fallos
 
 
+CAMPOS_COSTO_ENVIO = ("shippingCost",)
+
+
+def ecom_costos_envio(cliente, dias: set[date]) -> tuple[dict, dict]:
+    """{customOrderId: costo de envío} según Ecom (campo `shippingCost` de la orden), pedido APARTE de los pagos y campo por campo: si Ecom no lo tiene devuelve vacío y lo informa; nunca rompe la corrida."""
+    info: dict = {}
+    if not dias:
+        return {}, info
+    a0, b0 = _rango(min(dias), min(dias))
+    campos = []
+    for c in CAMPOS_COSTO_ENVIO:
+        try:
+            cliente.graphql(_Q_PAGOS.replace("payments { ownerId }", c), {"page": 1, "start": a0, "end": b0, "tab": "closed"})
+            campos.append(c)
+        except Exception as e:  # noqa: BLE001
+            info[c] = f"no disponible: {type(e).__name__}: {str(e)[:80]}"
+    if not campos:
+        return {}, info
+    q = _Q_PAGOS.replace("payments { ownerId }", " ".join(campos))
+    out: dict = {}
+    for a, b in tramos_de(dias):
+        ini, fin = _rango(a, b)
+        try:
+            for tab in TABS:
+                for pagina in range(1, MAX_PAGINAS_ECOM + 1):
+                    f = (cliente.graphql(q, {"page": pagina, "start": ini, "end": fin, "tab": tab}).get("orders") or {}).get("find") or {}
+                    lote = f.get("data") or []
+                    if not lote:
+                        break
+                    for o in lote:
+                        for c in campos:
+                            v = _num(o.get(c))
+                            if v:
+                                out[norm_orden(o.get("customOrderId"))] = v
+                                break
+                    pc = (f.get("pageInfo") or {}).get("pageCount")
+                    if pc and pagina >= int(pc):
+                        break
+        except Exception as e:  # noqa: BLE001
+            info[f"{a}→{b}"] = f"{type(e).__name__}: {str(e)[:80]}"
+    return out, info
+
+
 _Q_MONTOS = _Q_PAGOS.replace("payments { ownerId }", "payments { ownerId netReceivedAmount retenciones }")
 
 
@@ -629,7 +676,7 @@ def _valores(c: dict, ids: list[str], ahora: datetime) -> dict:
 
 def procesar(filas: list[dict], cliente_ecom, mp: ClienteMP, ahora: datetime, progreso: Callable[[str], None] = lambda t: None, con_montos: bool = False) -> dict:
     """Resuelve las filas (ya elegidas y ordenadas). Devuelve los valores a escribir y el detalle; una fila que falla NO produce valores."""
-    out = {"updates": [], "detalle": [], "fallas": {}, "sin_pago_en_ecom": [], "pendientes_por_tope": 0, "corte_429": False, "ecom": {}, "ecom_fallos": {}, "envios_excluidos": []}
+    out = {"updates": [], "detalle": [], "fallas": {}, "sin_pago_en_ecom": [], "pendientes_por_tope": 0, "corte_429": False, "ecom": {}, "ecom_fallos": {}, "envios_excluidos": [], "costo_envio_info": {}, "costo_envio_ordenes": 0}
     sin_ids = [f for f in filas if not f["ids"]]
     por_orden: dict[str, list[str]] = {}
     if sin_ids:
@@ -639,6 +686,8 @@ def procesar(filas: list[dict], cliente_ecom, mp: ClienteMP, ahora: datetime, pr
     montos: dict = {}
     if con_montos:
         montos = ecom_montos(cliente_ecom, {f["fecha_venta"] for f in filas if f["fecha_venta"]})
+    costos, out["costo_envio_info"] = ecom_costos_envio(cliente_ecom, {f["fecha_venta"] for f in filas if f["fecha_venta"]})
+    out["costo_envio_ordenes"] = len(costos)
     cache: dict = {}
     for k, f in enumerate(filas):
         ids = f["ids"] or por_orden.get(f["orden"], [])
@@ -666,7 +715,7 @@ def procesar(filas: list[dict], cliente_ecom, mp: ClienteMP, ahora: datetime, pr
                 if est != "ok":
                     falla = f"pago {pid}: {mot}"
                     break
-                pagos.append({**clasificar_pago(j, j.get("_cuenta") or base["cuenta"]), "id": pid, "cuenta_mp": j.get("_cuenta")})
+                pagos.append({**clasificar_pago(j, j.get("_cuenta") or base["cuenta"], None, costos.get(f["orden"])), "id": pid, "cuenta_mp": j.get("_cuenta")})
         except MPCorte:
             out["corte_429"] = True
             out["pendientes_por_tope"] = len(filas) - k
@@ -684,15 +733,16 @@ def procesar(filas: list[dict], cliente_ecom, mp: ClienteMP, ahora: datetime, pr
         v = _valores(c, ids, ahora)
         out["updates"].append((f["fila"], v))
         out["detalle"].append({**base, "resultado": c["estado"], "estado_anterior": f["estado"] or None, "valores": v,
-                               "neto_mp_api": c["neto_api"], "neto_liberado": c["liberado"], "neto_pendiente": c["pendiente"], "monto_devuelto": c["devuelto"], "pagos_de_envio_excluidos": c["envio"],
+                               "neto_mp_api": c["neto_api"], "neto_liberado": c["liberado"], "neto_pendiente": c["pendiente"], "monto_devuelto": c["devuelto"], "pagos_de_envio_excluidos": c["envio"], "costo_envio_ecom": costos.get(f["orden"]), "reembolso_parcial_no_validado": c["reembolso_parcial_no_validado"],
                                "pagos": [{"id": p["id"], "cuenta_mp": p["cuenta_mp"], "status": p["status"], "status_detail": p["status_detail"], "money_release_status": p["money_release_status"],
                                           "money_release_date": p["fecha"].isoformat() if p["fecha"] else None, "net_received_amount": p["neto_api"], "liberado": p["liberado"], "pendiente": p["pendiente"],
-                                          "devuelto": p["devuelto"], "es_envio": p["es_envio"], "senal_envio": p["senal_envio"], "desglose": p["desglose"], "reembolsado": p["reembolsado"], "contracargo": p["contracargo"],
+                                          "devuelto": p["devuelto"], "es_envio": p["es_envio"], "senal_envio": p["senal_envio"], "reembolso_parcial_no_validado": p["reembolso_parcial_no_validado"], "desglose": p["desglose"], "reembolsado": p["reembolsado"], "contracargo": p["contracargo"],
                                           **({"ecom": montos.get(p["id"])} if con_montos else {})} for p in pagos]})
     return out
 
 
-CATEGORIAS_ESPECIALES = ("Parcial", "Devuelto o retenido por reclamo", "Reembolso", "Contracargo", "Mediación")
+CAT_REEMB_PARCIAL = "Reembolso parcial (proporción NO validada)"
+CATEGORIAS_ESPECIALES = ("Parcial", "Devuelto o retenido por reclamo", "Reembolso", CAT_REEMB_PARCIAL, "Contracargo", "Mediación")
 BUSQUEDA_TOPE = int(os.getenv("MP_ACRED_BUSQUEDA_TOPE", "400"))
 _PISTA = re.compile(r"cancel|devol|reembols|reclam|contracarg|mediac|disput", re.I)
 
@@ -706,6 +756,8 @@ def categorias_de(d: dict) -> set[str]:
     for p in d.get("pagos", []):
         if (p.get("reembolsado") or 0) > 0 or p.get("status") == "refunded":
             c.add("Reembolso")
+        if p.get("reembolso_parcial_no_validado"):
+            c.add(CAT_REEMB_PARCIAL)
         if p.get("contracargo"):
             c.add("Contracargo")
         if p.get("status") == "in_mediation":
@@ -722,7 +774,7 @@ def buscar_casos(plan: dict, vistas: list[dict], excluir: set, cliente_ecom, mp:
     def anotar(d):
         for c in categorias_de(d):
             if len(casos[c]) < por_caso:
-                casos[c].append({k: d.get(k) for k in ("fila", "orden", "cuenta", "resultado", "valores", "neto_mp_api", "neto_liberado", "neto_pendiente", "monto_devuelto", "pagos_de_envio_excluidos", "pagos")})
+                casos[c].append({k: d.get(k) for k in ("fila", "orden", "cuenta", "resultado", "valores", "neto_mp_api", "neto_liberado", "neto_pendiente", "monto_devuelto", "pagos_de_envio_excluidos", "costo_envio_ecom", "pagos")})
     for d in vistas:
         anotar(d)
     pend = [f for f in plan["orden"] if f["fila"] not in excluir]
@@ -791,6 +843,7 @@ def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahor
     res.update(consultadas=len(elegidas), con_resultado=len(r["updates"]), llamadas_mp=mp.llamadas, llamadas_ecom=(r["ecom"] or {}).get("paginas", 0), fallas=r["fallas"],
                sin_pago_en_ecom=len(r["sin_pago_en_ecom"]), pendientes_por_tope=r["pendientes_por_tope"], corte_429=r["corte_429"], ecom_fallos=r["ecom_fallos"])
     res["pagos_de_envio_excluidos"] = {"cantidad": len(r["envios_excluidos"]), "ordenes_afectadas": len({e["orden"] for e in r["envios_excluidos"]}), "ejemplos": r["envios_excluidos"][:10]}
+    res["costo_de_envio_ecom"] = {"ordenes_con_costo": r["costo_envio_ordenes"], "campos_no_disponibles": r["costo_envio_info"]}
     res["por_estado"] = {}
     for _, v in r["updates"]:
         res["por_estado"][v[C_ESTADO]] = res["por_estado"].get(v[C_ESTADO], 0) + 1
