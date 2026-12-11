@@ -33,8 +33,9 @@ COL_CLAVE = "Numero Orden"
 COL_CANAL = "Canal De Venta"
 COL_USUARIO = "Usuario Integracion"
 COL_FECHA_VENTA = "FechaCreacionVenta"
-C_ID, C_ESTADO, C_FECHA, C_NETO, C_VERIF = "Id Pago MP", "Estado de acreditacion", "Fecha de acreditacion", "Neto acreditado", "Ultima verificacion"
-COLUMNAS_MP = [C_ID, C_ESTADO, C_FECHA, C_NETO, C_VERIF]
+C_ID, C_ESTADO, C_FECHA, C_LIB, C_PEND, C_DEV, C_VERIF = ("Id Pago MP", "Estado de acreditacion", "Fecha de acreditacion", "Neto liberado", "Neto pendiente", "Monto devuelto",
+                                                           "Ultima verificacion")
+COLUMNAS_MP = [C_ID, C_ESTADO, C_FECHA, C_LIB, C_PEND, C_DEV, C_VERIF]
 ACREDITADO, NO_ACRED, PARCIAL, DEVUELTO, NO_APLICA = "Acreditado", "No acreditado", "Parcial", "Devuelto o retenido por reclamo", "No aplica"
 FINALES_DEF = (ACREDITADO, DEVUELTO)
 
@@ -140,36 +141,50 @@ def desglose_pago(j: dict) -> dict:
             "charges_details": charges}
 
 
-def neto_calculado(d: dict) -> tuple[float | None, str]:
-    """Lo que MP deposita: `net_received_amount` cuando ya descuenta cargos Y retenciones; si solo descuenta cargos, se restan las retenciones (taxes). Devuelve (monto, criterio)."""
-    net, amount = d["net_received_amount"], d["transaction_amount"]
-    fees = sum(f["monto"] or 0 for f in d["fee_details"]) or sum((c["monto"] or 0) for c in d["charges_details"] if str(c.get("tipo")).lower() == "fee")
-    taxes = d["taxes_amount"] if d["taxes_amount"] is not None else sum(t["monto"] or 0 for t in d["taxes"])
-    if net is None:
-        if amount is None:
-            return None, "sin datos de monto"
-        return round(amount - fees - taxes, 2), "transaction_amount − cargos − retenciones (MP no informó net_received_amount)"
-    if not taxes:
-        return net, "net_received_amount (el pago no informa retenciones)"
-    if amount is not None and abs(net - (amount - fees - taxes)) <= 0.05:
-        return net, "net_received_amount ya descuenta las retenciones"
-    if amount is not None and abs(net - (amount - fees)) <= 0.05:
-        return round(net - taxes, 2), "net_received_amount NO descuenta las retenciones: se restan (taxes)"
-    return net, "net_received_amount tal cual: no cierra contra cargos/retenciones, revisar el desglose"
+_RE_ENVIO = re.compile(r"env[ií]o|shipping|flete|\bship", re.I)
 
 
-def clasificar_pago(j: dict) -> dict:
-    """De UN pago de MP: tipo (acreditado / pendiente / devuelto / no_acreditable), fecha de liberación, neto (API y calculado), desglose y reembolsos. Solo campos no personales."""
+def _texto_envio(j: dict) -> str:
+    """Campos de texto del pago de MP donde aparece qué es (nada del pagador)."""
+    om = j.get("order") if isinstance(j.get("order"), dict) else {}
+    return " | ".join(str(x) for x in (j.get("description"), j.get("operation_type"), j.get("reason"), j.get("statement_descriptor"), om.get("type"),
+                                       j.get("payment_type_id"), j.get("payment_method_id")) if x)
+
+
+def es_pago_de_envio(j: dict, cuenta: str | None = None, tag_ecom: str | None = None) -> tuple[bool, str | None]:
+    """¿Es el pago del COSTO DE ENVÍO y no el de la venta? (bool, señal). Señal fuerte: texto de MP o etiqueta de Ecom que dice envío/shipping/flete.
+    Señal media: el cobrador no es la cuenta vendedora Y el pago no tiene orden de ML asociada. Una sola señal media no alcanza si no hay `cuenta` conocida."""
+    if tag_ecom and _RE_ENVIO.search(str(tag_ecom)):
+        return True, f"etiqueta de Ecom «{tag_ecom}»"
+    t = _texto_envio(j)
+    if t and _RE_ENVIO.search(t):
+        return True, "texto del pago de MP: " + t[:80]
+    if cuenta:
+        from ml_auth import SELLERS
+        om = j.get("order") if isinstance(j.get("order"), dict) else {}
+        cob = str(j.get("collector_id") or "")
+        if cob and cob != SELLERS.get(cuenta) and not om.get("id"):
+            return True, "el cobrador no es la cuenta vendedora y el pago no tiene orden de ML"
+    return False, None
+
+
+def clasificar_pago(j: dict, cuenta: str | None = None, tag_ecom: str | None = None) -> dict:
+    """De UN pago de MP: tipo, fecha de liberación y los TRES montos: liberado / pendiente / devuelto. Solo campos no personales.
+    El neto es `net_received_amount` tal cual (ya descuenta cargos y retenciones). Con reembolso se reduce en proporción (reembolso total = 0); `in_mediation` queda PENDIENTE aunque ya se haya liberado."""
     st = str(j.get("status") or "").lower()
     det = str(j.get("status_detail") or "").lower()
     mrs = str(j.get("money_release_status") or "").lower()
     dg = desglose_pago(j)
-    neto_api = dg["net_received_amount"]
-    calc, criterio = neto_calculado(dg)
+    neto_api, monto = dg["net_received_amount"], dg["transaction_amount"]
     reemb = _num(j.get("transaction_amount_refunded")) or 0.0
     if not reemb and isinstance(j.get("refunds"), list):
         reemb = sum(_num(r.get("amount")) or 0.0 for r in j["refunds"] if isinstance(r, dict))
     contracargo = st == "charged_back" or "chargeback" in det
+    devuelto_total = st == "refunded" or contracargo
+    if devuelto_total and not reemb:
+        reemb = monto or 0.0
+    ratio = min(1.0, reemb / monto) if (reemb and monto) else (1.0 if devuelto_total else 0.0)
+    envio, senal = es_pago_de_envio(j, cuenta, tag_ecom)
     if st in ("refunded", "charged_back", "in_mediation") or reemb > 0 or contracargo or "refund" in det:
         tipo = "devuelto"
     elif st == "approved" and mrs == "released":
@@ -178,16 +193,30 @@ def clasificar_pago(j: dict) -> dict:
         tipo = "pendiente"
     else:
         tipo = "no_acreditable"
-    return {"tipo": tipo, "status": st, "status_detail": det, "money_release_status": mrs, "fecha": _iso_ar(j.get("money_release_date")), "neto": calc if calc is not None else neto_api,
-            "neto_api": neto_api, "criterio_neto": criterio, "desglose": dg, "reembolsado": round(reemb, 2) or None, "contracargo": contracargo}
+    liberado = pendiente = 0.0
+    if neto_api is not None and tipo != "no_acreditable":
+        efectivo = round(neto_api * (1 - ratio), 2)
+        if contracargo:
+            efectivo = 0.0
+        if st == "in_mediation" or (mrs != "released" and st != "refunded"):
+            pendiente = efectivo
+        else:
+            liberado = efectivo
+    return {"tipo": tipo, "status": st, "status_detail": det, "money_release_status": mrs, "fecha": _iso_ar(j.get("money_release_date")), "neto_api": neto_api,
+            "liberado": liberado if neto_api is not None else None, "pendiente": pendiente if neto_api is not None else None, "devuelto": round(reemb, 2),
+            "desglose": dg, "reembolsado": round(reemb, 2) or None, "contracargo": contracargo, "es_envio": envio, "senal_envio": senal}
 
 
 def consolidar(pagos: list[dict]) -> dict:
-    """Varios pagos de una fila → estado, fecha y neto de la fila."""
-    tipos = [p["tipo"] for p in pagos]
-    fechas = [p["fecha"] for p in pagos if p["fecha"]]
-    neto = round(sum(p["neto"] for p in pagos if p["neto"] is not None), 2) if any(p["neto"] is not None for p in pagos) else None
-    neto_api = round(sum(p["neto_api"] for p in pagos if p.get("neto_api") is not None), 2) if any(p.get("neto_api") is not None for p in pagos) else None
+    """Varios pagos de una fila → estado, fecha y los tres montos. Los pagos de ENVÍO se excluyen de todo (el neto de la venta debe dar el «Total recibido» de MP); si fueran todos, no se excluye nada."""
+    venta = [p for p in pagos if not p.get("es_envio")] or pagos
+    envio = [p for p in pagos if p not in venta]
+    tipos = [p["tipo"] for p in venta]
+    fechas = [p["fecha"] for p in venta if p["fecha"]]
+
+    def suma(k):
+        v = [p[k] for p in venta if p.get(k) is not None]
+        return round(sum(v), 2) if v else None
     if "devuelto" in tipos:
         estado = DEVUELTO
     elif all(t == "acreditado" for t in tipos):
@@ -197,8 +226,9 @@ def consolidar(pagos: list[dict]) -> dict:
     else:
         estado = PARCIAL
     if estado == PARCIAL:
-        fechas = [p["fecha"] for p in pagos if p["tipo"] != "acreditado" and p["fecha"]] or fechas
-    return {"estado": estado, "fecha": max(fechas) if fechas else None, "neto": neto, "neto_api": neto_api}
+        fechas = [p["fecha"] for p in venta if p["tipo"] != "acreditado" and p["fecha"]] or fechas
+    return {"estado": estado, "fecha": max(fechas) if fechas else None, "liberado": suma("liberado"), "pendiente": suma("pendiente"), "devuelto": suma("devuelto"), "neto_api": suma("neto_api"),
+            "ids_venta": [p["id"] for p in venta if "id" in p], "envio": [{"id": p.get("id"), "neto_api": p.get("neto_api"), "senal": p.get("senal_envio")} for p in envio]}
 
 
 # ───────────────────────── Sheet ─────────────────────────
@@ -247,7 +277,7 @@ def auditar(hoja) -> dict:
         m["cantidad"] += 1
         if len(m["ejemplos"]) < 3:
             m["ejemplos"].append(fila)
-    leidas, vistos, canales, cuentas = 0, {}, {}, {}
+    leidas, vistos, canales, cuentas, grupos = 0, {}, {}, {}, {}
     otros = (COL_CANAL, COL_USUARIO, COL_FECHA_VENTA, "EstadoVenta", "EstadoPago", "Sku's Vendidos", "Precio Final", *COLUMNAS_MP)
     for i in range(1, n):
         fila, orden = i + 1, norm_orden(g(COL_CLAVE, i))
@@ -265,6 +295,8 @@ def auditar(hoja) -> dict:
         if orden in vistos:
             marca("aviso: Numero Orden repetido (se procesa cada fila)", fila)
         vistos.setdefault(orden, fila)
+        grupos.setdefault(orden, []).append({"fila": fila, "canal": g(COL_CANAL, i), "usuario": g(COL_USUARIO, i), "fecha": g(COL_FECHA_VENTA, i), "sku": g("Sku's Vendidos", i),
+                                             "precio": g("Precio Final", i), "estado_venta": g("EstadoVenta", i), "estado_pago": g("EstadoPago", i)})
         canal = g(COL_CANAL, i)
         canales[canal or "(vacío)"] = canales.get(canal or "(vacío)", 0) + 1
         if not canal:
@@ -283,10 +315,42 @@ def auditar(hoja) -> dict:
                 marca("ML con «Usuario Integracion» no reconocido: «" + g(COL_USUARIO, i)[:25] + "» (se prueban las dos cuentas)", fila)
     salteadas = sum(m["cantidad"] for k, m in motivos.items() if k in ("SALTEADA: sin Numero Orden pero con otros datos", "SALTEADA: fila vacía"))
     ml_sin = motivos.get("SALTEADA: de canal ML, sin Numero Orden (no se puede cruzar con Ecom)", {}).get("cantidad", 0)
-    return {"ultima_fila_con_datos": n, "filas_de_datos_hasta_la_ultima": n - 1, "leidas_con_numero_orden": leidas, "salteadas": salteadas, "motivos": motivos,
+    rep_ = clasificar_repetidas({o: v for o, v in grupos.items() if len(v) > 1})
+    return {"repetidas": rep_, "ultima_fila_con_datos": n, "filas_de_datos_hasta_la_ultima": n - 1, "leidas_con_numero_orden": leidas, "salteadas": salteadas, "motivos": motivos,
             "canales": dict(sorted(canales.items(), key=lambda x: -x[1])[:12]), "cuentas_de_ml": cuentas,
             "conclusion": (f"El lector saltea SOLO las filas sin Numero Orden: {salteadas}. De esas, {ml_sin} son de canal ML (ventas de ML que no se pueden cruzar con Ecom sin su Numero Orden)."
                            if salteadas else "El lector no saltea ninguna fila: todas las filas con datos tienen Numero Orden.")}
+
+
+CAT_IDENTICA = "Idénticas (duplicado exacto)"
+CAT_LINEAS = "Mismo pedido, SKU distinto (líneas de carrito)"
+CAT_REESCRITA = "Mismo SKU, otro precio o estado (fila reescrita o actualizada)"
+CAT_CONFLICTO = "Distinto canal, cuenta o fecha (conflicto: revisar)"
+PROPUESTA_REPETIDAS = (
+    "PROPUESTA (no aplicada): las columnas de ESTADO (Id Pago MP, Estado, Fecha, Última verificación) se escriben en todas las filas del mismo Numero Orden, pero los TRES MONTOS (liberado, pendiente, devuelto) "
+    "solo en la fila principal de cada grupo (la primera), para que una suma por columna no cuente dos veces el mismo pago. Las «idénticas» son duplicados de carga: conviene limpiarlas a mano o en n8n "
+    "(que no agregue una fila si el Numero Orden ya existe). Las «líneas de carrito» tienen un solo pago por orden de Ecom: el monto va una vez. Los «conflictos» se revisan a mano antes de escribir.")
+
+
+def clasificar_repetidas(grupos: dict) -> dict:
+    """Grupos de filas con el mismo Numero Orden → categoría por grupo, con cantidades y 3 ejemplos {orden, filas}. Solo lectura; no cambia qué se escribe."""
+    cats = {c: {"grupos": 0, "filas_extra": 0, "ejemplos": []} for c in (CAT_IDENTICA, CAT_LINEAS, CAT_REESCRITA, CAT_CONFLICTO)}
+    for orden, filas in grupos.items():
+        firma = lambda campos: {tuple(f[c] for c in campos) for f in filas}  # noqa: E731
+        if len(firma(("canal", "usuario", "fecha"))) > 1:
+            cat = CAT_CONFLICTO
+        elif len({f["sku"] for f in filas}) > 1:
+            cat = CAT_LINEAS
+        elif len(firma(("sku", "precio", "estado_venta", "estado_pago"))) == 1:
+            cat = CAT_IDENTICA
+        else:
+            cat = CAT_REESCRITA
+        c = cats[cat]
+        c["grupos"] += 1
+        c["filas_extra"] += len(filas) - 1
+        if len(c["ejemplos"]) < 3:
+            c["ejemplos"].append({"orden": orden, "filas": [f["fila"] for f in filas][:6]})
+    return {"grupos": len(grupos), "filas_extra": sum(len(v) - 1 for v in grupos.values()), "categorias": cats, "propuesta": PROPUESTA_REPETIDAS}
 
 
 def asegurar_columnas(hoja) -> list[str]:
@@ -557,13 +621,15 @@ def consultar_pago(mp: ClienteMP, pid: str, cuenta: str | None, cache: dict) -> 
 
 # ───────────────────────── proceso ─────────────────────────
 def _valores(c: dict, ids: list[str], ahora: datetime) -> dict:
-    return {C_ID: ", ".join(ids), C_ESTADO: c["estado"], C_FECHA: c["fecha"].isoformat() if c["fecha"] else "", C_NETO: c["neto"] if c["neto"] is not None else "",
+    """Lo que se escribe en la fila: ids de los pagos de la VENTA (sin el de envío) y los tres montos."""
+    f = lambda k: c[k] if c[k] is not None else ""  # noqa: E731
+    return {C_ID: ", ".join(c.get("ids_venta") or ids), C_ESTADO: c["estado"], C_FECHA: c["fecha"].isoformat() if c["fecha"] else "", C_LIB: f("liberado"), C_PEND: f("pendiente"), C_DEV: f("devuelto"),
             C_VERIF: ahora.astimezone(_AR).strftime("%Y-%m-%d %H:%M")}
 
 
 def procesar(filas: list[dict], cliente_ecom, mp: ClienteMP, ahora: datetime, progreso: Callable[[str], None] = lambda t: None, con_montos: bool = False) -> dict:
     """Resuelve las filas (ya elegidas y ordenadas). Devuelve los valores a escribir y el detalle; una fila que falla NO produce valores."""
-    out = {"updates": [], "detalle": [], "fallas": {}, "sin_pago_en_ecom": [], "pendientes_por_tope": 0, "corte_429": False, "ecom": {}, "ecom_fallos": {}}
+    out = {"updates": [], "detalle": [], "fallas": {}, "sin_pago_en_ecom": [], "pendientes_por_tope": 0, "corte_429": False, "ecom": {}, "ecom_fallos": {}, "envios_excluidos": []}
     sin_ids = [f for f in filas if not f["ids"]]
     por_orden: dict[str, list[str]] = {}
     if sin_ids:
@@ -600,7 +666,7 @@ def procesar(filas: list[dict], cliente_ecom, mp: ClienteMP, ahora: datetime, pr
                 if est != "ok":
                     falla = f"pago {pid}: {mot}"
                     break
-                pagos.append({**clasificar_pago(j), "id": pid, "cuenta_mp": j.get("_cuenta")})
+                pagos.append({**clasificar_pago(j, j.get("_cuenta") or base["cuenta"]), "id": pid, "cuenta_mp": j.get("_cuenta")})
         except MPCorte:
             out["corte_429"] = True
             out["pendientes_por_tope"] = len(filas) - k
@@ -614,13 +680,14 @@ def procesar(filas: list[dict], cliente_ecom, mp: ClienteMP, ahora: datetime, pr
             out["detalle"].append({**base, "resultado": "sin cambio", "motivo": falla})
             continue
         c = consolidar(pagos)
+        out["envios_excluidos"] += [{"orden": f["orden"], **e} for e in c["envio"]]
         v = _valores(c, ids, ahora)
         out["updates"].append((f["fila"], v))
         out["detalle"].append({**base, "resultado": c["estado"], "estado_anterior": f["estado"] or None, "valores": v,
-                               "neto_mp_api": c["neto_api"], "neto_calculado": c["neto"],
+                               "neto_mp_api": c["neto_api"], "neto_liberado": c["liberado"], "neto_pendiente": c["pendiente"], "monto_devuelto": c["devuelto"], "pagos_de_envio_excluidos": c["envio"],
                                "pagos": [{"id": p["id"], "cuenta_mp": p["cuenta_mp"], "status": p["status"], "status_detail": p["status_detail"], "money_release_status": p["money_release_status"],
-                                          "money_release_date": p["fecha"].isoformat() if p["fecha"] else None, "net_received_amount": p["neto_api"], "neto_calculado": p["neto"],
-                                          "criterio_neto": p["criterio_neto"], "desglose": p["desglose"], "reembolsado": p["reembolsado"], "contracargo": p["contracargo"],
+                                          "money_release_date": p["fecha"].isoformat() if p["fecha"] else None, "net_received_amount": p["neto_api"], "liberado": p["liberado"], "pendiente": p["pendiente"],
+                                          "devuelto": p["devuelto"], "es_envio": p["es_envio"], "senal_envio": p["senal_envio"], "desglose": p["desglose"], "reembolsado": p["reembolsado"], "contracargo": p["contracargo"],
                                           **({"ecom": montos.get(p["id"])} if con_montos else {})} for p in pagos]})
     return out
 
@@ -655,7 +722,7 @@ def buscar_casos(plan: dict, vistas: list[dict], excluir: set, cliente_ecom, mp:
     def anotar(d):
         for c in categorias_de(d):
             if len(casos[c]) < por_caso:
-                casos[c].append({k: d.get(k) for k in ("fila", "orden", "cuenta", "resultado", "valores", "neto_mp_api", "neto_calculado", "pagos")})
+                casos[c].append({k: d.get(k) for k in ("fila", "orden", "cuenta", "resultado", "valores", "neto_mp_api", "neto_liberado", "neto_pendiente", "monto_devuelto", "pagos_de_envio_excluidos", "pagos")})
     for d in vistas:
         anotar(d)
     pend = [f for f in plan["orden"] if f["fila"] not in excluir]
@@ -723,6 +790,7 @@ def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahor
             updates.append((f["fila"], {C_ESTADO: NO_APLICA, C_VERIF: ahora.astimezone(_AR).strftime("%Y-%m-%d %H:%M")}))
     res.update(consultadas=len(elegidas), con_resultado=len(r["updates"]), llamadas_mp=mp.llamadas, llamadas_ecom=(r["ecom"] or {}).get("paginas", 0), fallas=r["fallas"],
                sin_pago_en_ecom=len(r["sin_pago_en_ecom"]), pendientes_por_tope=r["pendientes_por_tope"], corte_429=r["corte_429"], ecom_fallos=r["ecom_fallos"])
+    res["pagos_de_envio_excluidos"] = {"cantidad": len(r["envios_excluidos"]), "ordenes_afectadas": len({e["orden"] for e in r["envios_excluidos"]}), "ejemplos": r["envios_excluidos"][:10]}
     res["por_estado"] = {}
     for _, v in r["updates"]:
         res["por_estado"][v[C_ESTADO]] = res["por_estado"].get(v[C_ESTADO], 0) + 1
@@ -764,14 +832,16 @@ def probar_orden(hoja, cliente_ecom, mp: ClienteMP, numero: str, fecha: str | No
 
 def explicar_diferencia(esperado: float, pagos: list[dict]) -> dict:
     """Compara la suma de net_received_amount (API) con lo que MP realmente depositó («Total recibido» de Actividad) y dice qué componente explica la diferencia."""
-    neto_api = round(sum(p["neto_api"] for p in pagos if p.get("neto_api") is not None), 2)
-    calc = round(sum(p["neto"] for p in pagos if p.get("neto") is not None), 2)
-    out = {"total_recibido_esperado": esperado, "suma_net_received_amount_api": neto_api, "suma_neto_calculado": calc,
-           "coincide_la_api": abs(neto_api - esperado) <= 0.05, "coincide_el_calculado": abs(calc - esperado) <= 0.05}
+    venta = [p for p in pagos if not p.get("es_envio")] or pagos
+    todos = round(sum(p["neto_api"] for p in pagos if p.get("neto_api") is not None), 2)
+    neto_api = round(sum(p["neto_api"] for p in venta if p.get("neto_api") is not None), 2)
+    out = {"total_recibido_esperado": esperado, "suma_net_received_amount_api": neto_api, "suma_con_pagos_de_envio": todos,
+           "pagos_de_envio_excluidos": [{"id": p["id"], "neto_api": p["neto_api"], "senal": p.get("senal_envio")} for p in pagos if p not in venta],
+           "coincide_la_api": abs(neto_api - esperado) <= 0.05, "coincide_con_todos_los_pagos": abs(todos - esperado) <= 0.05}
     if not out["coincide_la_api"]:
         sobra = round(neto_api - esperado, 2)
         comp: list[tuple[str, float]] = []
-        for p in pagos:
+        for p in venta:
             d = p["desglose"]
             i = p["id"]
             if d.get("taxes_amount"):
@@ -817,17 +887,95 @@ def probar_pack(pack: str, ml_get, mp: ClienteMP, esperado: float | None = None,
         for pid in dict.fromkeys(pids):
             est, j, mot = consultar_pago(mp, pid, cu, cache)
             if est == "ok":
-                pagos.append({**clasificar_pago(j), "id": pid})
+                pagos.append({**clasificar_pago(j, cu), "id": pid})
             else:
                 res["pasos"].append({"paso": f"GET /v1/payments/{pid}", "resultado": f"{est} {mot}"})
         res.update(cuenta=cu, ordenes=ordenes, pagos=[{"id": p["id"], "status": p["status"], "money_release_status": p["money_release_status"],
                                                         "money_release_date": p["fecha"].isoformat() if p["fecha"] else None, "net_received_amount": p["neto_api"],
-                                                        "neto_calculado": p["neto"], "criterio_neto": p["criterio_neto"], "desglose": p["desglose"]} for p in pagos])
+                                                        "liberado": p["liberado"], "pendiente": p["pendiente"], "devuelto": p["devuelto"], "es_envio": p["es_envio"], "senal_envio": p["senal_envio"],
+                                                        "desglose": p["desglose"]} for p in pagos])
         if esperado is not None and pagos:
             res["comparacion"] = explicar_diferencia(float(esperado), pagos)
         return res
     res["aviso"] = "No pude leer el pack en ninguna cuenta (ver pasos)."
     return res
+
+
+# ───────────────────────── pago de envío: sonda y censo (solo lectura) ─────────────────────────
+_NOMBRES = lambda v: [x.get("name") or x.get("type") for x in (v or []) if isinstance(x, dict)]  # noqa: E731
+
+
+def identidad_pago(j: dict, cuenta: str | None = None) -> dict:
+    """Qué ES un pago de MP, sin datos del pagador: tipo de operación, descripción, orden asociada, cobrador, montos, liberación y NOMBRES de cargos/impuestos y claves de metadata."""
+    om = j.get("order") if isinstance(j.get("order"), dict) else {}
+    td = j.get("transaction_details") if isinstance(j.get("transaction_details"), dict) else {}
+    md = j.get("metadata") if isinstance(j.get("metadata"), dict) else {}
+    envio, senal = es_pago_de_envio(j, cuenta)
+    return {"id": j.get("id"), "cuenta": j.get("_cuenta") or cuenta, "status": j.get("status"), "status_detail": j.get("status_detail"), "operation_type": j.get("operation_type"),
+            "description": j.get("description"), "reason": j.get("reason"), "payment_type_id": j.get("payment_type_id"), "payment_method_id": j.get("payment_method_id"),
+            "order": {"id": om.get("id"), "type": om.get("type")}, "collector_id": j.get("collector_id"), "es_collector_la_cuenta": (
+                str(j.get("collector_id")) == __import__("ml_auth").SELLERS.get(j.get("_cuenta") or cuenta or "")), "date_created": j.get("date_created"),
+            "money_release_status": j.get("money_release_status"), "money_release_date": j.get("money_release_date"), "transaction_amount": j.get("transaction_amount"),
+            "net_received_amount": td.get("net_received_amount"), "taxes_amount": j.get("taxes_amount"), "fee_details": _NOMBRES(j.get("fee_details")),
+            "charges_details": _NOMBRES(j.get("charges_details")), "taxes": _NOMBRES(j.get("taxes")), "metadata_claves": sorted(md.keys())[:30],
+            "refunds": len(j.get("refunds") or []), "claves_primer_nivel": sorted(j.keys())[:80], "detectado_como_envio": envio, "senal": senal}
+
+
+def probar_pago(mp: ClienteMP, pid: str, cuenta: str | None = None) -> dict:
+    est, j, mot = consultar_pago(mp, pid, cuenta, {})
+    if est != "ok":
+        return {"id": pid, "resultado": est, "motivo": mot}
+    return {"resultado": "ok", **identidad_pago(j, j.get("_cuenta")), "como_se_clasifica": {k: v for k, v in clasificar_pago(j, j.get("_cuenta")).items() if k in ("tipo", "liberado", "pendiente", "devuelto", "es_envio", "senal_envio")}}
+
+
+_CAMPOS_ECOM_PAGO = ("paymentTypeTag", "transactionAmount", "status")
+
+
+def _q_censo(campos: tuple) -> str:
+    return _Q_PAGOS.replace("payments { ownerId }", "payments { ownerId " + " ".join(campos) + " }")
+
+
+def censo_pagos(cliente, dias: int = 60, ahora: datetime | None = None, max_paginas: int = 40) -> dict:
+    """Cuántos pagos trae Ecom por orden (distribución 1/2/3+) y, si Ecom los tiene, el histograma de `paymentTypeTag`. Prueba cada campo de Ecom por separado: el que no existe se informa, no rompe."""
+    hoy = (ahora or datetime.now(timezone.utc)).astimezone(_AR).date()
+    ini, fin = _rango(hoy - timedelta(days=max(1, min(dias, 120))), hoy)
+    campos, malos = [], {}
+    for c in _CAMPOS_ECOM_PAGO:
+        try:
+            cliente.graphql(_q_censo((c,)).replace("$tab:ID", "$tab:ID"), {"page": 1, "start": ini, "end": fin, "tab": "closed"})
+            campos.append(c)
+        except Exception as e:  # noqa: BLE001
+            malos[c] = f"{type(e).__name__}: {str(e)[:100]}"
+    q = _q_censo(tuple(campos))
+    por_cant: dict[str, int] = {}
+    tags: dict[str, int] = {}
+    ordenes = pagos = con_tres = 0
+    ejemplos: dict[str, list] = {}
+    for tab in TABS:
+        for pagina in range(1, max_paginas + 1):
+            f = (cliente.graphql(q, {"page": pagina, "start": ini, "end": fin, "tab": tab}).get("orders") or {}).get("find") or {}
+            lote = f.get("data") or []
+            if not lote:
+                break
+            for o in lote:
+                ps = [p for p in (o.get("payments") or []) if p]
+                ordenes += 1
+                pagos += len(ps)
+                k = str(len(ps)) if len(ps) < 3 else "3 o más"
+                por_cant[k] = por_cant.get(k, 0) + 1
+                if len(ps) >= 3:
+                    con_tres += 1
+                    if len(ejemplos.setdefault("3 o más pagos", [])) < 5:
+                        ejemplos["3 o más pagos"].append(norm_orden(o.get("customOrderId")))
+                for p in ps:
+                    t = str(p.get("paymentTypeTag")) if "paymentTypeTag" in campos else "(campo no disponible)"
+                    tags[t] = tags.get(t, 0) + 1
+            pc = (f.get("pageInfo") or {}).get("pageCount")
+            if pc and pagina >= int(pc):
+                break
+    return {"dias": dias, "ordenes": ordenes, "pagos": pagos, "ordenes_por_cantidad_de_pagos": por_cant, "ordenes_con_3_o_mas_pagos": con_tres, "paymentTypeTag": dict(sorted(tags.items(), key=lambda x: -x[1])),
+            "campos_de_ecom_disponibles": campos, "campos_de_ecom_que_fallaron": malos, "ejemplos": ejemplos,
+            "nota": "El censo cuenta TODAS las órdenes de Ecom del período (no solo ML) y es lo máximo que se puede ver desde Ecom: el pago de envío se confirma con «Probar pago» (MP)."}
 
 
 # ───────────────────────── tarea (hilo), estado y endpoints ─────────────────────────
@@ -921,7 +1069,7 @@ async def ep_prueba(request: Request):
 
 @router.post("/ejecutar")
 async def ep_ejecutar(request: Request):
-    """Corrida real (escribe las 5 columnas nuevas). Exige `MP_ACRED_ESCRITURA=1` y administrador."""
+    """Corrida real (escribe las 7 columnas nuevas). Exige `MP_ACRED_ESCRITURA=1` y administrador."""
     import ml_consulta
     ml_consulta._admin(request)
     if not escritura_habilitada():
@@ -945,6 +1093,25 @@ async def ep_orden(request: Request, numero: str, fecha: str | None = None, usua
     if not re.fullmatch(r"[A-Za-z0-9-]{3,20}", numero.strip()):
         raise HTTPException(status_code=422, detail="numero: el «Numero Orden» de Ecom.")
     return await run_in_threadpool(lambda: probar_orden(_hoja_real(), _ecom_real(), ClienteMP(mp_real(), tope=60), numero, fecha, usuario))
+
+
+@router.get("/pago")
+async def ep_pago(request: Request, id: str, cuenta: str | None = None):
+    """«Probar pago»: qué es un pago de MP (tipo de operación, descripción, orden, cobrador, montos, cargos) y cómo se clasifica. Sin datos del pagador. Solo lectura."""
+    import ml_consulta
+    ml_consulta._admin(request)
+    if not re.fullmatch(r"\d{6,16}", id.strip()):
+        raise HTTPException(status_code=422, detail="id: n.º de pago de MP (solo dígitos).")
+    cu = cuenta.upper() if cuenta and cuenta.upper() in ("IT", "MT") else None
+    return await run_in_threadpool(lambda: probar_pago(ClienteMP(mp_real(), tope=6), id.strip(), cu))
+
+
+@router.get("/censo")
+async def ep_censo(request: Request, dias: int = 60):
+    """Cuántos pagos trae Ecom por orden y qué etiqueta tienen. Solo lectura."""
+    import ml_consulta
+    ml_consulta._admin(request)
+    return await run_in_threadpool(lambda: censo_pagos(_ecom_real(), dias))
 
 
 @router.get("/pack")
