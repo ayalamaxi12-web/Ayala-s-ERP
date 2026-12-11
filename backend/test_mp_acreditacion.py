@@ -1,4 +1,4 @@
-"""Acreditación de Mercado Pago: sin red (Sheet, Ecom y MP simulados). Solo escribe las 5 columnas nuevas; PRUEBA no escribe nada."""
+"""Acreditación de Mercado Pago: sin red (Sheet, Ecom y MP simulados). Solo escribe las 7 columnas nuevas; PRUEBA no escribe nada."""
 from datetime import date, datetime, timezone
 
 import pytest
@@ -81,7 +81,7 @@ def test_fechas_cuentas_y_canales():
 def test_clasificacion_de_un_pago():
     assert M.clasificar_pago(pago())["tipo"] == "acreditado"
     p = M.clasificar_pago(pago(release="pending"))
-    assert p["tipo"] == "pendiente" and p["fecha"] == date(2026, 12, 20) and p["neto"] == 900.0
+    assert p["tipo"] == "pendiente" and p["fecha"] == date(2026, 12, 20) and p["pendiente"] == 900.0 and p["liberado"] == 0.0
     assert M.clasificar_pago(pago(transaction_amount_refunded=100))["tipo"] == "devuelto"
     assert M.clasificar_pago(pago(status="charged_back"))["tipo"] == "devuelto"
     assert M.clasificar_pago(pago(status="in_mediation"))["tipo"] == "devuelto"
@@ -90,7 +90,7 @@ def test_clasificacion_de_un_pago():
 
 def test_consolidacion_de_varios_pagos():
     ac, pe = M.clasificar_pago(pago()), M.clasificar_pago(pago(release="pending", fecha="2026-12-30T10:00:00.000-04:00"))
-    assert M.consolidar([ac, ac])["estado"] == M.ACREDITADO and M.consolidar([ac, ac])["neto"] == 1800.0
+    assert M.consolidar([ac, ac])["estado"] == M.ACREDITADO and M.consolidar([ac, ac])["liberado"] == 1800.0
     c = M.consolidar([ac, pe])
     assert c["estado"] == M.PARCIAL and c["fecha"] == date(2026, 12, 30)
     assert M.consolidar([pe])["estado"] == M.NO_ACRED
@@ -113,7 +113,7 @@ def test_cruce_exacto_y_carrito_con_un_pago_por_orden():
     get = mp_de({("111", "MT"): (200, pago(neto=500.0)), ("222", "IT"): (200, pago(release="pending", neto=300.0))})
     r = M.procesar(M.leer_filas(h), ecom, cliente(get), HOY)
     v = dict(r["updates"])
-    assert v[2][M.C_ID] == "111" and v[2][M.C_ESTADO] == M.ACREDITADO and v[2][M.C_NETO] == 500.0
+    assert v[2][M.C_ID] == "111" and v[2][M.C_ESTADO] == M.ACREDITADO and v[2][M.C_LIB] == 500.0 and v[2][M.C_PEND] == 0.0 and v[2][M.C_DEV] == 0.0
     assert v[3][M.C_ID] == "222" and v[3][M.C_ESTADO] == M.NO_ACRED and v[3][M.C_FECHA] == "2026-12-20"
     assert ("999", "MT") not in get.llamadas and ("999", "IT") not in get.llamadas          # la orden vecina 1460683 nunca se consulta
 
@@ -177,10 +177,10 @@ def test_prueba_da_20_filas_y_no_escribe_nada():
 def test_escritura_agrega_encabezados_al_final_y_escribe_solo_las_columnas_nuevas():
     h = FakeHoja([fila("1"), fila("2", canal="Fravega")])
     r = M.correr(h, FakeEcom({"1": ["5"]}), cliente(mp_de({("5", "IT"): (200, pago())})), escribir=True, prueba=False, ahora=HOY)
-    assert h.encabezados == CAB + M.COLUMNAS_MP and h.ws.encabezados_escritos[0][0] == "F1:J1"
+    assert h.encabezados == CAB + M.COLUMNAS_MP and h.ws.encabezados_escritos[0][0] == "F1:L1"
     rangos = {d["range"]: d["values"][0] for d in h.ws.escrituras}
-    assert set(rangos) == {"F2:J2", "F3:J3"}                                              # solo F:J (las nuevas); A:E no se toca
-    assert rangos["F2:J2"][:2] == ["5", M.ACREDITADO] and rangos["F3:J3"][1] == M.NO_APLICA and r["escrito"] == 2
+    assert set(rangos) == {"F2:L2", "F3:L3"}                                              # solo F:L (las nuevas); A:E no se toca
+    assert rangos["F2:L2"][:2] == ["5", M.ACREDITADO] and rangos["F3:L3"][1] == M.NO_APLICA and r["escrito"] == 2
 
 
 def test_las_escrituras_van_en_lotes_de_200():
@@ -208,7 +208,7 @@ def test_el_rechequeo_no_pisa_las_columnas_de_acreditacion():
 def test_endpoint_prueba_y_ejecutar_son_de_administrador_y_ejecutar_exige_el_interruptor(monkeypatch):
     import inspect
     src = inspect.getsource(M)
-    assert src.count("ml_consulta._admin(request)") == 6 and "escritura_habilitada()" in src
+    assert src.count("ml_consulta._admin(request)") == 8 and "escritura_habilitada()" in src
     monkeypatch.delenv("MP_ACRED_ESCRITURA", raising=False)
     assert M.escritura_habilitada() is False and M.auto_activa() is False
     for prohibido in (".post(", ".put(", ".delete(", ".patch("):
@@ -301,51 +301,113 @@ def test_probar_una_orden_muestra_pagos_y_lo_que_se_escribiria_sin_escribir():
     assert fuera["encontrada"] and fuera["resultado"][0]["resultado"] == M.ACREDITADO
 
 
-# ── 3. neto acreditado ──
-def pago_real(neto_api, taxes=570.39, amount=63027.0, fees=17804.05):
+# ── 3. tres montos: liberado / pendiente / devuelto ──
+def pago_real(neto_api, taxes=570.39, amount=63027.0, fees=17804.05, **kw):
     return {"status": "approved", "money_release_status": "released", "money_release_date": "2026-12-04T10:00:00.000-04:00", "transaction_amount": amount, "taxes_amount": taxes,
             "transaction_details": {"net_received_amount": neto_api}, "fee_details": [{"type": "marketplace_fee", "amount": fees}],
-            "taxes": [{"type": "IIBB Tucumán", "value": 189.08}, {"type": "IIBB SIRTAC", "value": 3.15 * 0 + 3.15}, {"type": "imp_cred_deb", "value": 378.16}]}
+            "taxes": [{"type": "IIBB Tucumán", "value": 189.08}, {"type": "IIBB SIRTAC", "value": 3.15}, {"type": "imp_cred_deb", "value": 378.16}], **kw}
 
 
-def test_neto_calculado_resta_las_retenciones_si_la_api_no_las_descuenta():
-    p = M.clasificar_pago(pago_real(45222.95))                    # amount − cargos = 45.222,95: la API NO descontó las retenciones
-    assert p["neto_api"] == 45222.95 and p["neto"] == 44652.56 and "NO descuenta" in p["criterio_neto"]
-    q = M.clasificar_pago(pago_real(44652.56))                    # la API ya las descontó
-    assert q["neto"] == 44652.56 and "ya descuenta" in q["criterio_neto"]
-    assert M.clasificar_pago(pago(neto=900.0))["neto"] == 900.0   # sin retenciones: el neto de la API
+def test_el_neto_es_net_received_amount_tal_cual_y_va_a_liberado_o_pendiente():
+    p = M.clasificar_pago(pago_real(41530.68))
+    assert p["neto_api"] == 41530.68 and p["liberado"] == 41530.68 and p["pendiente"] == 0.0 and p["devuelto"] == 0.0 and "neto" not in p
+    q = M.clasificar_pago(pago_real(41530.68, money_release_status="pending"))
+    assert q["liberado"] == 0.0 and q["pendiente"] == 41530.68
+    assert M.clasificar_pago(pago(status="rejected", release=""))["liberado"] == 0.0
 
 
-def test_explica_que_componente_falta_para_llegar_al_total_recibido():
-    p = {**M.clasificar_pago(pago_real(45222.95)), "id": "1"}
-    e = M.explicar_diferencia(44652.56, [p])
-    assert not e["coincide_la_api"] and e["coincide_el_calculado"] and e["diferencia_api_menos_esperado"] == 570.39
-    assert "taxes_amount (pago 1)" in e["explica_la_diferencia"] and "NO coincide" in e["conclusion"]
-    ok = M.explicar_diferencia(44652.56, [{**M.clasificar_pago(pago_real(44652.56)), "id": "1"}])
-    assert ok["coincide_la_api"] and "coincide" in ok["conclusion"]
-    sin = M.explicar_diferencia(40000.0, [p])
-    assert "ningún componente" in sin["conclusion"]
+def test_reembolso_total_parcial_mediacion_y_contracargo():
+    tot = M.clasificar_pago(pago(neto=48314.67, status="refunded", transaction_amount=67854.0, transaction_amount_refunded=67854.0))
+    assert tot["liberado"] == 0.0 and tot["pendiente"] == 0.0 and tot["devuelto"] == 67854.0 and tot["tipo"] == "devuelto"
+    sin_dato = M.clasificar_pago(pago(neto=500.0, status="refunded", transaction_amount=800.0))      # refunded sin datos de reembolso: total
+    assert sin_dato["liberado"] == 0.0 and sin_dato["devuelto"] == 800.0
+    par = M.clasificar_pago(pago(neto=900.0, transaction_amount=1000.0, transaction_amount_refunded=250.0))
+    assert par["liberado"] == 675.0 and par["devuelto"] == 250.0
+    par_pend = M.clasificar_pago(pago(neto=900.0, release="pending", transaction_amount=1000.0, transaction_amount_refunded=250.0))
+    assert par_pend["liberado"] == 0.0 and par_pend["pendiente"] == 675.0
+    med = M.clasificar_pago(pago(neto=900.0, status="in_mediation", transaction_amount=1000.0))      # ya liberado pero en reclamo: PENDIENTE
+    assert med["liberado"] == 0.0 and med["pendiente"] == 900.0 and med["devuelto"] == 0.0 and med["tipo"] == "devuelto"
+    cc = M.clasificar_pago(pago(neto=900.0, status="charged_back", transaction_amount=1000.0))
+    assert cc["liberado"] == 0.0 and cc["pendiente"] == 0.0 and cc["devuelto"] == 1000.0 and cc["contracargo"]
+    c = M.consolidar([M.clasificar_pago(pago(neto=900.0)), par])
+    assert c["liberado"] == 1575.0 and c["devuelto"] == 250.0 and c["estado"] == M.DEVUELTO
 
 
-def test_probar_pack_arma_la_cadena_y_compara_con_el_total_recibido():
-    def ml(url, cu):
-        if cu != "MT":
-            raise RuntimeError("403")
-        if "/packs/2000016193696135" in url:
-            return {"orders": [{"id": 111}, {"id": 222}]}
-        return {"payments": [{"id": 900 if url.endswith("/111") else 901}]}
-    mp = cliente(mp_de({("900", "MT"): (200, pago_real(22300.0, taxes=300.0, amount=30000.0, fees=7700.0)), ("901", "MT"): (200, pago_real(22922.95, taxes=270.39, amount=33027.0, fees=10104.05))}))
-    r = M.probar_pack("2000016193696135", ml, mp, esperado=44652.56)
-    assert r["cuenta"] == "MT" and r["ordenes"] == ["111", "222"] and len(r["pagos"]) == 2
-    assert r["comparacion"]["suma_net_received_amount_api"] == 45222.95 and r["comparacion"]["coincide_el_calculado"]
-    assert r["pagos"][0]["desglose"]["fee_details"][0]["monto"] == 7700.0
+def test_el_pago_de_envio_se_detecta_y_se_excluye_del_neto():
+    envio = pago(neto=1502.97, description="Envío Mercado Libre", transaction_amount=1507.57)
+    assert M.es_pago_de_envio(envio)[0] and not M.es_pago_de_envio(pago())[0]
+    assert M.es_pago_de_envio(pago(), tag_ecom="shipping_payment")[0]
+    sin_orden = pago(collector_id=999, order={})                                   # señal media: cobrador ajeno y sin orden
+    assert M.es_pago_de_envio(sin_orden, "MT")[0] and not M.es_pago_de_envio(pago(collector_id=34801784, order={}), "MT")[0]
+    a, b = {**M.clasificar_pago(pago(neto=41530.68), "MT"), "id": "1"}, {**M.clasificar_pago(pago(neto=3121.88), "MT"), "id": "2"}
+    e = {**M.clasificar_pago(envio, "MT"), "id": "3"}
+    c = M.consolidar([a, b, e])
+    assert c["liberado"] == 44652.56 and c["ids_venta"] == ["1", "2"] and c["envio"][0]["id"] == "3" and c["estado"] == M.ACREDITADO
+    assert M._valores(c, ["1", "2", "3"], HOY)[M.C_ID] == "1, 2"                   # el Id Pago MP no lleva el de envío
+    solo = M.consolidar([e])                                                       # si TODOS parecen envío no se excluye nada
+    assert solo["liberado"] == 1502.97 and solo["envio"] == []
 
 
-def test_la_pantalla_trae_auditoria_orden_pack_y_las_dos_columnas_de_neto():
+def test_procesar_cuenta_los_envios_excluidos_y_no_los_escribe():
+    h = FakeHoja([fila("1", usuario="ARG")])
+    get = mp_de({("5", "MT"): (200, pago(neto=1000.0)), ("6", "MT"): (200, pago(neto=15.0, description="Costo de envío"))})
+    r = M.procesar(M.leer_filas(h), FakeEcom({"1": ["5", "6"]}), cliente(get), HOY)
+    v = r["updates"][0][1]
+    assert v[M.C_ID] == "5" and v[M.C_LIB] == 1000.0 and [e["id"] for e in r["envios_excluidos"]] == ["6"]
+    assert r["detalle"][0]["pagos_de_envio_excluidos"][0]["id"] == "6"
+
+
+def test_prueba_informa_los_envios_excluidos_y_no_escribe():
+    h = FakeHoja([fila("1", usuario="ARG")])
+    get = mp_de({("5", "MT"): (200, pago(neto=1000.0)), ("6", "MT"): (200, pago(neto=15.0, description="Costo de envío"))})
+    r = M.correr(h, FakeEcom({"1": ["5", "6"]}), cliente(get), escribir=False, prueba=True, ahora=HOY)
+    assert r["pagos_de_envio_excluidos"]["cantidad"] == 1 and h.ws.escrituras == [] and h.ws.encabezados_escritos == []
+
+
+def test_probar_pago_muestra_la_identidad_sin_datos_del_pagador():
+    j = pago(neto=1502.97, description="Envío", operation_type="regular_payment", payer={"email": "a@b.c"}, collector_id=1, fee_details=[{"type": "mercadopago_fee", "amount": 4.6}])
+    r = M.probar_pago(cliente(mp_de({("191016710950", "MT"): (200, j)})), "191016710950", "MT")
+    assert r["resultado"] == "ok" and r["operation_type"] == "regular_payment" and r["detectado_como_envio"] and "a@b.c" not in str(r)
+    assert M.probar_pago(cliente(mp_de({})), "1", "MT")["resultado"] == "no_encontrado"
+
+
+def test_censo_cuenta_pagos_por_orden_y_campos_que_no_existen():
+    class E:
+        def graphql(self, q, v=None):
+            if "paymentTypeTag" in q and "ownerId paymentTypeTag" in q and "transactionAmount" not in q and "status" not in q:
+                raise RuntimeError("Cannot query field paymentTypeTag")
+            ordenes = [{"id": "1", "customOrderId": "10", "payments": [{"ownerId": "1"}]}, {"id": "2", "customOrderId": "11", "payments": [{"ownerId": "2"}, {"ownerId": "3"}, {"ownerId": "4"}]}]
+            return {"orders": {"find": {"pageInfo": {"pageCount": 1}, "data": ordenes if v["tab"] == "closed" else []}}}
+    r = M.censo_pagos(E(), 30, HOY)
+    assert r["ordenes"] == 2 and r["ordenes_por_cantidad_de_pagos"] == {"1": 1, "3 o más": 1} and r["ordenes_con_3_o_mas_pagos"] == 1
+    assert "paymentTypeTag" in r["campos_de_ecom_que_fallaron"] and "paymentTypeTag" not in r["campos_de_ecom_disponibles"]
+
+
+def test_el_rechequeo_no_pisa_ninguna_de_las_7_columnas():
+    from rentabilidad import rechequeo_ecom as R
+    assert tuple(M.COLUMNAS_MP) == R.COLUMNAS_MP and len(M.COLUMNAS_MP) == 7
+    assert M.COLUMNAS_MP[3:6] == ["Neto liberado", "Neto pendiente", "Monto devuelto"]
+
+
+def test_auditoria_clasifica_los_numeros_de_orden_repetidos():
+    cab = CAB + ["EstadoVenta", "EstadoPago", "Sku's Vendidos", "Precio Final"]
+    def f(o, sku="A", precio="100", ev="ok", ep="pagado", fecha="10/12/2026", canal="Mercadolibre"):
+        return [o, canal, "GROUP", fecha, "1", ev, ep, sku, precio]
+    h = FakeHoja([f("1"), f("1"), f("2", sku="A"), f("2", sku="B"), f("3", precio="100"), f("3", precio="120", ev="cancelada"), f("4"), f("4", fecha="11/12/2026"), f("5")], cab)
+    r = M.auditar(h)["repetidas"]
+    c = r["categorias"]
+    assert (r["grupos"], r["filas_extra"]) == (4, 4)
+    assert c[M.CAT_IDENTICA]["grupos"] == 1 and c[M.CAT_LINEAS]["grupos"] == 1 and c[M.CAT_REESCRITA]["grupos"] == 1 and c[M.CAT_CONFLICTO]["grupos"] == 1
+    assert c[M.CAT_IDENTICA]["ejemplos"] == [{"orden": "1", "filas": [2, 3]}] and "PROPUESTA" in r["propuesta"]
+
+
+def test_la_pantalla_trae_auditoria_orden_pack_y_los_tres_montos():
     import os
     from scripts.paridad_margenes import extraer_funcion
     src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "index.html"), encoding="utf-8").read()
     for f, ruta in (("mpaAuditar", "/mp-acreditacion/auditoria"), ("mpaOrden", "/mp-acreditacion/orden"), ("mpaPack", "/mp-acreditacion/pack")):
         assert ruta in extraer_funcion(src, f)
-    assert "Neto MP (API)" in extraer_funcion(src, "mpaFilasHtml") and "Neto acreditado (calculado)" in extraer_funcion(src, "mpaFilasHtml")
+    for t in ("Neto liberado", "Neto pendiente", "Monto devuelto"):
+        assert t in extraer_funcion(src, "mpaFilasHtml")
+    assert "/mp-acreditacion/pago" in extraer_funcion(src, "mpaPago") and "/mp-acreditacion/censo" in extraer_funcion(src, "mpaCenso") and "mpaRepetidasHtml" in extraer_funcion(src, "mpaAuditar")
     assert "casos_especiales" in extraer_funcion(src, "mpaHtml")
