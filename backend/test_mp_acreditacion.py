@@ -177,10 +177,10 @@ def test_prueba_da_20_filas_y_no_escribe_nada():
 def test_escritura_agrega_encabezados_al_final_y_escribe_solo_las_columnas_nuevas():
     h = FakeHoja([fila("1"), fila("2", canal="Fravega")])
     r = M.correr(h, FakeEcom({"1": ["5"]}), cliente(mp_de({("5", "IT"): (200, pago())})), escribir=True, prueba=False, ahora=HOY)
-    assert h.encabezados == CAB + M.COLUMNAS_MP and h.ws.encabezados_escritos[0][0] == "F1:L1"
+    assert h.encabezados == CAB + M.COLUMNAS_MP and h.ws.encabezados_escritos[0][0] == "F1:M1"
     rangos = {d["range"]: d["values"][0] for d in h.ws.escrituras}
-    assert set(rangos) == {"F2:L2", "F3:L3"}                                              # solo F:L (las nuevas); A:E no se toca
-    assert rangos["F2:L2"][:2] == ["5", M.ACREDITADO] and rangos["F3:L3"][1] == M.NO_APLICA and r["escrito"] == 2
+    assert set(rangos) == {"F2:M2", "F3:M3"}                                              # solo F:M (las nuevas); A:E no se toca
+    assert rangos["F2:M2"][:2] == ["5", M.ACREDITADO] and rangos["F3:M3"][1] == M.NO_APLICA and r["escrito"] == 2
 
 
 def test_las_escrituras_van_en_lotes_de_200():
@@ -383,9 +383,9 @@ def test_censo_cuenta_pagos_por_orden_y_campos_que_no_existen():
     assert "paymentTypeTag" in r["campos_de_ecom_que_fallaron"] and "paymentTypeTag" not in r["campos_de_ecom_disponibles"]
 
 
-def test_el_rechequeo_no_pisa_ninguna_de_las_7_columnas():
+def test_el_rechequeo_no_pisa_ninguna_de_las_8_columnas():
     from rentabilidad import rechequeo_ecom as R
-    assert tuple(M.COLUMNAS_MP) == R.COLUMNAS_MP and len(M.COLUMNAS_MP) == 7
+    assert tuple(M.COLUMNAS_MP) == R.COLUMNAS_MP and len(M.COLUMNAS_MP) == 8 and M.COLUMNAS_MP[-1] == "Fila duplicada de"
     assert M.COLUMNAS_MP[3:6] == ["Neto liberado", "Neto pendiente", "Monto devuelto"]
 
 
@@ -398,7 +398,7 @@ def test_auditoria_clasifica_los_numeros_de_orden_repetidos():
     c = r["categorias"]
     assert (r["grupos"], r["filas_extra"]) == (4, 4)
     assert c[M.CAT_IDENTICA]["grupos"] == 1 and c[M.CAT_LINEAS]["grupos"] == 1 and c[M.CAT_REESCRITA]["grupos"] == 1 and c[M.CAT_CONFLICTO]["grupos"] == 1
-    assert c[M.CAT_IDENTICA]["ejemplos"] == [{"orden": "1", "filas": [2, 3]}] and "PROPUESTA" in r["propuesta"]
+    assert c[M.CAT_IDENTICA]["ejemplos"] == [{"orden": "1", "filas": [2, 3]}] and "REGLA" in r["propuesta"]
 
 
 def test_la_pantalla_trae_auditoria_orden_pack_y_los_tres_montos():
@@ -474,3 +474,61 @@ def test_sin_shippingcost_en_ecom_no_rompe_y_lo_informa():
             return super().graphql(q, v)
     r = M.procesar(M.leer_filas(FakeHoja([fila("1")])), E({"1": ["5"]}), cliente(mp_de({("5", "IT"): (200, pago())})), HOY)
     assert len(r["updates"]) == 1 and "shippingCost" in r["costo_envio_info"] and r["costo_envio_ordenes"] == 0
+
+
+# ── pago de envío real (description = marketplace_shipment) ──
+def test_los_dos_pagos_de_envio_reales_dan_es_envio():
+    p1 = real(1502.97, 1507.57, description="marketplace_shipment", operation_type="regular_payment", order={"id": 40000000001, "type": "mercadolibre"}, collector_id=34801784)
+    p2 = real(17419.17, 17490.0, description="marketplace_shipment", operation_type="regular_payment", order={"id": 40000000002, "type": "mercadolibre"}, collector_id=34801784)
+    for j in (p1, p2):
+        assert M.es_pago_de_envio(j, "MT")[0] and M.clasificar_pago(j, "MT")["es_envio"]
+    assert not M.es_pago_de_envio(real(900.0, 1000.0, description="Varios", order={"id": 1, "type": "mercadolibre"}, collector_id=34801784), "MT")[0]
+
+
+def test_1452546_y_1460431_con_el_pago_de_envio_real():
+    envio = lambda n, b: real(n, b, description="marketplace_shipment", order={"id": 7, "type": "mercadolibre"})  # noqa: E731
+    v, r = correr_orden("1452546", {"1": real(41530.68, 60000.0), "2": real(3121.88, 4500.0), "191016710950": envio(1502.97, 1507.57)})
+    assert v[M.C_LIB] == 44652.56 and v[M.C_ID] == "1, 2" and [e["id"] for e in r["envios_excluidos"]] == ["191016710950"]
+    v, _ = correr_orden("1460431", {"193461692497": envio(17419.17, 17490.0), "11": real(2822.51, 5039.0, release="pending")})
+    assert v[M.C_ESTADO] == M.NO_ACRED and v[M.C_PEND] == 2822.51 and v[M.C_LIB] == 0.0
+
+
+# ── duplicados idénticos ──
+def test_duplicadas_identicas_llevan_la_fila_principal_y_los_montos_solo_en_la_principal():
+    cab = CAB + ["EstadoVenta", "EstadoPago", "Sku's Vendidos", "Precio Final"]
+    f = lambda o, sku="A", precio="100", fecha="10/12/2026": [o, "Mercadolibre", "ARG", fecha, "1", "ok", "pagado", sku, precio]  # noqa: E731
+    h = FakeHoja([f("1"), f("1"), f("1"), f("2"), f("2", sku="B"), f("3"), f("3", fecha="11/12/2026")], cab)
+    filas = M.leer_filas(h)
+    assert M.duplicadas_identicas(filas) == {3: 2, 4: 2}                       # solo el grupo «1» es idéntico (las demás son líneas de carrito / conflicto)
+    r = M.procesar(filas, FakeEcom({"1": ["5"], "2": ["6"], "3": ["7"]}), cliente(mp_de({("5", "MT"): (200, pago(neto=500.0)), ("6", "MT"): (200, pago()), ("7", "MT"): (200, pago())})), HOY)
+    u = dict(M.aplicar_duplicadas(r["updates"], M.duplicadas_identicas(filas)))
+    assert u[2][M.C_LIB] == 500.0 and M.C_DUP not in u[2]
+    for fila in (3, 4):
+        assert u[fila][M.C_ESTADO] == M.ACREDITADO and u[fila][M.C_ID] == "5" and u[fila][M.C_LIB] == "" and u[fila][M.C_PEND] == "" and u[fila][M.C_DEV] == "" and u[fila][M.C_DUP] == 2
+    assert u[5][M.C_LIB] != ""                                                  # las líneas de carrito no se tocan
+
+
+def test_correr_escribe_la_columna_duplicada_de_sin_borrar_filas():
+    cab = CAB + ["EstadoVenta", "EstadoPago", "Sku's Vendidos", "Precio Final"]
+    f = lambda o: [o, "Mercadolibre", "ARG", "10/12/2026", "1", "ok", "pagado", "A", "100"]  # noqa: E731
+    h = FakeHoja([f("1"), f("1")], cab)
+    r = M.correr(h, FakeEcom({"1": ["5"]}), cliente(mp_de({("5", "MT"): (200, pago())})), escribir=True, prueba=False, ahora=HOY)
+    assert r["duplicadas_identicas"]["filas"] == 1 and len(h.ws.tabla) == 3 and h.encabezados[-1] == "Fila duplicada de"
+    rangos = {d["range"]: d["values"][0] for d in h.ws.escrituras}
+    assert rangos["J3:Q3"][-1] == 2 and rangos["J3:Q3"][3:6] == ["", "", ""] and rangos["J2:Q2"][-1] == "" and rangos["J2:Q2"][3] != ""
+
+
+def test_conflictos_muestran_las_columnas_que_difieren():
+    cab = CAB + ["EstadoVenta", "EstadoPago", "Sku's Vendidos", "Precio Final"]
+    f = lambda o, canal="Mercadolibre", u="ARG", fecha="10/12/2026", sku="A": [o, canal, u, fecha, "1", "ok", "pagado", sku, "100"]  # noqa: E731
+    r = M.auditar(FakeHoja([f("1"), f("1", canal="Web", u="GROUP"), f("2"), f("2", fecha="11/12/2026", sku="B")], cab))["repetidas"]
+    cs = {c["orden"]: c for c in r["conflictos"]}
+    assert set(cs["1"]["difieren"]) == {"canal", "usuario"} and set(cs["2"]["difieren"]) == {"fecha", "sku"} and cs["1"]["filas"] == [2, 3]
+
+
+def test_la_prueba_estima_los_envios_para_toda_la_hoja():
+    h = FakeHoja([fila("1", usuario="ARG"), fila("2", usuario="ARG")])
+    envio = pago(neto=15.0, description="marketplace_shipment")
+    r = M.correr(h, FakeEcom({"1": ["5", "6"], "2": ["7"]}), cliente(mp_de({("5", "MT"): (200, pago()), ("6", "MT"): (200, envio), ("7", "MT"): (200, pago())})), escribir=False, prueba=True, ahora=HOY)
+    e = r["pagos_de_envio_excluidos"]
+    assert e["cantidad"] == 1 and e["estimacion_hoja"]["estimado_filas_de_ml_con_pago_de_envio"] == 1 and h.ws.escrituras == [] and h.ws.encabezados_escritos == []
