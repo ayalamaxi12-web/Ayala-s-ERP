@@ -871,3 +871,59 @@ class LmDecisionHist(Base):
     antes: Mapped[str] = mapped_column(Text, default="")
     despues: Mapped[str] = mapped_column(Text, default="")
     nota: Mapped[str] = mapped_column(String(300), default="")
+
+
+class MlEnvioItem(Base):
+    """Envío real de la ÚLTIMA venta pagada (ventana móvil de 60 días) de cada publicación, guardado en la base: sobrevive a deploys y reinicios. Lo llena la tarea diaria
+    `ml_envios` (solo lectura sobre ML). `estado`: `pendiente` (hay shipping_id, falta pedir el envío) · `ok` (costo guardado) · `sin_shipping` (la orden no trae shipping_id: carrito o pack)
+    · `falla` (la consulta a ML falló: `error_codigo` guarda el código; se reintenta en la corrida siguiente). Las publicaciones SIN venta pagada en la ventana no tienen fila."""
+
+    __tablename__ = "ml_envio_item"
+
+    item_id: Mapped[str] = mapped_column(String(24), primary_key=True)
+    cuenta: Mapped[str] = mapped_column(String(8), index=True)
+    shipping_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    orden_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    pack_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    fecha_venta: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)   # UTC naive
+    estado: Mapped[str] = mapped_column(String(16), default="pendiente", index=True)
+    cost_type: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    costo_envio: Mapped[Decimal | None] = mapped_column(Numeric(14, 2), nullable=True)
+    error_codigo: Mapped[str] = mapped_column(String(16), default="")                           # 403 · 429 · 503 · timeout…
+    error_detalle: Mapped[str] = mapped_column(String(200), default="")
+    intentos: Mapped[int] = mapped_column(Integer, default=0)
+    consultado_en: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class MlEnvioCuenta(Base):
+    """Hasta dónde se barrieron las órdenes de cada cuenta (`desde_ok`: fin del último tramo de 7 días completo). La corrida siguiente sigue de ahí (con 2 días de solape)."""
+
+    __tablename__ = "ml_envio_cuenta"
+
+    cuenta: Mapped[str] = mapped_column(String(8), primary_key=True)
+    desde_ok: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    ultimo_error: Mapped[str] = mapped_column(String(200), default="")
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class MlEnvioCorrida(Base):
+    """Una corrida de la tarea de envíos reales (automática o manual). `dueno`/`heartbeat`: igual que Reestructura ML, una sola a la vez y retomable si el servicio se reinicia."""
+
+    __tablename__ = "ml_envio_corrida"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    estado: Mapped[str] = mapped_column(String(16), default="en_curso", index=True)   # en_curso | completa | parcial | error | interrumpida
+    origen: Mapped[str] = mapped_column(String(16), default="automatica")             # automatica | manual
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    terminado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    heartbeat: Mapped[int] = mapped_column(BigInteger, default=0)
+    dueno: Mapped[str] = mapped_column(String(64), default="")
+    etapa: Mapped[str] = mapped_column(String(24), default="")
+    detalle: Mapped[str] = mapped_column(String(200), default="")
+    paginas_ordenes: Mapped[int] = mapped_column(Integer, default=0)
+    envios_consultados: Mapped[int] = mapped_column(Integer, default=0)
+    publicaciones_nuevas: Mapped[int] = mapped_column(Integer, default=0)
+    descartadas: Mapped[int] = mapped_column(Integer, default=0)
+    fallos: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")

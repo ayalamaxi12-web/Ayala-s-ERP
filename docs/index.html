@@ -2354,11 +2354,11 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
       </table>
     </div>
   </div></details>
-  <details class="ofm-sec"><summary>Costos de envío reales</summary><div class="ofm-sec-c">
-    <div style="font-size:10px;color:var(--text3);font-family:'DM Mono',monospace;margin-bottom:6px">Barre las ventas pagadas recientes de las dos cuentas y "congela" el costo real de envío de la última venta de cada MLA -- corré esto cada tanto (no hace falta más seguido). El panel de "Oferta Tradicional" de cada publicación lo muestra apenas lo corriste al menos una vez.</div>
+  <details class="ofm-sec"><summary onclick="envSeccionRefrescar()">Costos de envío reales</summary><div class="ofm-sec-c">
+    <div id="ofm-envios-estado" style="font-size:11px;margin-bottom:6px"></div>
+    <div style="font-size:10px;color:var(--text3);font-family:'DM Mono',monospace;margin-bottom:6px">Esto corre solo todos los días de madrugada (solo lectura): trae las órdenes nuevas de las dos cuentas, guarda en la base el costo real de envío de la última venta de cada MLA y descarta lo que salió de los 60 días. El botón sirve solo para forzarlo (ya no hace falta apretarlo).</div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px;font-family:'DM Mono',monospace;font-size:10px;color:var(--text2)">
-      <span style="display:flex;gap:4px;align-items:center">Días hacia atrás <input type="text" id="ofm-costos-envio-dias" value="60" style="width:34px;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:2px 4px;color:var(--text);font-family:'DM Mono',monospace;font-size:10px;text-align:center"></span>
-      <button class="btn" onclick="ofmCostosEnvioRun()" id="btn-ofm-costos-envio">Actualizar costos de envío reales</button>
+            <button class="btn" onclick="ofmCostosEnvioRun()" id="btn-ofm-costos-envio">Forzar actualización ahora</button>
       <span id="ofm-costos-envio-status" style="color:var(--text3)"></span>
     </div>
     <div id="ofm-costos-envio-log" style="display:none;max-height:90px;overflow-y:auto;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:9px;color:var(--text3);font-family:'DM Mono',monospace"></div>
@@ -3445,20 +3445,35 @@ async function cpSubir(inp){
   }catch(e){st.textContent='❌ '+e.message;toast(e.message,'error');}
   finally{qs('btn-cp-subir').disabled=false;}
 }
-// Envío real de los últimos 60 días de ventas: sin ese barrido el margen de las publicaciones ≥ umbral no descuenta el envío.
+// Envíos reales (tarea diaria en el servidor, guardados en la base): estado, aviso rojo si falló o tiene más de 48 h, y por qué motivo cada publicación no tiene envío real.
+let ENV_ESTADO=null;
+async function envEstadoCargar(){const u=getBackendUrl();if(!u)return ENV_ESTADO=null;try{const r=await fetch(u+'/ml-envios/estado');ENV_ESTADO=r.ok?await r.json():null;}catch(e){ENV_ESTADO=null;}return ENV_ESTADO;}
+function envMotivosTxt(m){if(!m)return'';const f=m.fallo||{},nf=Object.values(f).reduce((a,b)=>a+b,0),p=[];if(m.sin_venta_60d)p.push(`${m.sin_venta_60d} sin venta pagada en 60 días`);if(m.sin_shipping)p.push(`${m.sin_shipping} sin shipping_id (carrito o pack)`);if(nf)p.push(`${nf} falló la consulta (${Object.keys(f).map(k=>'código '+k+': '+f[k]).join(', ')}) y se reintenta en la próxima corrida`);if(m.pendiente)p.push(`${m.pendiente} pendientes de consultar`);return p.join(' · ');}
+function envBannerHtml(st){
+  if(!st)return'';const m=acEsc(st.mensaje||'');
+  if(st.nivel==='error')return`<div role="alert" style="margin-bottom:6px;padding:8px 12px;border:1px solid var(--red);border-radius:var(--r-recuadro);color:var(--red);font-weight:600">⛔ ${m}</div>`;
+  if(st.nivel==='nunca')return`<div style="margin-bottom:6px;color:var(--atencion)">⚠ ${m} Corre sola de madrugada (${acEsc((st.auto||{}).hora||'03:00')}); también podés lanzarla a mano.</div>`;
+  const sd=st.sin_dato||{},cod=Object.keys(sd.codigos||{}).map(k=>'código '+k+': '+sd.codigos[k]).join(', ');
+  return`<div style="margin-bottom:6px">${st.nivel==='ok'?'✅':'⚠'} ${m}`+(st.nivel==='aviso'?`<br><span style="color:var(--text2)">${sd.falla?sd.falla+' con la consulta fallida ('+acEsc(cod)+'), se reintenta en la próxima corrida. ':''}${sd.pendiente?sd.pendiente+' pendientes de consultar.':''}</span>`:'')+`</div>`;
+}
 function cpEnvioPanel(e){
   const p=qs('cp-envio-panel');if(!p)return;
-  if(!e||!e.requeridos||(e.barrido_hecho&&!e.sin_venta)){p.style.display=e&&e.requeridos?'':'none';p.innerHTML=e&&e.requeridos?`✅ Envío real de los últimos 60 días descontado en ${e.resueltos} de ${e.requeridos} publicaciones.`:'';return;}
-  p.style.display='';
-  p.innerHTML=(e.barrido_hecho?`⚠ ${e.sin_venta} de ${e.requeridos} publicaciones de $33.000 o más no vendieron en los últimos 60 días: su margen NO descuenta el envío.`:`⚠ ${e.requeridos} publicaciones pagan envío y todavía no se trajeron los envíos reales: el margen NO lo descuenta.`)
-    +` <button class="btn btn-sm" id="btn-cp-envios" onclick="cpTraerEnvios()">Traer envíos de 60 días</button> <span id="cp-envios-st"></span><br><span style="color:var(--text2)">Es el mismo botón de Precios y ofertas ML → «Actualizar costos de envío reales». Al terminar se vuelve a analizar el Excel (se pierden los cambios sin exportar).</span>`;
+  envEstadoCargar().then(st=>{
+    const motivos=e&&e.motivos?envMotivosTxt(e.motivos):'',falta=e&&e.requeridos&&e.sin_venta;
+    if(!st&&(!e||!e.requeridos)){p.style.display='none';p.innerHTML='';return;}
+    const alDia=st&&(st.nivel==='ok'||st.nivel==='aviso');
+    p.style.display='';
+    p.innerHTML=envBannerHtml(st)
+      +(e&&e.requeridos?`<span style="color:var(--text2)">${e.resueltos} de ${e.requeridos} publicaciones de $33.000 o más con el envío real de su última venta`+(falta?`; el resto usa el envío estimado${motivos?' ('+acEsc(motivos)+')':''}`:'')+'.</span>':'')
+      +(!alDia?` <button class="btn btn-sm" id="btn-cp-envios" onclick="cpTraerEnvios()">Traer envíos de 60 días</button> <span id="cp-envios-st"></span>`:'');
+  });
 }
 async function cpTraerEnvios(){
   const url=getBackendUrl();if(!url){alert('Configurá la URL del backend primero');return;}
   const b=qs('btn-cp-envios'),st=qs('cp-envios-st');b.disabled=true;st.textContent=' Barriendo ventas de ambas cuentas...';
   try{
     const{job_id}=await cpPost('/ml-ofertas/costos-envio/run?dias=60',{method:'POST'});
-    for(let i=0;i<120;i++){
+    for(let i=0;i<400;i++){
       await new Promise(r=>setTimeout(r,3000));
       const j=await cpPost('/ml-ofertas/costos-envio/status/'+job_id,{method:'GET'});
       if(j.status==='error')throw new Error((j.log||[]).slice(-1)[0]||'falló el barrido');
@@ -6610,7 +6625,8 @@ async function ofmEnviosRefCargar(){
 function ofmEnvioRefNota(){
   const el=qs('ofm-envio-ref');if(!el||!ofmResult)return;const umb=S.shippingThreshold||33000;
   const filas=ofmResult.filas.filter(f=>Number(f.precio_oferta||f.precio_normal||0)>=umb),conRef=filas.filter(f=>f.item_id in OFM_ENVIO_REF).length;
-  el.innerHTML=`Para comparar con el PM de Ecom (que viene sin envío) se suma el envío a las ofertas de ${fmt$(umb)} o más: <b>${conRef}</b> con el real de su última venta y <b>${filas.length-conRef}</b> con el estimado de ${fmt$(S.shippingCost||8500)}`+(OFM_ENVIO_ESTADO&&!OFM_ENVIO_ESTADO.barrido_hecho?' (todavía no corriste «Actualizar costos de envío reales» al final de la página: hasta entonces todas usan el estimado)':'')+'.';
+  envEstadoCargar().then(st=>{const b=qs('ofm-envio-ref');if(b&&st)b.insertAdjacentHTML('afterbegin',envBannerHtml(st));});
+  el.innerHTML=`Para comparar con el PM de Ecom (que viene sin envío) se suma el envío a las ofertas de ${fmt$(umb)} o más: <b>${conRef}</b> con el real de su última venta y <b>${filas.length-conRef}</b> con el estimado de ${fmt$(S.shippingCost||8500)}`+(OFM_ENVIO_ESTADO&&!OFM_ENVIO_ESTADO.barrido_hecho?' (todavía no se trajeron los envíos reales: hasta entonces todas usan el estimado)':'')+'.'+(OFM_ENVIO_ESTADO&&OFM_ENVIO_ESTADO.motivos&&filas.length>conRef?' Sin envío real: '+envMotivosTxt(OFM_ENVIO_ESTADO.motivos)+'.':'');
 }
 function ofmPrecioEsperadoPM(f){
   const pm=S.pmData[normSku(f.sku||'')];
@@ -6942,7 +6958,7 @@ function ofmRenderGestionarPanel(itemId,promociones){
     :ofgNota('aviso',`Sin dato del PM para el SKU «${acEsc(f.sku||'sin SKU')}»: conectá su Sheet en Configuración o cargalo a mano.`));
   if(f.cuotas_ofrecidas)notas.push(cuotasRecargoPct!=null?ofgNota('aviso',`En <b>${f.cuotas_ofrecidas} cuotas sin interés</b>: ML cobra ${cuotasRecargoPct} %, ya sumado al precio.`)
     :ofgNota('aviso',`En ${f.cuotas_ofrecidas} cuotas sin interés, pero no tengo el % que cobra ML para esa cantidad: revisalo a mano.`));
-  if(costoEnvio===null)notas.push(ofgNota('aviso','Sin dato de envío real para esta publicación: corré «Actualizar costos de envío reales» (al final de la página).'));
+  if(costoEnvio===null)notas.push(ofgNota('aviso','Sin dato de envío real para esta publicación: la tarea diaria de envíos reales no tiene una venta con envío de los últimos 60 días (estado al final de la página).'));
   else if(costoEnvio){
     const fv=costoEnvio.fecha_venta||'',fecha=fv.length>=10?`${fv.slice(8,10)}/${fv.slice(5,7)}`:'?';
     notas.push(costoEnvio.cost_type==='free'?ofgNota('ok',`Envío real de la última venta (${fecha}): <b>${ofgPesos(costoEnvio.costo_envio_real)}</b>, ya sumado al precio.`)
@@ -7378,18 +7394,18 @@ async function ofmAlertasRun(cuenta){
 // del backend -- acá solo dispara el job y muestra el progreso, el
 // costo en sí se resuelve por ítem puntual cuando se abre su panel
 // (ver ofmRenderGestionarPanel).
+async function envSeccionRefrescar(){await envEstadoCargar();const b=qs('ofm-envios-estado');if(b)b.innerHTML=envBannerHtml(ENV_ESTADO);}
 async function ofmCostosEnvioRun(){
   const url=getBackendUrl();if(!url){alert('Configurá la URL del backend primero');return;}
   const btn=qs('btn-ofm-costos-envio'),status=qs('ofm-costos-envio-status'),logEl=qs('ofm-costos-envio-log');
-  const dias=qs('ofm-costos-envio-dias').value||60;
-  btn.disabled=true;btn.textContent='● corriendo...';status.textContent='Iniciando...';logEl.style.display='block';logEl.innerHTML='';
+    btn.disabled=true;btn.textContent='● corriendo...';status.textContent='Iniciando...';logEl.style.display='block';logEl.innerHTML='';
   try{
-    const res=await fetch(`${url}/ml-ofertas/costos-envio/run?dias=${dias}`,{method:'POST'});
+    const res=await fetch(`${url}/ml-ofertas/costos-envio/run`,{method:'POST'});
     const{job_id}=await res.json();
     status.textContent='Job: '+job_id;
-    pollFullJob(`${url}/ml-ofertas/costos-envio/status/${job_id}`,logEl,status,btn,'Actualizar costos de envío reales',
-      r=>{status.innerHTML=`<span style="color:var(--green)">✅ ${r?.publicaciones_actualizadas||0} publicaciones actualizadas</span>`;});
-  }catch(e){status.textContent='❌ '+e.message;btn.disabled=false;btn.textContent='Actualizar costos de envío reales';}
+    pollFullJob(`${url}/ml-ofertas/costos-envio/status/${job_id}`,logEl,status,btn,'Forzar actualización ahora',
+      r=>{status.innerHTML=r&&r.motivo?`<span style="color:var(--atencion)">⚠ ${acEsc(r.motivo)}</span>`:`<span style="color:var(--green)">✅ Corrida ${acEsc((r&&r.estado)||'lista')}: ${r?.publicaciones_actualizadas||0} publicaciones nuevas</span>`;envSeccionRefrescar();});
+  }catch(e){status.textContent='❌ '+e.message;btn.disabled=false;btn.textContent='Forzar actualización ahora';}
 }
 let ofmAlertasCandidatos={IT:[],MT:[]};
 function ofmAlertasOnResult(result,cuenta){

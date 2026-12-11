@@ -112,6 +112,13 @@ def _rentabilidad_startup():
 
 
 @app.on_event("startup")
+def _envios_reales_startup():
+    """Envíos reales de ML: tarea diaria incremental de la madrugada (ver `ml_envios`). Se apaga con ENVIOS_AUTO=0. Solo lectura."""
+    import ml_envios
+    ml_envios.iniciar_programador()
+
+
+@app.on_event("startup")
 def _reestructura_ml_startup():
     """Reestructura ML: si el servicio se reinició con una extracción en curso, un vigilante la retoma (lo ya bajado está en la base). Se apaga con RML_AUTO=0."""
     from reestructura_ml import servicio as _rml
@@ -641,29 +648,37 @@ def _campanas_objetivo(margen_objetivo: str | None):
     except Exception:
         raise HTTPException(status_code=422, detail=f"margen_objetivo no numérico: {margen_objetivo!r}")
 
+def _motivos_sin_envio(ids: list[str]) -> dict:
+    """Por qué las publicaciones sin envío real no lo tienen: sin venta pagada en 60 días · sin shipping_id (carrito o pack) · falló la consulta (con el código) · pendiente. Todo de la base."""
+    import ml_envios
+    m = ml_envios.clasificar(ids)
+    return {"sin_venta_60d": m["sin_venta"], "sin_shipping": m["sin_shipping"], "fallo": m["fallo"], "pendiente": m["pendiente"]}
+
 def _campanas_envios_reales(filas: list[dict], umbral) -> tuple[dict, dict]:
-    """Envío real (últimos 60 días de ventas) de las publicaciones que lo pagan el vendedor (precio ≥ umbral).
-    Usa el `shipping_id` que congela el barrido «Actualizar costos de envío reales»; sin barrido no hay dato."""
+    """Envío real de la última venta (ventana de 60 días) de las publicaciones que lo pagan el vendedor (precio ≥ umbral). Sale de la base, donde lo deja la tarea diaria
+    «Envíos reales» (`ml_envios`); no pide nada a ML salvo las filas con el envío pendiente. `estado.motivos` separa por qué no hay dato."""
     from concurrent.futures import ThreadPoolExecutor
+    import ml_envios
     from ml_full import MLFullClient
     pedidos = [(f["ITEM_ID"], f.get("cuenta")) for f in filas
                if f.get("ORIGINAL_PRICE") is not None and Decimal(str(f["ORIGINAL_PRICE"])) >= umbral]
-    est = {"requeridos": len(pedidos), "resueltos": 0, "sin_venta": 0, "barrido_hecho": bool(ml_ofertas._ultima_venta_cache)}
+    est = {"requeridos": len(pedidos), "resueltos": 0, "sin_venta": 0, "barrido_hecho": bool(ml_ofertas._ultima_venta_cache) or ml_envios.hay_datos()}
     if not pedidos or not est["barrido_hecho"]:
         return {}, est
     ml = MLFullClient()
     def una(p):
         item, cuenta = p
         try:
-            e = ml_ofertas._ultima_venta_cache.get(item)
-            r = ml_ofertas.costo_envio_real_item(ml, item, cuenta or (e or {}).get("cuenta")) if e else None
+            e = ml_ofertas._ultima_venta_cache.get(item) or ml_envios.buscar(item)       # sin venta pagada en 60 días: no hay nada que consultar
+            r = ml_ofertas.costo_envio_real_item(ml, item, cuenta or (e or {}).get("cuenta") or "IT") if e else None
             return item, (Decimal(str(r["costo_envio_real"])) if r else None)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 -- la consulta en vivo falló: queda sin dato (el motivo sale de la base)
             return item, None
     with ThreadPoolExecutor(max_workers=8) as ex:
         res = dict(ex.map(una, pedidos))
     envios = {k: v for k, v in res.items() if v is not None}
     est["resueltos"], est["sin_venta"] = len(envios), len(pedidos) - len(envios)
+    est["motivos"] = _motivos_sin_envio([k for k, v in res.items() if v is None])
     return envios, est
 
 def _campanas_analizar_sync(contenido: bytes, tc: str | None, margen_objetivo: str | None, plan_objetivo: str = "contado",
@@ -3116,9 +3131,14 @@ async def ml_ofertas_costos_envio_run(background_tasks: BackgroundTasks, dias: i
     (ambas cuentas) -- pedido de Maxx 2026-09-01: correrlo cada tanto,
     no en vivo por ítem. El costo real de envío en sí se resuelve recién
     por ítem puntual (`resolver_item_para_gestion`), no acá."""
-    job_id = f"mlofertascostosenvio_{int(time.time())}"
-    background_tasks.add_task(ml_ofertas.iniciar_job_costos_envio, job_id, None, dias)
-    return {"job_id": job_id, "status": "started"}
+    import ml_envios
+    return ml_envios.lanzar_manual(lambda jid, reg: ml_ofertas._jobs.__setitem__(jid, reg))   # misma tarea que la diaria (incremental, guardada en la base); `dias` ya no hace falta: la ventana es de 60
+
+@app.get("/ml-envios/estado")
+async def ml_envios_estado():
+    """Estado de la tarea diaria de envíos reales (solo lectura, no pide nada a ML): última actualización, publicaciones con envío real / sin dato por motivo, aviso rojo si falló o tiene más de 48 h."""
+    import ml_envios
+    return await run_in_threadpool(ml_envios.estado)
 
 @app.get("/ml-ofertas/costos-envio/status/{job_id}")
 async def ml_ofertas_costos_envio_status(job_id: str):
@@ -3184,22 +3204,23 @@ def _costo_envio_item_sync(item_id: str, cuenta: str) -> dict:
     return {"costo_envio_real": ml_ofertas.costo_envio_real_item(ml, item_id, cuenta)}
 
 def _costos_envio_lote_sync(items: list[dict]) -> dict:
-    """Envío real de la ÚLTIMA VENTA de cada publicación pedida (solo lectura), para sumarlo al precio del PM en las ofertas de $33.000 o más. Usa el `shipping_id` que congela el barrido
-    «Actualizar costos de envío reales»: sin barrido no hay referencia. Mismo criterio que Campañas ML (`_campanas_envios_reales`)."""
+    """Envío real de la ÚLTIMA VENTA de cada publicación pedida (solo lectura), para sumarlo al precio del PM en las ofertas de $33.000 o más. Sale de la base (tarea diaria «Envíos reales»,
+    `ml_envios`). Mismo criterio que Campañas ML (`_campanas_envios_reales`). `estado.motivos` separa por qué no hay dato."""
     from concurrent.futures import ThreadPoolExecutor
+    import ml_envios
     pedidos = [(str(i.get("item_id") or ""), i.get("cuenta")) for i in items if i.get("item_id")]
-    est = {"requeridos": len(pedidos), "resueltos": 0, "sin_venta": 0, "barrido_hecho": bool(ml_ofertas._ultima_venta_cache)}
+    est = {"requeridos": len(pedidos), "resueltos": 0, "sin_venta": 0, "barrido_hecho": bool(ml_ofertas._ultima_venta_cache) or ml_envios.hay_datos()}
     if not pedidos or not est["barrido_hecho"]:
         return {"costos": {}, "estado": est}
     ml = ml_ofertas.MLOfertasClient()
 
     def una(p):
         item, cuenta = p
-        e = ml_ofertas._ultima_venta_cache.get(item)
+        e = ml_ofertas._ultima_venta_cache.get(item) or ml_envios.buscar(item)
         if not e:
             return item, None
         try:
-            r = ml_ofertas.costo_envio_real_item(ml, item, cuenta or e.get("cuenta"), ml_ofertas._costo_por_envio)
+            r = ml_ofertas.costo_envio_real_item(ml, item, cuenta or e.get("cuenta") or "IT", ml_ofertas._costo_por_envio)
         except Exception:  # noqa: BLE001  (una que falla no tira el resto: queda sin referencia)
             return item, None
         return item, ({"cost_type": r["cost_type"], "costo_envio_real": r["costo_envio_real"], "fecha_venta": r.get("fecha_venta")} if r else None)
@@ -3207,6 +3228,7 @@ def _costos_envio_lote_sync(items: list[dict]) -> dict:
         res = dict(ex.map(una, pedidos))
     costos = {k: v for k, v in res.items() if v is not None}
     est["resueltos"], est["sin_venta"] = len(costos), len(pedidos) - len(costos)
+    est["motivos"] = _motivos_sin_envio([k for k, v in res.items() if v is None])
     return {"costos": costos, "estado": est}
 
 @app.post("/ml-ofertas/costos-envio/lote")

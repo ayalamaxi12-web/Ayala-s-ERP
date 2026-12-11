@@ -268,7 +268,7 @@ def test_migracion_crea_las_tablas_y_el_modelo_coincide(tmp_path, monkeypatch):
     cfg = Config(str(main.__file__).replace("main.py", "rentabilidad/alembic.ini"))
     cfg.set_main_option("script_location", str(main.__file__).replace("main.py", "rentabilidad/migrations"))
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert heads == ["q1f2a3b4c5d6"]
+    assert heads == ["r2g3h4i5j6k7"]
     url = f"sqlite:///{tmp_path / 'm.db'}"
     monkeypatch.setattr("rentabilidad.config.DATABASE_URL", url, raising=False)
     monkeypatch.setenv("RENT_DATABASE_URL", url)
