@@ -398,7 +398,7 @@ def test_auditoria_clasifica_los_numeros_de_orden_repetidos():
     c = r["categorias"]
     assert (r["grupos"], r["filas_extra"]) == (4, 4)
     assert c[M.CAT_IDENTICA]["grupos"] == 1 and c[M.CAT_LINEAS]["grupos"] == 1 and c[M.CAT_REESCRITA]["grupos"] == 1 and c[M.CAT_CONFLICTO]["grupos"] == 1
-    assert c[M.CAT_IDENTICA]["ejemplos"] == [{"orden": "1", "filas": [2, 3]}] and "PROPUESTA" in r["propuesta"]
+    assert c[M.CAT_IDENTICA]["ejemplos"] == [{"orden": "1", "filas": [2, 3]}] and "REGLA" in r["propuesta"]
 
 
 def test_la_pantalla_trae_auditoria_orden_pack_y_los_tres_montos():
