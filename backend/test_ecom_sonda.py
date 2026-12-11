@@ -31,7 +31,8 @@ ESQUEMA = {
     "OrderOwner": {"name": "OrderOwner", "kind": "UNION", "fields": None, "possibleTypes": [{"name": "MlOrder"}, {"name": "ChChannelOrder"}]},
     "MlOrder": {"name": "MlOrder", "kind": "OBJECT", "possibleTypes": None, "fields": [{"name": "mlOrderId", "args": [], "type": _t("String")}, {"name": "packId", "args": [], "type": _t("String")}]},
     "ChChannelOrder": {"name": "ChChannelOrder", "kind": "OBJECT", "possibleTypes": None, "fields": [{"name": "ownerId", "args": [], "type": _t("String")}, {"name": "chAccountId", "args": [], "type": _t("String")}]},
-    "Payment": {"name": "Payment", "kind": "OBJECT", "possibleTypes": None, "fields": [{"name": "details", "args": [], "type": _t("Json")}, {"name": "transactionAmount", "args": [], "type": _t("Float")}]},
+    "Payment": {"name": "Payment", "kind": "OBJECT", "possibleTypes": None, "fields": [{"name": "details", "args": [], "type": _t("Json")}, {"name": "transactionAmount", "args": [], "type": _t("Float")},
+                                                                                                    {"name": "ownerId", "args": [], "type": _t("String")}, {"name": "operationNumber", "args": [], "type": _t("String")}, {"name": "status", "args": [], "type": _t("String")}]},
     "Shipping": {"name": "Shipping", "kind": "OBJECT", "possibleTypes": None, "fields": [{"name": "cost", "args": [], "type": _t("Float")}]},
 }
 
@@ -46,7 +47,8 @@ class FakeEcom:
             return {"__type": ESQUEMA[v["n"]]}
         orden = {"id": "71", "customOrderId": "1309999", "owner": "MlShipping", "buyerEmail": "x@y.z",
                  "ownerData": {"__typename": "MlOrder", "mlOrderId": "2000012345678901", "packId": None},
-                 "payments": [{"details": '{"id": 1234567890, "order": {"id": 2000012345678901}}', "transactionAmount": 100.0}],
+                 "payments": [{"details": '{"id": 1234567890, "order": {"id": 2000012345678901}, "payer": {"email": "a@b.c"}, "money_release_date": "2026-12-20T10:00:00.000-04:00", "status": "approved"}',
+                               "transactionAmount": 100.0, "ownerId": "193565583327", "operationNumber": "1234567890", "status": "approved"}],
                  "shipping": {"cost": 5.0}}
         pagina = v["page"]
         return {"orders": {"find": {"pageInfo": {"count": 1}, "data": [orden] if pagina == 1 and v["tab"] == "closed" else []}}}
@@ -145,10 +147,8 @@ def test_campo_que_falla_se_aisla_y_los_demas_se_informan_con_su_valor():
         if "__type(" in q:
             return c.graphql(q, v), []
         d = c.graphql(q, v)
-        if "ownerDisplayId" in q:
-            d["orders"]["find"]["data"][0]["ownerDisplayId"] = None
-            return d, [{"message": "Internal server error", "path": ["orders", "find", "data", 0, "ownerDisplayId"]}]
-        d["orders"]["find"]["data"][0]["ownerDisplayId"] = "2000020146194220"
+        if "chAccountId" in q:
+            return d, [{"message": "Internal server error", "path": ["orders", "find", "data", 0, "ownerData", "chAccountId"]}]
         return d, []
     import ecom_sonda
     orig = ecom_sonda._gql_parcial
@@ -157,15 +157,15 @@ def test_campo_que_falla_se_aisla_y_los_demas_se_informan_con_su_valor():
         r = S.sondear(Parcial(), "1309999", date(2026, 12, 10), _ml)
     finally:
         ecom_sonda._gql_parcial = orig
-    assert r["campos"]["Order.ownerDisplayId"]["estado"] == "error" and "Internal" in r["campos"]["Order.ownerDisplayId"]["error"]
+    assert r["campos"]["ownerData[ChChannelOrder].chAccountId"]["estado"] == "error" and "Internal" in r["campos"]["ownerData[ChChannelOrder].chAccountId"]["error"]
     assert r["campos"]["Order.owner"] == {"estado": "ok", "valor": "MlShipping"}
-    assert r["campos"]["ownerData[ChChannelOrder].chAccountId"]["estado"] == "ok"
-    assert r["alternativas"] and "exportacion_en_ecom" in r
+    assert r["campos"]["ownerData[MlOrder].mlOrderId"] == {"estado": "ok", "valor": "2000012345678901"}
+    assert "Order.ownerDisplayId" not in r["campos"] and "exportacion_en_ecom" in r
 
 
 def test_otras_fechas_dice_por_orden_si_el_campo_falla():
     r = S.probar_otras_fechas(FakeEcom(), [date(2026, 12, 9)], S.introspeccionar(FakeEcom()))
-    assert r and r[0]["orden"] == "1309999" and "Order.ownerDisplayId" in r[0]["campos"]
+    assert r and r[0]["orden"] == "1309999" and "ownerData[ChChannelOrder].chAccountId" in r[0]["campos"]
 
 
 def test_mp_devuelve_solo_codigo_y_nombres_de_campos():
@@ -174,3 +174,59 @@ def test_mp_devuelve_solo_codigo_y_nombres_de_campos():
         return (200, ["id", "order", "status"], {"status": "approved", "money_release_date": "2026-12-20T10:00:00.000-04:00"}) if cuenta == "MT" else (404, ["error", "message"])
     r = S.probar_mp([("193565583327", "payments[0].ownerId"), ("193565583327", "otra"), ("abc", "x")], mp)
     assert len(r) == 1 and r[0]["cuentas"]["MT"]["claves"]["status"] == "approved" and r[0]["cuentas"]["MT"]["campos"] == ["id", "order", "status"] and r[0]["cuentas"]["IT"]["codigo"] == 404
+
+
+def _ml_cadena(url, cuenta):
+    if cuenta != "MT":
+        raise RuntimeError("403")
+    if "/packs/2000016591547521" in url:
+        return {"status": "closed", "orders": [{"id": 2000020146194220}], "shipment": {"id": 48802180897}}
+    if "/shipments/48802180897" in url:
+        return {"status": "delivered", "order_id": 2000020146194220}
+    if "/orders/2000020146194220" in url:
+        return {"status": "paid", "pack_id": 2000016591547521, "shipping": {"id": 48802180897}, "payments": [{"id": 193565583327, "status": "approved", "transaction_amount": 735532}]}
+    raise RuntimeError("404")
+
+
+def _mp_cadena(url, cuenta):
+    return (200, ["id", "status"], {"status": "approved", "money_release_status": "released"}) if cuenta == "MT" else (401, ["message"])
+
+
+def test_recorrido_pack_envio_orden_pago_con_ambas_cuentas():
+    r = S.recorrer_ml({"pack": ["2000016591547521"], "envio": ["48802180897"], "orden": []}, _ml_cadena, _mp_cadena)
+    et = [(p["etapa"], p["cuenta"], p["estado"]) for p in r["pasos"]]
+    assert ("pack", "MT", "ok") in et and ("pack", "IT", "error") in et and ("envío", "MT", "ok") in et and ("orden", "MT", "ok") in et
+    assert r["ordenes"] == ["2000020146194220"] and r["pagos"] == ["193565583327"]
+    mp = {p["cuenta"]: p for p in r["pasos"] if p["etapa"] == "pago MP"}
+    assert mp["MT"]["codigo"] == 200 and mp["MT"]["detalle"]["claves"]["money_release_status"] == "released" and mp["IT"]["codigo"] == 401
+    assert r["completo"] is True and S.aviso_credencial_mp(r["pasos"]) is None
+
+
+def test_si_mp_responde_401_dice_que_credencial_falta():
+    r = S.recorrer_ml({"pack": [], "envio": [], "orden": ["2000020146194220"]}, _ml_cadena, lambda u, c: (401, ["message"]))
+    a = S.aviso_credencial_mp(r["pasos"])
+    assert a and "MP_ACCESS_TOKEN_IT" in a and "MP_ACCESS_TOKEN_MT" in a
+
+
+def test_lo_crudo_de_payment_details_no_sale_y_se_ven_claves_y_liberacion():
+    import json
+    r = S.sondear(FakeEcom(), "1309999", date(2026, 12, 10), _ml, None, None, _mp_cadena)
+    assert "a@b.c" not in json.dumps(r, default=str)
+    d = r["pagos_ecom"][0]
+    assert d["operationNumber"] == "1234567890" and d["details"]["money_release_date"].startswith("2026-12-20") and "payer" in d["details"]["claves"]
+    ok = lambda v: {"estado": "ok", "valor": v}  # noqa: E731
+    assert S.ids_de_ml({"ownerData[MlShipping].packId": ok("2000016591547521"), "ownerData[MlShipping].id": ok(48802180897), "ownerData[MlShipping].mlOrderId": ok("2000020146194220"),
+                        "ownerData[MlOrder].packId": ok(None)}) == {"pack": ["2000016591547521"], "envio": ["48802180897"], "orden": ["2000020146194220"]}
+    assert r["mp"][0]["origen"] == "payments.ownerId[0]"                 # el ownerId se prueba primero, no después de los números de details
+
+
+def test_bloque_cuenta_si_orders_find_trae_ownerdata_en_bloque():
+    b = S.verificar_bloque(FakeEcom(), date(2026, 12, 10))
+    assert b[0]["tab"] == "closed" and b[0]["con_ownerData_de_ML"] == 1 and b[0]["filas_con_error"] == 0
+
+
+def test_comparar_liberacion_ecom_contra_mp():
+    def mp(url, cuenta):
+        return (200, [], {"money_release_date": "2026-12-20T10:00:00.000-04:00", "status": "approved"}) if cuenta == "MT" else (404, [])
+    r = S.comparar_liberacion(FakeEcom(), mp, S.introspeccionar(FakeEcom()), date(2026, 12, 11))
+    assert r and r[0]["coinciden"]["money_release_date"] is True and r[0]["coinciden"]["status"] is True and r[0]["coinciden"]["money_release_status"] is None
