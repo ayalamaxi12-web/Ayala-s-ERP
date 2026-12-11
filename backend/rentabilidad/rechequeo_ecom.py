@@ -29,7 +29,7 @@ from .regimen import periodo_de_rango
 
 HISTORIAL_AUTOMATIZACIONES_ID = os.getenv("RENT_HISTORIAL_SHEET_ID", "1Ps4vx3dhsNZTMYCYXxXnTyLo0XOw65SpAn7QerCltx4")      # «Historial Automatizaciones»
 COL_CLAVE = "Numero Orden"
-COLUMNAS_MP = ("Id Pago MP", "Estado de acreditacion", "Fecha de acreditacion", "Neto liberado", "Neto pendiente", "Monto devuelto", "Ultima verificacion")      # las escribe `mp_acreditacion`; el rechequeo no las toca
+COLUMNAS_MP = ("Id Pago MP", "Estado de acreditacion", "Fecha de acreditacion", "Neto liberado", "Neto pendiente", "Monto devuelto", "Ultima verificacion", "Fila duplicada de")      # las escribe `mp_acreditacion`; el rechequeo no las toca
 MUESTRA = 60          # órdenes que se listan en pantalla (el resto solo se cuenta)
 
 

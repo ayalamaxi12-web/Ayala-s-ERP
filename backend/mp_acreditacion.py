@@ -33,9 +33,9 @@ COL_CLAVE = "Numero Orden"
 COL_CANAL = "Canal De Venta"
 COL_USUARIO = "Usuario Integracion"
 COL_FECHA_VENTA = "FechaCreacionVenta"
-C_ID, C_ESTADO, C_FECHA, C_LIB, C_PEND, C_DEV, C_VERIF = ("Id Pago MP", "Estado de acreditacion", "Fecha de acreditacion", "Neto liberado", "Neto pendiente", "Monto devuelto",
-                                                           "Ultima verificacion")
-COLUMNAS_MP = [C_ID, C_ESTADO, C_FECHA, C_LIB, C_PEND, C_DEV, C_VERIF]
+C_ID, C_ESTADO, C_FECHA, C_LIB, C_PEND, C_DEV, C_VERIF, C_DUP = ("Id Pago MP", "Estado de acreditacion", "Fecha de acreditacion", "Neto liberado", "Neto pendiente", "Monto devuelto",
+                                                                 "Ultima verificacion", "Fila duplicada de")
+COLUMNAS_MP = [C_ID, C_ESTADO, C_FECHA, C_LIB, C_PEND, C_DEV, C_VERIF, C_DUP]
 ACREDITADO, NO_ACRED, PARCIAL, DEVUELTO, NO_APLICA = "Acreditado", "No acreditado", "Parcial", "Devuelto o retenido por reclamo", "No aplica"
 FINALES_DEF = (ACREDITADO, DEVUELTO)
 
@@ -141,7 +141,7 @@ def desglose_pago(j: dict) -> dict:
             "charges_details": charges}
 
 
-_RE_ENVIO = re.compile(r"env[ií]o|shipping|flete|\bship", re.I)
+_RE_ENVIO = re.compile(r"env[ií]o|shipping|shipment|flete|\bship", re.I)
 
 
 def _texto_envio(j: dict) -> str:
@@ -154,6 +154,8 @@ def _texto_envio(j: dict) -> str:
 def es_pago_de_envio(j: dict, cuenta: str | None = None, tag_ecom: str | None = None, costo_envio: float | None = None) -> tuple[bool, str | None]:
     """¿Es el pago del COSTO DE ENVÍO y no el de la venta? (bool, señal). Señal fuerte: texto de MP o etiqueta de Ecom que dice envío/shipping/flete.
     Señal media: el cobrador no es la cuenta vendedora Y el pago no tiene orden de ML asociada. Una sola señal media no alcanza si no hay `cuenta` conocida."""
+    if str(j.get("description") or "").strip().lower() == "marketplace_shipment":
+        return True, "description = marketplace_shipment (pago del envío en MP)"
     bruto = _num(j.get("transaction_amount"))
     if costo_envio and bruto is not None and abs(bruto - costo_envio) <= 0.05:
         return True, f"el monto bruto del pago ({bruto}) es el costo de envío de la orden en Ecom ({costo_envio})"
@@ -266,7 +268,7 @@ def leer_filas(hoja) -> list[dict]:
             continue
         out.append({"fila": i + 1, "orden": orden, "canal": g(COL_CANAL, i), "usuario": g(COL_USUARIO, i), "fecha_venta": parse_fecha(g(COL_FECHA_VENTA, i)),
                     "ids": [x.strip() for x in g(C_ID, i).split(",") if x.strip()], "estado": g(C_ESTADO, i), "fecha_acred": parse_fecha(g(C_FECHA, i)), "verif": g(C_VERIF, i),
-                    "estado_venta": g("EstadoVenta", i), "estado_pago": g("EstadoPago", i)})
+                    "estado_venta": g("EstadoVenta", i), "estado_pago": g("EstadoPago", i), "sku": g("Sku's Vendidos", i), "precio": g("Precio Final", i)})
     return out
 
 
@@ -331,7 +333,7 @@ CAT_LINEAS = "Mismo pedido, SKU distinto (líneas de carrito)"
 CAT_REESCRITA = "Mismo SKU, otro precio o estado (fila reescrita o actualizada)"
 CAT_CONFLICTO = "Distinto canal, cuenta o fecha (conflicto: revisar)"
 PROPUESTA_REPETIDAS = (
-    "PROPUESTA (no aplicada): las columnas de ESTADO (Id Pago MP, Estado, Fecha, Última verificación) se escriben en todas las filas del mismo Numero Orden, pero los TRES MONTOS (liberado, pendiente, devuelto) "
+    "REGLA para las «idénticas» (ya implementada en la corrida, escritura apagada): las columnas de ESTADO (Id Pago MP, Estado, Fecha, Última verificación) se escriben en todas las filas del mismo Numero Orden, pero los TRES MONTOS (liberado, pendiente, devuelto) "
     "solo en la fila principal de cada grupo (la primera), para que una suma por columna no cuente dos veces el mismo pago. Las «idénticas» son duplicados de carga: conviene limpiarlas a mano o en n8n "
     "(que no agregue una fila si el Numero Orden ya existe). Las «líneas de carrito» tienen un solo pago por orden de Ecom: el monto va una vez. Los «conflictos» se revisan a mano antes de escribir.")
 
@@ -339,6 +341,7 @@ PROPUESTA_REPETIDAS = (
 def clasificar_repetidas(grupos: dict) -> dict:
     """Grupos de filas con el mismo Numero Orden → categoría por grupo, con cantidades y 3 ejemplos {orden, filas}. Solo lectura; no cambia qué se escribe."""
     cats = {c: {"grupos": 0, "filas_extra": 0, "ejemplos": []} for c in (CAT_IDENTICA, CAT_LINEAS, CAT_REESCRITA, CAT_CONFLICTO)}
+    conflictos: list = []
     for orden, filas in grupos.items():
         firma = lambda campos: {tuple(f[c] for c in campos) for f in filas}  # noqa: E731
         if len(firma(("canal", "usuario", "fecha"))) > 1:
@@ -350,11 +353,39 @@ def clasificar_repetidas(grupos: dict) -> dict:
         else:
             cat = CAT_REESCRITA
         c = cats[cat]
+        if cat == CAT_CONFLICTO:
+            dif = {k: [f[k] for f in filas] for k in ("canal", "usuario", "fecha", "sku", "precio", "estado_venta", "estado_pago") if len({f[k] for f in filas}) > 1}
+            conflictos.append({"orden": orden, "filas": [f["fila"] for f in filas], "difieren": dif})
         c["grupos"] += 1
         c["filas_extra"] += len(filas) - 1
         if len(c["ejemplos"]) < 3:
             c["ejemplos"].append({"orden": orden, "filas": [f["fila"] for f in filas][:6]})
-    return {"grupos": len(grupos), "filas_extra": sum(len(v) - 1 for v in grupos.values()), "categorias": cats, "propuesta": PROPUESTA_REPETIDAS}
+    return {"grupos": len(grupos), "filas_extra": sum(len(v) - 1 for v in grupos.values()), "categorias": cats, "conflictos": conflictos[:100], "propuesta": PROPUESTA_REPETIDAS}
+
+
+def duplicadas_identicas(filas: list[dict]) -> dict[int, int]:
+    """{n.º de fila: n.º de la fila PRINCIPAL} para las filas «idénticas» (mismo Numero Orden y mismos canal, cuenta, fecha, SKU, precio y estados). La principal es la primera; ella no figura en el dict."""
+    grupos: dict[str, list[dict]] = {}
+    for f in filas:
+        grupos.setdefault(f["orden"], []).append(f)
+    out: dict[int, int] = {}
+    campos = ("canal", "usuario", "fecha_venta", "sku", "precio", "estado_venta", "estado_pago")
+    for fs in grupos.values():
+        if len(fs) > 1 and len({tuple(f.get(c) for c in campos) for f in fs}) == 1:
+            fs = sorted(fs, key=lambda f: f["fila"])
+            for f in fs[1:]:
+                out[f["fila"]] = fs[0]["fila"]
+    return out
+
+
+def aplicar_duplicadas(updates: list[tuple[int, dict]], dup: dict[int, int]) -> list[tuple[int, dict]]:
+    """Fila duplicada: Estado, Id y fecha igual que el grupo, los TRES montos vacíos y «Fila duplicada de» = fila principal. Nada se borra."""
+    out = []
+    for fila, v in updates:
+        if fila in dup:
+            v = {**v, C_LIB: "", C_PEND: "", C_DEV: "", C_DUP: dup[fila]}
+        out.append((fila, v))
+    return out
 
 
 def asegurar_columnas(hoja) -> list[str]:
@@ -836,7 +867,9 @@ def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahor
             calls += max(len(f["ids"]), 1)
     progreso(f"{len(elegidas)} filas a consultar ({res['modo']})")
     r = procesar(elegidas, cliente_ecom, mp, ahora, progreso, con_montos=prueba)
-    updates = list(r["updates"])
+    dup = duplicadas_identicas(filas)
+    updates = aplicar_duplicadas(list(r["updates"]), dup)
+    res["duplicadas_identicas"] = {"filas": len(dup), "en_esta_corrida": sum(1 for f, _ in r["updates"] if f in dup)}
     if not prueba:
         for f in plan["no_aplica"]:
             updates.append((f["fila"], {C_ESTADO: NO_APLICA, C_VERIF: ahora.astimezone(_AR).strftime("%Y-%m-%d %H:%M")}))
@@ -844,6 +877,11 @@ def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahor
                sin_pago_en_ecom=len(r["sin_pago_en_ecom"]), pendientes_por_tope=r["pendientes_por_tope"], corte_429=r["corte_429"], ecom_fallos=r["ecom_fallos"])
     res["pagos_de_envio_excluidos"] = {"cantidad": len(r["envios_excluidos"]), "ordenes_afectadas": len({e["orden"] for e in r["envios_excluidos"]}), "ejemplos": r["envios_excluidos"][:10]}
     res["costo_de_envio_ecom"] = {"ordenes_con_costo": r["costo_envio_ordenes"], "campos_no_disponibles": r["costo_envio_info"]}
+    pm = len([d for d in r["detalle"] if d.get("pagos")]) or 0
+    res["pagos_de_envio_excluidos"]["estimacion_hoja"] = (
+        {"filas_con_envio_en_la_muestra": len({e["orden"] for e in r["envios_excluidos"]}), "filas_resueltas_en_la_muestra": pm,
+         "estimado_filas_de_ml_con_pago_de_envio": round(len({e["orden"] for e in r["envios_excluidos"]}) / pm * len(ml)) if pm else None,
+         "aviso": "Extrapolación de la muestra (no es un conteo): la muestra no es aleatoria, es 3/4 de la cuenta MT."} if pm else {"aviso": "sin filas resueltas: no hay estimación"})
     res["por_estado"] = {}
     for _, v in r["updates"]:
         res["por_estado"][v[C_ESTADO]] = res["por_estado"].get(v[C_ESTADO], 0) + 1
