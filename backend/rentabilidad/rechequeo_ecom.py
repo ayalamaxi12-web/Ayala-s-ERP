@@ -29,6 +29,7 @@ from .regimen import periodo_de_rango
 
 HISTORIAL_AUTOMATIZACIONES_ID = os.getenv("RENT_HISTORIAL_SHEET_ID", "1Ps4vx3dhsNZTMYCYXxXnTyLo0XOw65SpAn7QerCltx4")      # «Historial Automatizaciones»
 COL_CLAVE = "Numero Orden"
+COLUMNAS_MP = ("Id Pago MP", "Estado de acreditacion", "Fecha de acreditacion", "Neto acreditado", "Ultima verificacion")      # las escribe `mp_acreditacion`; el rechequeo no las toca
 MUESTRA = 60          # órdenes que se listan en pantalla (el resto solo se cuenta)
 
 
@@ -72,7 +73,8 @@ class HojaSheet:
         from gspread.utils import rowcol_to_a1
         if not items:
             return 0
-        ultima = len(self.encabezados)
+        # Las columnas de acreditación de Mercado Pago (las escribe `mp_acreditacion`) NO se pisan: el rango llega hasta la última columna que no es de ellas.
+        ultima = max((i + 1 for i, t in enumerate(self.encabezados) if t not in COLUMNAS_MP), default=len(self.encabezados))
         datos = [{"range": f"{rowcol_to_a1(r, 1)}:{rowcol_to_a1(r, ultima)}", "values": [[f.get(t, "") if f.get(t) is not None else "" for t in self.encabezados]]} for r, f in items]
         for i in range(0, len(datos), 200):
             self.ws.batch_update(datos[i:i + 200], value_input_option="USER_ENTERED")

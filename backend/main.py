@@ -56,6 +56,8 @@ import ml_sin_permiso
 app.include_router(ml_sin_permiso.router)
 import ecom_sonda
 app.include_router(ecom_sonda.router)
+import mp_acreditacion
+app.include_router(mp_acreditacion.router)
 from reestructura_ml.api import router as reestructura_ml_router  # noqa: E402
 app.include_router(reestructura_ml_router)
 from limpieza_ml.api import router as limpieza_ml_router  # noqa: E402
@@ -118,6 +120,13 @@ def _envios_reales_startup():
     """Envíos reales de ML: tarea diaria incremental de la madrugada (ver `ml_envios`). Se apaga con ENVIOS_AUTO=0. Solo lectura."""
     import ml_envios
     ml_envios.iniciar_programador()
+
+
+@app.on_event("startup")
+def _mp_acreditacion_startup():
+    """Acreditación de Mercado Pago: corrida diaria de la madrugada SOLO con MP_ACRED_AUTO=1 y MP_ACRED_ESCRITURA=1 (ver `mp_acreditacion`). Apagada por defecto."""
+    import mp_acreditacion
+    mp_acreditacion.iniciar_programador()
 
 
 @app.on_event("startup")
