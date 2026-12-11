@@ -411,3 +411,66 @@ def test_la_pantalla_trae_auditoria_orden_pack_y_los_tres_montos():
         assert t in extraer_funcion(src, "mpaFilasHtml")
     assert "/mp-acreditacion/pago" in extraer_funcion(src, "mpaPago") and "/mp-acreditacion/censo" in extraer_funcion(src, "mpaCenso") and "mpaRepetidasHtml" in extraer_funcion(src, "mpaAuditar")
     assert "casos_especiales" in extraer_funcion(src, "mpaHtml")
+
+
+# ── casos validados contra MP (cuenta MT) ──
+class EcomConEnvio(FakeEcom):
+    def __init__(self, ordenes, costos):
+        super().__init__(ordenes)
+        self.costos = costos
+
+    def graphql(self, q, v=None):
+        r = super().graphql(q, v)
+        if "shippingCost" in q:
+            for o in r["orders"]["find"]["data"]:
+                o["shippingCost"] = self.costos.get(o["customOrderId"])
+        return r
+
+
+def real(neto, bruto, release="released", status="approved", **kw):
+    return {"status": status, "status_detail": "accredited", "money_release_status": release, "money_release_date": "2026-12-11T10:00:00.000-04:00", "transaction_amount": bruto,
+            "transaction_details": {"net_received_amount": neto}, **kw}
+
+
+def correr_orden(orden, pagos_mp, costo=None):
+    h = FakeHoja([fila(orden, usuario="ARG")])
+    ecom = EcomConEnvio({orden: list(pagos_mp)}, {orden: costo} if costo else {})
+    r = M.procesar(M.leer_filas(h), ecom, cliente(mp_de({(pid, "MT"): (200, j) for pid, j in pagos_mp.items()})), HOY)
+    return r["updates"][0][1], r
+
+
+def test_orden_1452546_44652_56_sin_el_pago_de_envio_detectado_por_monto():
+    v, r = correr_orden("1452546", {"1": real(41530.68, 60000.0), "2": real(3121.88, 4500.0), "191016710950": real(1502.97, 1507.57)}, costo=1507.57)   # sin texto de envío: solo el monto
+    assert v[M.C_ID] == "1, 2" and v[M.C_LIB] == 44652.56 and v[M.C_ESTADO] == M.ACREDITADO
+    assert "costo de envío" in r["envios_excluidos"][0]["senal"] and r["costo_envio_ordenes"] == 1
+
+
+def test_orden_1460431_es_no_acreditado_y_no_parcial_con_neto_pendiente_2822_51():
+    v, _ = correr_orden("1460431", {"10": real(17419.17, 17490.0), "11": real(2822.51, 5039.0, release="pending", money_release_date=None)}, costo=17490.0)
+    assert v[M.C_ESTADO] == M.NO_ACRED and v[M.C_PEND] == 2822.51 and v[M.C_LIB] == 0.0 and v[M.C_ID] == "11"
+    sin_costo, _ = correr_orden("1460431", {"10": real(17419.17, 17490.0), "11": real(2822.51, 5039.0, release="pending")})       # sin el costo de Ecom no se puede saber: queda Parcial
+    assert sin_costo[M.C_ESTADO] == M.PARCIAL
+
+
+def test_orden_1460230_reembolso_total_liberado_0_y_1459740_mediacion_pendiente():
+    v, _ = correr_orden("1460230", {"20": real(48314.67, 67854.0, status="refunded", transaction_amount_refunded=67854.0)})
+    assert v[M.C_LIB] == 0.0 and v[M.C_PEND] == 0.0 and v[M.C_DEV] == 67854.0 and v[M.C_ESTADO] == M.DEVUELTO
+    v, _ = correr_orden("1459740", {"30": real(44016.87, 60000.0, status="in_mediation")})
+    assert v[M.C_PEND] == 44016.87 and v[M.C_LIB] == 0.0 and v[M.C_DEV] == 0.0
+
+
+def test_reembolso_parcial_se_marca_proporcion_no_validada_y_se_busca_como_caso():
+    p = M.clasificar_pago(real(900.0, 1000.0, transaction_amount_refunded=250.0))
+    assert p["reembolso_parcial_no_validado"] and not M.clasificar_pago(real(900.0, 1000.0, status="refunded", transaction_amount_refunded=1000.0))["reembolso_parcial_no_validado"]
+    v, r = correr_orden("5", {"7": real(900.0, 1000.0, transaction_amount_refunded=250.0)})
+    assert M.CAT_REEMB_PARCIAL in M.categorias_de(r["detalle"][0]) and M.CAT_REEMB_PARCIAL in M.CATEGORIAS_ESPECIALES
+
+
+def test_sin_shippingcost_en_ecom_no_rompe_y_lo_informa():
+    class E(FakeEcom):
+        def graphql(self, q, v=None):
+            if "shippingCost" in q:
+                raise RuntimeError("Cannot query field shippingCost")
+            return super().graphql(q, v)
+    r = M.procesar(M.leer_filas(FakeHoja([fila("1")])), E({"1": ["5"]}), cliente(mp_de({("5", "IT"): (200, pago())})), HOY)
+    assert len(r["updates"]) == 1 and "shippingCost" in r["costo_envio_info"] and r["costo_envio_ordenes"] == 0
