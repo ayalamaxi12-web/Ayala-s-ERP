@@ -401,9 +401,8 @@ def generar(ml, ecom, db, datos_fn, tc: Decimal, par, hoy: date, alertas: dict[s
         headers = {"Authorization": f"Bearer {ml._token(cuenta)}"}
         for i in range(0, len(ids), 20):
             prog(i, len(ids), f"Publicaciones de ML ({CUENTA_NOMBRE[cuenta]})")
-            d = ml._get("https://api.mercadolibre.com/items", {
-                "ids": ",".join(ids[i:i + 20]),
-                "attributes": "id,title,price,available_quantity,seller_custom_field,attributes,status,category_id,listing_type_id,date_created,variations,original_price,shipping"}, headers)
+            from ml_full import items_multiget
+            d = items_multiget(ml, ids[i:i + 20], cuenta, "id,title,price,available_quantity,seller_custom_field,attributes,status,category_id,listing_type_id,date_created,variations,original_price,shipping", headers)
             for e in (d or []):
                 it = e.get("body") if isinstance(e, dict) and "body" in e else e
                 if not it or it.get("status") not in (None, "active"):

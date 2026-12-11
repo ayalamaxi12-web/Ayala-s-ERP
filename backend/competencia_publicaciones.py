@@ -5,7 +5,7 @@ Las acciones de escritura de ML (Ofertas, aplicar precio) son por publicación (
 leyendo cada ítem (`seller_custom_field` o atributo `SELLER_SKU`, igual que Ofertas), para no devolver ítems de SKU parecido.
 Un error en una cuenta no corta la otra: vuelve en `errores`. Solo lectura."""
 from ml_auth import SELLERS
-from ml_full import MLFullClient, _sku_de_item
+from ml_full import MLFullClient, _sku_de_item, items_multiget, resumen_sin_permiso
 
 CAMPOS = ("id,title,price,original_price,permalink,status,seller_custom_field,attributes,catalog_listing,catalog_product_id,"
           "available_quantity,shipping,variations")
@@ -30,7 +30,7 @@ def publicaciones_por_sku(sku, cliente=None, cuentas=None):
                              {"seller_sku": sku, "limit": MAX_ITEMS}, headers)
             ids = [i for i in (d.get("results") or []) if i][:MAX_ITEMS]
             for i in range(0, len(ids), 20):
-                lote = cliente._get("https://api.mercadolibre.com/items", {"ids": ",".join(ids[i:i + 20]), "attributes": CAMPOS}, headers)
+                lote = items_multiget(cliente, ids[i:i + 20], cuenta, CAMPOS, headers)
                 for entrada in lote:
                     it = entrada.get("body") if isinstance(entrada, dict) and "body" in entrada else entrada
                     if not it or not it.get("id") or _norm(_sku_de_item(it)) != _norm(sku):
@@ -41,7 +41,7 @@ def publicaciones_por_sku(sku, cliente=None, cuentas=None):
         except Exception as e:  # noqa: BLE001  una cuenta caída no corta la otra
             errores.append({"cuenta": cuenta, "error": f"{type(e).__name__}: {str(e)[:160]}"})
     out.sort(key=lambda x: (x["estado"] != "active", x["cuenta"], x["item_id"]))
-    return {"sku": sku, "publicaciones": out, "errores": errores}
+    return {"sku": sku, "publicaciones": out, "errores": errores, "sin_permiso": resumen_sin_permiso(cliente)}
 
 
 # ── Packs y combos: toda publicación en la que el SKU participa (vinculación de Ecom, la misma fuente de Full) ──
@@ -80,7 +80,7 @@ def publicaciones_con_packs(sku, cliente=None, ecom=None, cuentas=None):
                 d = cliente._get(f"https://api.mercadolibre.com/users/{SELLERS[cuenta]}/items/search", {"q": str(sku).strip(), "limit": MAX_ITEMS}, headers)
                 ids = [i for i in (d.get("results") or []) if i and (cuenta, i) not in vistos][:MAX_ITEMS]
                 for i in range(0, len(ids), 20):
-                    lote = cliente._get("https://api.mercadolibre.com/items", {"ids": ",".join(ids[i:i + 20]), "attributes": CAMPOS}, headers)
+                    lote = items_multiget(cliente, ids[i:i + 20], cuenta, CAMPOS, headers)
                     for entrada in lote:
                         it = entrada.get("body") if isinstance(entrada, dict) and "body" in entrada else entrada
                         if it and it.get("id"):
@@ -114,7 +114,7 @@ def publicaciones_con_packs(sku, cliente=None, ecom=None, cuentas=None):
         p.pop("_candidata", None)
         out.append(p)
     out.sort(key=lambda x: (x["estado"] != "active", x["cuenta"], x["item_id"]))
-    return {"sku": base["sku"], "publicaciones": out, "errores": errores}
+    return {"sku": base["sku"], "publicaciones": out, "errores": errores, "sin_permiso": base.get("sin_permiso") or {"total": 0, "items": []}}
 
 
 # ── Precio real en ML por SKU (E2 de "contexto por SKU" en Análisis de Competencia) ──
@@ -168,7 +168,7 @@ def precio_real_por_sku(sku, cliente=None, cuentas=None, ahora=time.time, ecom=N
             except Exception as e:  # noqa: BLE001  si falla, queda el precio de lista y se avisa
                 errores.append({"cuenta": p["cuenta"], "error": f"{p['item_id']}: promociones no leídas ({type(e).__name__}: {str(e)[:120]})"})
         out.append(r)
-    return {"sku": base["sku"], "publicaciones": out, "errores": errores, "leido_en": ahora()}
+    return {"sku": base["sku"], "publicaciones": out, "errores": errores, "sin_permiso": base.get("sin_permiso") or {"total": 0, "items": []}, "leido_en": ahora()}
 
 
 def precio_real_cacheado(sku, refrescar=False, ttl=TTL_PRECIO_SEG, ahora=time.time, **kw):

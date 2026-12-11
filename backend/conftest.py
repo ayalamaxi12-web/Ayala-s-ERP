@@ -26,3 +26,10 @@ def _sin_refresco_de_faltantes(monkeypatch):
     """Un SKU que falta no dispara una bajada real de Ecom en los tests (la lógica del refresco se prueba aparte)."""
     from rentabilidad import costos_ecom
     monkeypatch.setattr(costos_ecom, "refrescar_por_faltante", lambda *a, **k: False)
+
+
+@pytest.fixture(autouse=True)
+def _sin_memoria_de_403(monkeypatch):
+    """La memoria de publicaciones «sin permiso» (`ml_full._SIN_PERMISO`) es de proceso: cada test arranca sin ella."""
+    import ml_full
+    ml_full._SIN_PERMISO.clear()

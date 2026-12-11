@@ -21,7 +21,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 
 import ml_foto
 from ml_auth import SELLERS
-from ml_full import (EcomFullAdapter, FilaConciliacion, MLFullClient, ResultadoConciliacion, TacticaStockSheetAdapter, conciliar, registrar_historial_conciliacion)
+from ml_full import (EcomFullAdapter, FilaConciliacion, MLFullClient, ResultadoConciliacion, TacticaStockSheetAdapter, conciliar, registrar_historial_conciliacion, resumen_sin_permiso)
 from ml_full import detalle_operaciones as ml_full_detalle
 from ml_reposicion import calcular_reposicion_mla
 from rentabilidad import db as _db
@@ -112,8 +112,10 @@ def _conciliacion_reutilizable(sesion_fn, ahora: datetime) -> ResultadoConciliac
     return None
 
 
-def _guardar_conciliacion(sesion_fn, res: ResultadoConciliacion, previo: dict | None, t0: float) -> tuple[str, int]:
+def _guardar_conciliacion(sesion_fn, res: ResultadoConciliacion, previo: dict | None, t0: float, sin_permiso: dict | None = None) -> tuple[str, int]:
     p = serializar_conciliacion(res)
+    if sin_permiso is not None:
+        p["sin_permiso"] = sin_permiso          # publicaciones que ML no dejó leer (403): se omiten y se cuentan; la actualización sigue
     sin_leer = set(res.skus_incompletos)
     if previo and sin_leer:
         viejas = {f["sku"]: f for f in previo.get("filas", [])}
@@ -163,7 +165,7 @@ def actualizar(job_id: str, modulo: str, dias_ventas: int = 30, semanas_objetivo
                 if res_conc is None:
                     _log(job_id, "Leyendo stock de Full y vinculaciones...")
                     res_conc = conciliar(ml, ecom, progreso_cb=_progreso)
-                    _guardar_conciliacion(sesion_fn, res_conc, previo_conc, t0)
+                    _guardar_conciliacion(sesion_fn, res_conc, previo_conc, t0, resumen_sin_permiso(ml))
                     _anotar_historial(job_id, res_conc, historial_fn)
                 else:
                     _log(job_id, "Reutilizo la conciliación guardada hace menos de %d min (no se vuelve a leer)." % REUSO_CONCILIACION_MIN)
@@ -173,6 +175,7 @@ def actualizar(job_id: str, modulo: str, dias_ventas: int = 30, semanas_objetivo
                                               progreso_cb=_progreso, resultado_conciliacion=res_conc, contar_deposito=contar_deposito, fraccion_deposito=fraccion_deposito)
                 payload = serializar_reposicion(res, {"dias_ventas": dias_ventas, "semanas_objetivo": semanas_objetivo, "contar_deposito": contar_deposito, "fraccion_deposito": fraccion_deposito,
                                                       "fecha_llegada": (fecha_llegada or date.today()).isoformat()})
+                payload["sin_permiso"] = resumen_sin_permiso(ml)
                 sin_leer = _fusionar_filas(payload, previo, "item_id", lambda f: f.get("datos_incompletos"))
                 n_inc = len(set(res.skus_incompletos))
                 estado = "parcial" if n_inc or sin_leer or res.ordenes_dias_sin_leer else "completa"
@@ -181,7 +184,7 @@ def actualizar(job_id: str, modulo: str, dias_ventas: int = 30, semanas_objetivo
                                           no_tocar=sin_leer)
             else:
                 res = conciliar(ml, ecom, progreso_cb=_progreso)
-                estado, n_inc = _guardar_conciliacion(sesion_fn, res, previo_conc, t0)
+                estado, n_inc = _guardar_conciliacion(sesion_fn, res, previo_conc, t0, resumen_sin_permiso(ml))
                 _anotar_historial(job_id, res, historial_fn)
             if getattr(ml, "items_sin_acceso", None):
                 ids_i = sorted({x["item_id"] for x in ml.items_sin_acceso})

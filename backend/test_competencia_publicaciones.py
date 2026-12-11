@@ -50,7 +50,7 @@ def test_una_cuenta_con_error_no_corta_la_otra():
 
 
 def test_sku_sin_publicaciones_y_sku_vacio():
-    assert cp.publicaciones_por_sku("NO-EXISTE", cliente({"IT": [], "MT": [], "items": {}})) == {"sku": "NO-EXISTE", "publicaciones": [], "errores": []}
+    assert cp.publicaciones_por_sku("NO-EXISTE", cliente({"IT": [], "MT": [], "items": {}})) == {"sku": "NO-EXISTE", "publicaciones": [], "errores": [], "sin_permiso": {"total": 0, "items": []}}
     with pytest.raises(ValueError):
         cp.publicaciones_por_sku("  ")
 
