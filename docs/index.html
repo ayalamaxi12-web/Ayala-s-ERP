@@ -2016,6 +2016,10 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
     <p class="cr-sub" style="max-width:none">Pegá una lista de MLAs (separadas por coma, espacio o renglón) que Mercado Libre no dejó leer (403). Solo lee lo ya guardado por Reestructura ML: no consulta a ML. Por cada una: cuenta dueña, estado, SKU y motivos posibles, cada uno marcado CONFIRMADO o SUPUESTO.</p>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start;margin:8px 0"><textarea id="cml-sp-ids" class="fi" rows="4" placeholder="MLA610011251, MLA1115302878, ..." style="width:420px;max-width:100%"></textarea><button type="button" class="btn primary" onclick="cmlSinPermiso()">Ver</button></div>
     <div id="cml-sp" class="cr-sub" style="max-width:none"></div></div>
+  <div class="card" style="margin-bottom:14px"><div class="card-title">Número de venta de ML en Ecom</div>
+    <p class="cr-sub" style="max-width:none">Ubica en qué campo de Ecom viene el número de venta de Mercado Libre. Pegá el «Numero Orden» de una orden de ML y el día en que se creó. Solo lectura: lee esa orden de Ecom y prueba los números que encuentra contra ML; no escribe nada.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0"><input type="text" id="cml-ev-orden" class="fi" placeholder="Numero Orden (Ecom)" style="width:190px"><input type="date" id="cml-ev-fecha" class="fi"><button type="button" class="btn primary" onclick="cmlEcomVenta()">Buscar</button></div>
+    <div id="cml-ev" class="cr-sub" style="max-width:none"></div></div>
   <div class="card"><div class="card-title">Costo de envío real por SKU y tramo de unidades base</div>
     <p class="cr-sub" style="max-width:none">Órdenes de Mercado Libre, de un solo SKU y sin Full. Mínimo 5 órdenes por tramo; mediana y rango p25-p75; outliers fuera de p25−1,5·IQR a p75+1,5·IQR. Con «packs» las unidades se miden en base con el vínculo de Ecom (una consulta por publicación, con tope por corrida).</p>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0"><input type="text" id="cml-sku" class="fi" placeholder="SKU (vacío = todos)" style="width:200px"><label class="cr-sub" style="margin:0"><input type="checkbox" id="cml-packs" checked> packs en unidades base</label>
@@ -2994,6 +2998,20 @@ async function cmlSinPermiso(){
   try{const filas=[];for(let i=0;i<ids.length;i+=100){const d=await (await cmlGet('/ml-consulta/sin-permiso?ids='+ids.slice(i,i+100).join(','))).json();filas.push(...(d.filas||[]));}
     const pc={},pe={};filas.forEach(f=>{const c=f.cuenta_duena||'sin dato',e=f.estado||'sin dato';pc[c]=(pc[c]||0)+1;pe[e]=(pe[e]||0)+1;});
     el.innerHTML=cmlSinPermisoHtml({total:filas.length,filas,resumen:{por_cuenta:pc,por_estado:pe,no_estan_en_reestructura:filas.filter(f=>!f.en_reestructura).length}});}
+  catch(e){el.innerHTML='<span style="color:var(--red)">'+acEsc(e.message)+'</span>';}
+}
+function cmlEcomVentaHtml(d){
+  if(!d.encontrada)return `<span style="color:var(--red)">${acEsc(d.aviso||'No se encontró la orden.')}</span>`;
+  const fila=c=>`<tr style="vertical-align:top"><td style="padding:3px 8px;font-family:'DM Mono',monospace">${acEsc(c.ruta)}</td><td style="padding:3px 8px;font-family:'DM Mono',monospace">${acEsc(c.valor)}</td><td style="padding:3px 8px">${cmlRotulo(c.ml||'SUPUESTO')}</td><td style="padding:3px 8px;font-size:11px">${acEsc(c.ml_detalle||c.pinta||'')}</td></tr>`;
+  const cand=d.candidatos||[],err=Object.entries(d.errores||{}).map(([k,v])=>`<div style="color:var(--red)">Bloque ${acEsc(k)}: ${acEsc(v)}</div>`).join('');
+  const esq=d.esquema||{},od=Object.entries(esq.ownerData_tipos||{}).map(([k,v])=>`<div><b>${acEsc(k)}</b>: ${acEsc(v.join(', ')||'—')}</div>`).join('');
+  return `<div style="margin-bottom:6px">Orden <b>${acEsc(d.orden)}</b> · canal Ecom: ${acEsc(d.owner||'—')} · ${(d.resumen||[]).length} campo(s) con número de venta de ML CONFIRMADO</div>${err}<div style="overflow:auto"><table style="font-size:11px;border-collapse:collapse"><thead><tr><th style="text-align:left;padding:3px 8px">Campo de Ecom</th><th style="text-align:left;padding:3px 8px">Valor</th><th></th><th style="text-align:left;padding:3px 8px">Qué pasó al probarlo en ML</th></tr></thead><tbody>${cand.map(fila).join('')||'<tr><td colspan="4" style="padding:6px 8px">Ningún campo simple trae un número que parezca una venta de ML. Mirá el esquema de abajo.</td></tr>'}</tbody></table></div><details style="margin-top:8px"><summary>Esquema de Ecom (solo nombres de campo)</summary><div style="font-size:11px;margin-top:4px"><div><b>Order</b>: ${acEsc((esq.Order||[]).join(', '))}</div>${od}<div><b>Payment</b>: ${acEsc((esq.Payment||[]).join(', '))}</div><div><b>Shipping</b>: ${acEsc((esq.Shipping||[]).join(', '))}</div></div></details>`;
+}
+async function cmlEcomVenta(){
+  const el=qs('cml-ev'),o=(qs('cml-ev-orden').value||'').trim(),f=qs('cml-ev-fecha').value;
+  if(!o||!f){toast('Poné el Numero Orden y la fecha de creación.','error');return;}
+  el.textContent='Leyendo Ecom y probando en ML…';
+  try{const r=await cmlGet('/ml-consulta/ecom-venta-ml?orden='+encodeURIComponent(o)+'&fecha='+encodeURIComponent(f));el.innerHTML=cmlEcomVentaHtml(await r.json());}
   catch(e){el.innerHTML='<span style="color:var(--red)">'+acEsc(e.message)+'</span>';}
 }
 function cmlTablaHtml(t,tit){
