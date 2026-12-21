@@ -643,3 +643,55 @@ def test_actualizar_del_rechequeo_empieza_siempre_en_la_columna_a():
     ws.batch_update = lambda datos, value_input_option=None: ws.updates.extend(d["range"] for d in datos)
     h.actualizar([(2, {"Numero Orden": "1", "Canal De Venta": "ML", "Comision Venta": 8})])
     assert ws.updates == ["A2:C2"]                 # llega hasta la última columna que no es de MP: no pisa las 8 de acreditación
+
+
+# ── los pagos rejected/cancelled no cuentan para el Estado ──
+def rechazado(status="rejected"):
+    return real(0.0, 5000.0, release="pending", status=status, money_release_date=None)
+
+
+def test_1452535_cancelled_rejected_y_dos_approved_released_es_acreditado_y_los_montos_no_cambian():
+    v, _ = correr_orden("1452535", {"1": rechazado("cancelled"), "2": rechazado("rejected"), "3": real(30000.0, 40000.0), "4": real(3000.0, 4000.0)})
+    assert v[M.C_ESTADO] == M.ACREDITADO and v[M.C_LIB] == 33000.0 and v[M.C_PEND] == 0.0 and v[M.C_DEV] == 0.0
+
+
+@pytest.mark.parametrize("orden", ["1450054", "1450757", "1450901", "1451065", "1451109"])
+def test_un_rechazado_mas_un_approved_released_es_acreditado(orden):
+    v, _ = correr_orden(orden, {"1": rechazado(), "2": real(9000.0, 12000.0)})
+    assert v[M.C_ESTADO] == M.ACREDITADO and v[M.C_LIB] == 9000.0 and v[M.C_FECHA] == "2026-12-11"
+
+
+def test_parcial_solo_con_dos_o_mas_aprobados_con_liberacion_distinta():
+    v, _ = correr_orden("1", {"1": real(900.0, 1000.0), "2": real(500.0, 600.0, release="pending")})
+    assert v[M.C_ESTADO] == M.PARCIAL and v[M.C_LIB] == 900.0 and v[M.C_PEND] == 500.0
+    v, _ = correr_orden("2", {"1": rechazado(), "2": real(500.0, 600.0, release="pending")})              # un rechazado + un aprobado pendiente: No acreditado, no Parcial
+    assert v[M.C_ESTADO] == M.NO_ACRED and v[M.C_PEND] == 500.0
+
+
+def test_todos_rechazados_es_sin_pago_aprobado_y_se_vuelve_a_consultar():
+    v, _ = correr_orden("3", {"1": rechazado("cancelled"), "2": rechazado()})
+    assert v[M.C_ESTADO] == M.SIN_PAGO == "Sin pago aprobado" and v[M.C_LIB] == 0.0 and v[M.C_PEND] == 0.0 and v[M.C_FECHA] == ""
+    assert M.consolidar([{**M.clasificar_pago(rechazado()), "id": "1"}])["estado"] == M.SIN_PAGO
+
+
+def test_un_devuelto_con_un_rechazado_sigue_siendo_devuelto():
+    v, _ = correr_orden("4", {"1": rechazado(), "2": real(900.0, 1000.0, status="refunded", transaction_amount_refunded=1000.0)})
+    assert v[M.C_ESTADO] == M.DEVUELTO
+
+
+def test_las_filas_ya_escritas_como_parcial_o_sin_pago_se_vuelven_a_consultar_y_las_acreditado_finales_no():
+    h = FakeHoja([fila("1", extra=["9", M.PARCIAL, "2026-12-01"]), fila("2", extra=["9", M.SIN_PAGO]), fila("3", fecha="01/10/2026", extra=["9", M.ACREDITADO, "2026-10-20"]),
+                  fila("4", fecha="01/10/2026", extra=["9", M.DEVUELTO, "2026-10-20"])], CAB + M.COLUMNAS_MP)
+    p = M.planificar(M.leer_filas(h), date(2026, 12, 21))
+    assert sorted(f["orden"] for f in p["pendientes"]) == ["1", "2"] and p["finales_omitidas"] == 2 and p["reclamos"] == []
+    # y la corrida los corrige: un «Parcial» viejo con un rechazado + un aprobado liberado pasa a Acreditado
+    h2 = FakeHoja([fila("1", extra=["1, 2", M.PARCIAL, "2026-12-01"])], CAB + M.COLUMNAS_MP)
+    r = M.procesar(M.leer_filas(h2), FakeEcom({}), cliente(mp_de({("1", "IT"): (200, rechazado()), ("2", "IT"): (200, real(900.0, 1000.0))})), HOY)
+    assert r["updates"][0][1][M.C_ESTADO] == M.ACREDITADO
+
+
+def test_la_tarjeta_dice_8_columnas_y_los_tres_montos():
+    import os
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "index.html"), encoding="utf-8").read()
+    assert "Neto acreditado" not in src[src.index("Acreditación de Mercado Pago"):src.index("Acreditación de Mercado Pago") + 1500]
+    assert "Neto liberado, Neto pendiente y Monto devuelto" in src and "8 columnas nuevas" in src

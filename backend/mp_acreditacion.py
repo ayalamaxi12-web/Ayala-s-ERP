@@ -1,15 +1,15 @@
 """Acreditación de Mercado Pago en el Sheet «Historial Automatizaciones»: ¿se acreditó el cobro de cada venta de ML y cuándo?
 
-LECTURA sobre Ecom y Mercado Pago (nada se escribe en ML, MP ni Ecom). La ÚNICA escritura es en el Sheet, SOLO en 5 columnas nuevas al final, y apagada por defecto:
-  «Id Pago MP» · «Estado de acreditacion» · «Fecha de acreditacion» · «Neto acreditado» · «Ultima verificacion».
+LECTURA sobre Ecom y Mercado Pago (nada se escribe en ML, MP ni Ecom). La ÚNICA escritura es en el Sheet, SOLO en 8 columnas nuevas al final, y apagada por defecto:
+  «Id Pago MP» · «Estado de acreditacion» · «Fecha de acreditacion» · «Neto liberado» · «Neto pendiente» · «Monto devuelto» · «Ultima verificacion» · «Fila duplicada de».
 
 Cruce (confirmado con órdenes reales el 11/12): «Numero Orden» del Sheet = `customOrderId` de Ecom (EXACTO) → Ecom `payments[].ownerId` = id del pago de MP (un carrito = una orden por pago:
 no hay que repartir) → `GET /v1/payments/{id}` con el token de ML de la cuenta dueña (la cuenta sale de «Usuario Integracion»; si MP responde 404 se prueba la otra).
 
-Estado por fila (varios pagos → se consolidan):
-  Acreditado (todos `money_release_status = released`) · No acreditado (ninguno; con fecha ESTIMADA `money_release_date`) · Parcial (algunos sí y otros no) ·
-  Devuelto o retenido por reclamo (reembolso, contracargo o mediación) · No aplica (canal que no es Mercado Libre).
-«Fecha de acreditacion»: la real si ya se liberó, la estimada si está pendiente (cambia cuando se entrega: por eso se vuelve a mirar). «Neto acreditado»: suma de `net_received_amount` de los pagos.
+Estado por fila (varios pagos → se consolidan SOLO con los pagos de producto APROBADOS: los de envío y los rejected/cancelled —sin plata— no cuentan):
+  Acreditado (todos `money_release_status = released`) · No acreditado (ninguno; con fecha ESTIMADA `money_release_date`) · Parcial (2 o más pagos aprobados y su liberación difiere) ·
+  Devuelto o retenido por reclamo (reembolso, contracargo o mediación) · Sin pago aprobado (todos los pagos de la orden son rejected/cancelled; se vuelve a consultar) · No aplica (canal que no es Mercado Libre).
+«Fecha de acreditacion»: la real si ya se liberó, la estimada si está pendiente (cambia cuando se entrega: por eso se vuelve a mirar). Montos: «Neto liberado», «Neto pendiente» y «Monto devuelto» (`net_received_amount` de los pagos).
 
 Recorrido completo, no solo lo nuevo: filas vacías, «No acreditado», «Parcial» y las «Acreditado»/«Devuelto» de los últimos 30 días (puede entrar un reclamo). Si una consulta falla (429/5xx/timeout/403)
 NO se cambia el estado: se anota el motivo y se reintenta en la corrida siguiente. Tope de consultas a MP por corrida; ritmo con pausa, reintentos con espera y corte si MP responde 429 seguido.
@@ -36,7 +36,7 @@ COL_FECHA_VENTA = "FechaCreacionVenta"
 C_ID, C_ESTADO, C_FECHA, C_LIB, C_PEND, C_DEV, C_VERIF, C_DUP = ("Id Pago MP", "Estado de acreditacion", "Fecha de acreditacion", "Neto liberado", "Neto pendiente", "Monto devuelto",
                                                                  "Ultima verificacion", "Fila duplicada de")
 COLUMNAS_MP = [C_ID, C_ESTADO, C_FECHA, C_LIB, C_PEND, C_DEV, C_VERIF, C_DUP]
-ACREDITADO, NO_ACRED, PARCIAL, DEVUELTO, NO_APLICA = "Acreditado", "No acreditado", "Parcial", "Devuelto o retenido por reclamo", "No aplica"
+ACREDITADO, NO_ACRED, PARCIAL, DEVUELTO, NO_APLICA, SIN_PAGO = "Acreditado", "No acreditado", "Parcial", "Devuelto o retenido por reclamo", "No aplica", "Sin pago aprobado"
 FINALES_DEF = (ACREDITADO, DEVUELTO)
 
 DIAS_RECHEQUEO = 30
@@ -230,13 +230,17 @@ def consolidar(pagos: list[dict]) -> dict:
     """Varios pagos de una fila → estado, fecha y los tres montos. Los pagos de ENVÍO se excluyen de todo (el neto de la venta debe dar el «Total recibido» de MP); si fueran todos, no se excluye nada."""
     venta = [p for p in pagos if not p.get("es_envio")] or pagos
     envio = [p for p in pagos if p not in venta]
-    tipos = [p["tipo"] for p in venta]
-    fechas = [p["fecha"] for p in venta if p["fecha"]]
+    # Los pagos rejected/cancelled no tienen plata: no cuentan para el Estado ni la fecha (si no, «cancelled + approved/released» salía Parcial). Los montos no cambian (valen 0).
+    contables = [p for p in venta if p["tipo"] != "no_acreditable"]
+    tipos = [p["tipo"] for p in contables]
+    fechas = [p["fecha"] for p in contables if p["fecha"]]
 
     def suma(k):
         v = [p[k] for p in venta if p.get(k) is not None]
         return round(sum(v), 2) if v else None
-    if "devuelto" in tipos:
+    if not contables:
+        estado = SIN_PAGO
+    elif "devuelto" in tipos:
         estado = DEVUELTO
     elif all(t == "acreditado" for t in tipos):
         estado = ACREDITADO
@@ -245,7 +249,7 @@ def consolidar(pagos: list[dict]) -> dict:
     else:
         estado = PARCIAL
     if estado == PARCIAL:
-        fechas = [p["fecha"] for p in venta if p["tipo"] != "acreditado" and p["fecha"]] or fechas
+        fechas = [p["fecha"] for p in contables if p["tipo"] != "acreditado" and p["fecha"]] or fechas
     return {"estado": estado, "fecha": max(fechas) if fechas else None, "liberado": suma("liberado"), "pendiente": suma("pendiente"), "devuelto": suma("devuelto"), "neto_api": suma("neto_api"),
             "reembolso_parcial_no_validado": any(p.get("reembolso_parcial_no_validado") for p in venta), "ids_venta": [p["id"] for p in venta if "id" in p], "envio": [{"id": p.get("id"), "neto_api": p.get("neto_api"), "senal": p.get("senal_envio")} for p in envio]}
 
@@ -494,7 +498,7 @@ def planificar(filas: list[dict], hoy: date) -> dict:
             continue
         if not f["estado"]:
             nuevos.append(f)
-        elif f["estado"] in (NO_ACRED, PARCIAL):
+        elif f["estado"] in (NO_ACRED, PARCIAL, SIN_PAGO):
             pend.append(f)
         elif f["estado"] in FINALES_DEF:
             ref = f["fecha_acred"] or f["fecha_venta"]
