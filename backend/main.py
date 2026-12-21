@@ -58,6 +58,8 @@ import ecom_sonda
 app.include_router(ecom_sonda.router)
 import mp_acreditacion
 app.include_router(mp_acreditacion.router)
+import ml_costo_envio
+app.include_router(ml_costo_envio.router)
 from reestructura_ml.api import router as reestructura_ml_router  # noqa: E402
 app.include_router(reestructura_ml_router)
 from limpieza_ml.api import router as limpieza_ml_router  # noqa: E402

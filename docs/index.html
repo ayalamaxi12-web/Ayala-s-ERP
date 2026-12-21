@@ -2028,6 +2028,11 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
       <input type="text" id="mpa-pid" class="fi" placeholder="n.º de pago de MP" style="width:170px"><button type="button" class="btn" onclick="mpaPago()">Probar pago</button><button type="button" class="btn" onclick="mpaCenso()">Censo de pagos (Ecom)</button></div>
     <div id="mpa-x" class="cr-sub" style="max-width:none"></div>
     <div id="mpa" class="cr-sub" style="max-width:none"></div></div>
+  <div class="card" style="margin-bottom:14px"><div class="card-title">Costo de envío del Historial: ¿real o estimado?</div>
+    <p class="cr-sub" style="max-width:none">Solo lectura (Sheet, Ecom, MP y ML; no escribe nada). «Comparar órdenes» (hasta 5, separadas por coma) muestra el Costo Envio del Sheet, el listCost de Ecom, los pagos de MP (envío y chicos) y el costo real al vendedor según ML. «Cruce por cuenta y valor» corre en segundo plano sobre una muestra de ventas ya acreditadas.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px"><input type="text" id="cenv-ords" class="fi" placeholder="Numero Orden (ej. 1458151, 1460431)" style="width:280px"><button type="button" class="btn" onclick="cenvOrden()">Comparar órdenes</button>
+      <input type="number" id="cenv-muestra" class="fi" value="60" min="1" max="400" style="width:90px" title="Ventas con Costo Envio a examinar (máx. 400)"><button type="button" class="btn" onclick="cenvCruce()">Cruce por cuenta y valor</button></div>
+    <div id="cenv" class="cr-sub" style="max-width:none"></div></div>
   <div class="card"><div class="card-title">Costo de envío real por SKU y tramo de unidades base</div>
     <p class="cr-sub" style="max-width:none">Órdenes de Mercado Libre, de un solo SKU y sin Full. Mínimo 5 órdenes por tramo; mediana y rango p25-p75; outliers fuera de p25−1,5·IQR a p75+1,5·IQR. Con «packs» las unidades se miden en base con el vínculo de Ecom (una consulta por publicación, con tope por corrida).</p>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0"><input type="text" id="cml-sku" class="fi" placeholder="SKU (vacío = todos)" style="width:200px"><label class="cr-sub" style="margin:0"><input type="checkbox" id="cml-packs" checked> packs en unidades base</label>
@@ -3033,6 +3038,18 @@ async function mpaPack(){const el=qs('mpa-x'),pk=(qs('mpa-pack').value||'').trim
   el.innerHTML=`<div><b>Pack ${acEsc(d.pack)}</b> · cuenta ${acEsc(d.cuenta||'—')} · órdenes ${acEsc((d.ordenes||[]).join(', '))}${d.aviso?' · '+acEsc(d.aviso):''}</div>`+(d.comparacion?`<div style="margin:4px 0"><b>${acEsc(d.comparacion.conclusion)}</b></div>`+mpaJson(d.comparacion):'')+mpaJson(d.pagos||[])+mpaJson(d.pasos||[]);}
   catch(e){el.innerHTML='<span style="color:var(--red)">'+acEsc(e.message)+'</span>';}}
 async function mpaEstado(){const el=qs('mpa');try{const r=await cmlGet('/mp-acreditacion/estado');const d=await r.json();el.innerHTML=mpaHtml(d);const b=qs('mpa-ejecutar');if(b)b.disabled=!d.escritura_habilitada;if(d.corriendo)setTimeout(mpaEstado,4000);}catch(e){el.innerHTML='<span style="color:var(--red)">'+acEsc(e.message)+'</span>';}}
+async function cenvOrden(){const el=qs('cenv'),o=(qs('cenv-ords').value||'').trim();if(!o){toast('Escribí al menos un Numero Orden.','error');return;}
+  el.textContent='Consultando Sheet, Ecom, MP y ML…';try{const d=await(await cmlGet('/ml-costo-envio/orden?numeros='+encodeURIComponent(o))).json();
+  el.innerHTML=(d.ordenes||[]).map(x=>`<div style="margin:8px 0"><b>Orden ${acEsc(x.orden)}</b> · ${acEsc(x.cuenta||'—')} ${x.aviso?'· '+acEsc(x.aviso):''}</div>`+(x.comparacion?mpaJson(x.comparacion)+`<details><summary style="font-size:11px">Detalle (Ecom, pagos MP, ML)</summary>${mpaJson({ecom:x.ecom,pagos_de_envio:x.pagos_de_envio,pagos_chicos:x.pagos_chicos,pagos_mp:x.pagos_mp,ml:x.ml})}</details>`:'')).join('')+`<div style="font-size:11px;color:var(--text3)">consultas a MP ${d.llamadas_mp} · a ML ${d.llamadas_ml} (tope MP ${d.tope_mp})</div>`;}
+  catch(e){el.innerHTML='<span style="color:var(--red)">'+acEsc(e.message)+'</span>';}}
+async function cenvCruce(){const el=qs('cenv'),n=parseInt(qs('cenv-muestra').value||'60',10)||60,bu=getBackendUrl();if(!bu){toast('Falta la URL del backend en Configuración.','error');return;}
+  try{const r=await fetch(bu+'/ml-costo-envio/cruce?muestra='+n,{method:'POST'});if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.detail||('Error '+r.status));}el.textContent='Corriendo…';setTimeout(cenvEstado,3000);}
+  catch(e){el.innerHTML='<span style="color:var(--red)">'+acEsc(e.message)+'</span>';}}
+async function cenvEstado(){const el=qs('cenv');try{const d=await(await cmlGet('/ml-costo-envio/estado')).json();
+  if(d.corriendo){el.innerHTML='Corriendo… '+acEsc((d.log||[]).slice(-1)[0]||'');setTimeout(cenvEstado,4000);return;}
+  if(d.error){el.innerHTML='<span style="color:var(--red)">'+acEsc(d.error)+'</span>';return;}
+  const r=d.resultado;el.innerHTML=r?`<div><b>Resumen de la muestra</b> ${acEsc(JSON.stringify(r.resumen_muestra))}${r.corte?' · <span style="color:var(--yellow)">'+acEsc(r.corte)+'</span>':''}</div>`+mpaJson({por_cuenta_y_valor:r.por_cuenta_y_valor,costo_envio_cero:r.costo_envio_cero,listcost_y_cost_de_ecom_por_valor:r.listcost_y_cost_de_ecom_por_valor,descripciones:r.descripciones_de_los_pagos_vistos,pagos_chicos:r.pagos_chicos_que_no_son_envio,poblacion:r.poblacion,propuesta:r.propuesta}):'';}
+  catch(e){el.innerHTML='<span style="color:var(--red)">'+acEsc(e.message)+'</span>';}}
 async function mpaLanzar(que){
   if(que==='ejecutar'&&!confirm('Esto escribe en las 8 columnas nuevas del Sheet «Historial Automatizaciones» (solo esas). ¿Confirmás?'))return;
   const bu=getBackendUrl();if(!bu){toast('Falta la URL del backend en Configuración.','error');return;}
