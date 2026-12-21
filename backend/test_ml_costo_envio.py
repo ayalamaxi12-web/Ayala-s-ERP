@@ -1,0 +1,144 @@
+"""Costo Envio ↔ pagos de envío de MP ↔ costo real de ML: sin red, solo lectura."""
+import inspect
+from datetime import date, datetime, timezone
+
+import pytest
+
+import ml_costo_envio as C
+import mp_acreditacion as MA
+from test_mp_acreditacion import CAB, FakeHoja, cliente, mp_de
+
+HOY = date(2026, 12, 21)
+IT, MT = "GLOBALELECTRONICSGROUP", "GLOBALELECTRONICSARG"
+COLS = CAB + ["Costo Envio", "Precio Final"] + MA.COLUMNAS_MP          # Numero Orden, Canal, Usuario, Fecha, Comision, Costo Envio, Precio Final, 8 de acreditación
+
+
+def fila(orden, usuario=IT, costo=6291, fecha="15/12/2026", ids="", estado="Acreditado", precio=100000):
+    return [orden, "Mercadolibre", usuario, fecha, "1", costo, precio, ids, estado, "", "", "", "", "", ""]
+
+
+class Ecom2:
+    """orders.find con shipping{listCost cost shippingTag} y payments{ownerId transactionAmount}."""
+    def __init__(self, ordenes):
+        self.ordenes, self.consultas = ordenes, []
+
+    def graphql(self, q, v=None):
+        self.consultas.append(q)
+        data = [{"id": str(i), "customOrderId": o, "shipping": {"listCost": e["list"], "cost": e["cost"], "shippingTag": None}, "payments": [{"ownerId": p, "transactionAmount": m} for p, m in e["pagos"]]}
+                for i, (o, e) in enumerate(self.ordenes.items(), 1)]
+        return {"orders": {"find": {"pageInfo": {"page": v["page"], "pageCount": 1}, "data": data if v["tab"] == "closed" and v["page"] == 1 else []}}}
+
+
+def mp_pago(bruto, desc="Venta", order_id=111, neto=None, **kw):
+    return {"status": "approved", "transaction_amount": bruto, "description": desc, "operation_type": "regular_payment", "order": {"id": order_id, "type": "mercadolibre"}, "collector_id": 1,
+            "transaction_details": {"net_received_amount": neto if neto is not None else bruto}, **kw}
+
+
+def test_numeros_de_celda_en_formatos_del_sheet():
+    assert C.num_es(6291) == 6291.0 and C.num_es("6.291") == 6291.0 and C.num_es("$ 6.291,50") == 6291.5 and C.num_es("8091") == 8091.0 and C.num_es("") is None and C.num_es("x") is None
+
+
+def test_poblacion_por_cuenta_y_valor_y_escalera():
+    h = FakeHoja([fila("1", IT, 8091), fila("2", IT, 8091, estado=""), fila("3", MT, 6291), fila("4", MT, 4491), fila("5", MT, 0), fila("6", "MERCADOECOMSA", 6291), fila("7", IT, 1234.5)], COLS)
+    p = C.poblacion(C.leer_ventas(h))
+    assert p["por_cuenta"]["IT"]["valores"]["8091"] == {"filas": 2, "con_acreditacion": 1, "sin_acreditacion": 1}
+    assert p["por_cuenta"]["MT"]["con_costo_envio"] == 2 and p["por_cuenta"]["otra/no vinculada"]["ventas_ml"] == 1
+    assert p["escalera_4491_6291_8091"]["filas"] == 5 and p["escalera_4491_6291_8091"]["por_valor"] == {"4491": 1, "6291": 2, "8091": 2}
+    assert p["escalera_4491_6291_8091"]["suma_costo_envio_con_iva"] == 8091 * 2 + 6291 * 2 + 4491
+
+
+def test_la_muestra_reparte_entre_cuenta_y_valor_y_aparte_los_ceros():
+    h = FakeHoja([fila(str(i), IT if i % 2 else MT, 8091 if i % 3 else 6291, ids="9") for i in range(1, 31)] + [fila("c1", IT, 0, ids="9"), fila("c2", MT, 0, ids="9")], COLS)
+    con, z = C.elegir_muestra(C.leer_ventas(h), 8, 2, date(2026, 12, 1))
+    assert len(con) == 8 and {(f["cuenta"], f["costo"]) for f in con} >= {("IT", 8091.0), ("MT", 6291.0)} and sorted(f["orden"] for f in z) == ["c1", "c2"]
+
+
+def _armar():
+    h = FakeHoja([fila("1", MT, 6291, ids="11"), fila("2", MT, 6291, ids="21"), fila("3", IT, 8091, ids="31"), fila("4", IT, 8091, ids="41"), fila("5", MT, 0, ids="51"), fila("6", MT, 0, ids="61")], COLS)
+    ecom = Ecom2({"1": {"list": 6291, "cost": 0, "pagos": [("11", 5000), ("12", 6291)]}, "2": {"list": 6291, "cost": 0, "pagos": [("21", 5000)]},
+                  "3": {"list": 8091, "cost": 0, "pagos": [("31", 90000), ("32", 8091)]}, "4": {"list": 8091, "cost": 0, "pagos": [("41", 70000), ("42", 7000)]},
+                  "5": {"list": 0, "cost": 0, "pagos": [("51", 80000), ("52", 1507.57)]}, "6": {"list": 0, "cost": 0, "pagos": [("61", 80000)]}})
+    envio = lambda b: mp_pago(b, "marketplace_shipment", order_id=48724545420)  # noqa: E731
+    get = mp_de({("11", "MT"): (200, mp_pago(5000)), ("12", "MT"): (200, envio(6291.0)), ("21", "MT"): (200, mp_pago(5000)),
+                 ("31", "IT"): (200, mp_pago(90000)), ("32", "IT"): (200, envio(8091.0)), ("41", "IT"): (200, mp_pago(70000)), ("42", "IT"): (200, envio(7000.0)),
+                 ("51", "MT"): (200, mp_pago(80000)), ("52", "MT"): (200, envio(1507.57)), ("61", "MT"): (200, mp_pago(80000))})
+    return h, ecom, get
+
+
+def test_cruce_por_cuenta_y_valor_coincide_sin_pago_otro_monto_y_al_reves():
+    h, ecom, get = _armar()
+    r = C.cruce(C.leer_ventas(h), ecom, cliente(get), muestra=10, ceros=5, desde=date(2026, 12, 1), hoy=HOY)
+    mt = r["por_cuenta_y_valor"]["MT"]["6291"]
+    assert (mt["examinadas"], mt["con_pago_de_envio"], mt["coincide_monto"], mt["sin_pago_de_envio"]) == (2, 1, 1, 1)
+    it = r["por_cuenta_y_valor"]["IT"]["8091"]
+    assert (it["examinadas"], it["coincide_monto"], it["pago_de_envio_de_otro_monto"]) == (2, 1, 1)
+    assert r["costo_envio_cero"]["examinadas"] == 2 and r["costo_envio_cero"]["con_pago_de_envio"] == 1 and r["costo_envio_cero"]["sin_pago_de_envio"] == 1       # «al revés»
+    assert r["resumen_muestra"] == {"examinadas": 4, "con_pago_de_envio": 3, "coincide_monto": 2, "pago_de_envio_de_otro_monto": 1, "sin_pago_de_envio": 1, "sin_dato": 0}
+    assert r["listcost_y_cost_de_ecom_por_valor"]["6291"] == {"listCost=6291.0 cost=0.0": 2} and r["descripciones_de_los_pagos_vistos"]["marketplace_shipment"] == 4
+    assert r["propuesta"]["estado"].startswith("solo propuesta") and r["poblacion"]["escalera_4491_6291_8091"]["filas"] == 4
+    assert h.ws.escrituras == [] and h.ws.encabezados_escritos == []
+
+
+def test_los_pagos_chicos_que_no_son_envio_se_listan():
+    h, ecom, _ = _armar()
+    get = mp_de({("11", "MT"): (200, mp_pago(5000)), ("12", "MT"): (200, mp_pago(699.0, "Bonificación", order_id=1))})
+    r = C.cruce(C.leer_ventas(FakeHoja([fila("1", MT, 6291, ids="11")], COLS)), Ecom2({"1": {"list": 6291, "cost": 0, "pagos": [("11", 5000), ("12", 699)]}}), cliente(get), muestra=5, ceros=0,
+                desde=date(2026, 12, 1), hoy=HOY)
+    assert [c["bruto"] for c in r["pagos_chicos_que_no_son_envio"]] == [699.0] and r["por_cuenta_y_valor"]["MT"]["6291"]["sin_pago_de_envio"] == 1
+
+
+def test_tope_de_consultas_corta_y_lo_informa():
+    h, ecom, get = _armar()
+    r = C.cruce(C.leer_ventas(h), ecom, cliente(get, tope=3), muestra=10, ceros=5, desde=date(2026, 12, 1), hoy=HOY)
+    assert r["corte"] and "tope de 3 consultas" in r["corte"] and r["llamadas_mp"] <= 3 + 1
+
+
+def test_detalle_de_orden_compara_sheet_listcost_y_costo_real_de_ml():
+    h = FakeHoja([fila("1458151", MT, 6291, ids="900", precio=384488.80)], COLS)
+    ecom = Ecom2({"1458151": {"list": 6990, "cost": 699, "pagos": [("900", 384488.80)]}})
+    get = mp_de({("900", "MT"): (200, mp_pago(384488.80, order_id=2000019979108442, neto=282964.52))})
+    llamadas = []
+
+    def ml(url, cuenta):
+        llamadas.append(url)
+        if url.endswith("/costs"):
+            return {"gross_amount": 6990, "receiver": {"cost": 0}, "senders": [{"cost": 0, "compensation": 699, "discounts": [{"type": "loyal", "rate": 0.1, "promoted_amount": 699}]}]}
+        if "/shipments/" in url:
+            return {"logistic_type": "cross_docking", "shipping_option": {"list_cost": 6990, "cost": 0, "name": "Prioritario a domicilio"}, "status": "delivered"}
+        return {"shipping": {"id": 48724545420}, "pack_id": None}
+    r = C.detalle_orden(C.leer_ventas(h), ["1458151", "999"], ecom, cliente(get), ml)
+    o = r["ordenes"][0]
+    assert o["costo_envio_en_el_sheet"] == 6291 and o["ecom"]["listCost"] == 6990 and o["ecom"]["listCost_menos_cost"] == 6291 and o["pagos_de_envio"] == []
+    assert o["ml"]["shipment_id"] == 48724545420 and o["comparacion"]["costo_real_al_vendedor_ml"] == 0 and o["comparacion"]["bonificacion_ml"] == 699
+    assert o["comparacion"]["el_sheet_coincide_con_el_costo_real_de_ml"] is False and o["comparacion"]["gross_amount_ml"] == 6990
+    assert r["ordenes"][1]["aviso"] and len(llamadas) == 3 and all("api.mercadolibre.com" in u for u in llamadas)
+
+
+def test_detalle_de_orden_de_cuenta_no_vinculada_no_consulta_ml_ni_mp():
+    h = FakeHoja([fila("1", "MERCADOECOMSA", 6291)], COLS)
+    g = mp_de({})
+    r = C.detalle_orden(C.leer_ventas(h), ["1"], Ecom2({"1": {"list": 1, "cost": 0, "pagos": [("5", 1)]}}), cliente(g), lambda u, c: pytest.fail("no debe llamar a ML"))
+    assert "no vinculada" in r["ordenes"][0]["aviso"] and g.llamadas == []
+
+
+def test_solo_lectura_y_solo_administrador():
+    src = inspect.getsource(C)
+    assert src.count("ml_consulta._admin(request)") == 3 and "X-ERP-Key" not in src and "x-erp-key" not in src.lower()
+    for prohibido in (".batch_update(", ".update(", ".append_row", ".append_rows", "requests.post", "requests.put", "requests.delete", "requests.patch", "add_rows", ".clear("):
+        assert prohibido not in src.replace("_estado.update(", "").replace("out.update(", ""), prohibido
+    assert "access_token" not in src and "refresh_token" not in src
+
+
+def test_la_corrida_en_segundo_plano_deja_el_resultado_y_no_escribe(monkeypatch):
+    monkeypatch.setattr(C, "_estado", {"corriendo": False, "inicio": None, "log": [], "resultado": None, "error": None})
+    h, ecom, get = _armar()
+    C.lanzar(10, 5, date(2026, 12, 1), hoja_fn=lambda: h, ecom_fn=lambda: ecom, mp_get=get, sincrono=True)
+    e = C.estado()
+    assert e["corriendo"] is False and e["error"] is None and e["resultado"]["resumen_muestra"]["examinadas"] == 4 and h.ws.escrituras == []
+
+
+def test_la_pantalla_trae_los_botones_de_costo_de_envio():
+    import os
+    from scripts.paridad_margenes import extraer_funcion
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "index.html"), encoding="utf-8").read()
+    assert "/ml-costo-envio/orden" in extraer_funcion(src, "cenvOrden") and "/ml-costo-envio/cruce" in extraer_funcion(src, "cenvCruce") and "/ml-costo-envio/estado" in extraer_funcion(src, "cenvEstado")
