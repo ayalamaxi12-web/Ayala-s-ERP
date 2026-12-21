@@ -30,6 +30,9 @@ class FakeWs:
     def add_cols(self, n):
         self.col_count += n
 
+    def get_all_values(self):
+        return [list(r) for r in self.tabla]
+
 
 class FakeHoja:
     def __init__(self, filas, cab=CAB):
@@ -37,7 +40,7 @@ class FakeHoja:
         self.encabezados = list(cab)
 
 
-def fila(orden, canal="Mercadolibre Carrito", usuario="GROUP", fecha="10/12/2026", extra=()):
+def fila(orden, canal="Mercadolibre Carrito", usuario="GLOBALELECTRONICSGROUP", fecha="10/12/2026", extra=()):
     return [orden, canal, usuario, fecha, "1"] + list(extra)
 
 
@@ -74,7 +77,7 @@ def cliente(get, tope=100):
 # ── utilidades ──
 def test_fechas_cuentas_y_canales():
     assert M.parse_fecha("10/12/2026 15:30") == date(2026, 12, 10) and M.parse_fecha("2026-12-10 08:00") == date(2026, 12, 10) and M.parse_fecha("x") is None
-    assert M.cuenta_de("GROUP") == "IT" and M.cuenta_de("ARG") == "MT" and M.cuenta_de("otro") is None
+    assert M.cuenta_de("GLOBALELECTRONICSGROUP") == "IT" and M.cuenta_de("GLOBALELECTRONICSARG") == "MT" and M.cuenta_de("otro") is None
     assert M.es_ml("Mercadolibre Carrito") and M.es_ml("Mercadolibre") and not M.es_ml("Fravega") and not M.es_ml("Web")
 
 
@@ -108,7 +111,7 @@ def test_plan_recorre_pendientes_nuevos_y_acreditados_recientes_pero_no_los_fina
 
 # ── cruce por customOrderId EXACTO y pagos ──
 def test_cruce_exacto_y_carrito_con_un_pago_por_orden():
-    h = FakeHoja([fila("1460682", usuario="ARG"), fila("1460679", usuario="GROUP")])
+    h = FakeHoja([fila("1460682", usuario="GLOBALELECTRONICSARG"), fila("1460679", usuario="GLOBALELECTRONICSGROUP")])
     ecom = FakeEcom({"1460683": ["999"], "1460682": ["111"], "1460679": ["222"]})
     get = mp_de({("111", "MT"): (200, pago(neto=500.0)), ("222", "IT"): (200, pago(release="pending", neto=300.0))})
     r = M.procesar(M.leer_filas(h), ecom, cliente(get), HOY)
@@ -119,7 +122,7 @@ def test_cruce_exacto_y_carrito_con_un_pago_por_orden():
 
 
 def test_si_mp_da_404_prueba_la_otra_cuenta():
-    h = FakeHoja([fila("1", usuario="GROUP")])
+    h = FakeHoja([fila("1", usuario="GLOBALELECTRONICSGROUP")])
     get = mp_de({("5", "MT"): (200, pago())})
     r = M.procesar(M.leer_filas(h), FakeEcom({"1": ["5"]}), cliente(get), HOY)
     assert get.llamadas == [("5", "IT"), ("5", "MT")] and r["updates"][0][1][M.C_ESTADO] == M.ACREDITADO
@@ -160,7 +163,7 @@ def test_reintenta_ante_5xx_y_sigue():
 
 # ── Sheet: PRUEBA no escribe; escritura solo en las columnas nuevas ──
 def _hoja_grande():
-    return FakeHoja([fila(str(1000 + i), usuario="ARG" if i % 2 else "GROUP", fecha=f"{1 + i % 9:02d}/12/2026") for i in range(40)] + [fila("77", canal="Fravega")])
+    return FakeHoja([fila(str(1000 + i), usuario="GLOBALELECTRONICSARG" if i % 2 else "GLOBALELECTRONICSGROUP", fecha=f"{1 + i % 9:02d}/12/2026") for i in range(40)] + [fila("77", canal="Fravega")])
 
 
 def test_prueba_da_20_filas_y_no_escribe_nada():
@@ -238,7 +241,7 @@ def test_pantalla_tiene_la_caja_de_acreditacion():
 
 # ── 1. filas salteadas ──
 def test_auditoria_cuenta_por_motivo_con_ejemplos_y_no_pierde_ventas_de_ml():
-    filas = [fila("1"), ["", "", "", "", ""], fila(""), ["", "Mercadolibre", "ARG", "10/12/2026", "9"], fila("2", canal=""), fila("3", canal="Fravega"),
+    filas = [fila("1"), ["", "", "", "", ""], fila(""), ["", "Mercadolibre", "GLOBALELECTRONICSARG", "10/12/2026", "9"], fila("2", canal=""), fila("3", canal="Fravega"),
              fila("4", fecha="ayer"), fila("5", usuario="raro"), fila("1"), fila("12ab")]
     a = M.auditar(FakeHoja(filas))
     m = a["motivos"]
@@ -259,7 +262,7 @@ def test_sin_canal_no_se_marca_no_aplica():
 
 # ── 2. muestra MT, casos especiales, probar una orden ──
 def test_la_muestra_prioriza_la_cuenta_mt():
-    h = FakeHoja([fila(str(i), usuario="ARG" if i % 2 else "GROUP", fecha=f"{1 + i % 9:02d}/12/2026") for i in range(60)], CAB + M.COLUMNAS_MP)
+    h = FakeHoja([fila(str(i), usuario="GLOBALELECTRONICSARG" if i % 2 else "GLOBALELECTRONICSGROUP", fecha=f"{1 + i % 9:02d}/12/2026") for i in range(60)], CAB + M.COLUMNAS_MP)
     m = M.elegir_muestra(M.planificar(M.leer_filas(h), date(2026, 12, 11)), hoy=date(2026, 12, 11))
     assert len(m) == 20 and sum(1 for f in m if M.cuenta_de(f["usuario"]) == "MT") == 15
 
@@ -281,7 +284,7 @@ def _pagos_especiales():
 
 def test_la_prueba_busca_casos_especiales_mas_alla_de_las_20_filas():
     ecom, tabla = _pagos_especiales()
-    h = FakeHoja([fila(f"{2000 + i}", usuario="ARG", fecha="10/12/2026") for i in range(40)])
+    h = FakeHoja([fila(f"{2000 + i}", usuario="GLOBALELECTRONICSARG", fecha="10/12/2026") for i in range(40)])
     r = M.correr(h, FakeEcom(ecom), cliente(mp_de(tabla), tope=500), escribir=False, prueba=True, ahora=HOY)
     c = r["casos_especiales"]
     assert len(r["muestra"]) == 20
@@ -292,12 +295,12 @@ def test_la_prueba_busca_casos_especiales_mas_alla_de_las_20_filas():
 
 
 def test_probar_una_orden_muestra_pagos_y_lo_que_se_escribiria_sin_escribir():
-    h = FakeHoja([fila("1460682", usuario="ARG")], CAB + M.COLUMNAS_MP)
+    h = FakeHoja([fila("1460682", usuario="GLOBALELECTRONICSARG")], CAB + M.COLUMNAS_MP)
     r = M.probar_orden(h, FakeEcom({"1460682": ["111"]}), cliente(mp_de({("111", "MT"): (200, pago(neto=500.0))})), "1460682", ahora=HOY)
     assert r["encontrada"] and r["resultado"][0]["pagos"][0]["id"] == "111" and r["se_escribiria"][0][M.C_ESTADO] == M.ACREDITADO and h.ws.escrituras == []
     no = M.probar_orden(h, FakeEcom({}), cliente(mp_de({})), "999", ahora=HOY)
     assert no["encontrada"] is False and "fecha de venta" in no["aviso"]
-    fuera = M.probar_orden(h, FakeEcom({"999": ["5"]}), cliente(mp_de({("5", "MT"): (200, pago())})), "999", fecha="2026-12-10", usuario="ARG", ahora=HOY)
+    fuera = M.probar_orden(h, FakeEcom({"999": ["5"]}), cliente(mp_de({("5", "MT"): (200, pago())})), "999", fecha="2026-12-10", usuario="GLOBALELECTRONICSARG", ahora=HOY)
     assert fuera["encontrada"] and fuera["resultado"][0]["resultado"] == M.ACREDITADO
 
 
@@ -349,7 +352,7 @@ def test_el_pago_de_envio_se_detecta_y_se_excluye_del_neto():
 
 
 def test_procesar_cuenta_los_envios_excluidos_y_no_los_escribe():
-    h = FakeHoja([fila("1", usuario="ARG")])
+    h = FakeHoja([fila("1", usuario="GLOBALELECTRONICSARG")])
     get = mp_de({("5", "MT"): (200, pago(neto=1000.0)), ("6", "MT"): (200, pago(neto=15.0, description="Costo de envío"))})
     r = M.procesar(M.leer_filas(h), FakeEcom({"1": ["5", "6"]}), cliente(get), HOY)
     v = r["updates"][0][1]
@@ -358,7 +361,7 @@ def test_procesar_cuenta_los_envios_excluidos_y_no_los_escribe():
 
 
 def test_prueba_informa_los_envios_excluidos_y_no_escribe():
-    h = FakeHoja([fila("1", usuario="ARG")])
+    h = FakeHoja([fila("1", usuario="GLOBALELECTRONICSARG")])
     get = mp_de({("5", "MT"): (200, pago(neto=1000.0)), ("6", "MT"): (200, pago(neto=15.0, description="Costo de envío"))})
     r = M.correr(h, FakeEcom({"1": ["5", "6"]}), cliente(get), escribir=False, prueba=True, ahora=HOY)
     assert r["pagos_de_envio_excluidos"]["cantidad"] == 1 and h.ws.escrituras == [] and h.ws.encabezados_escritos == []
@@ -392,7 +395,7 @@ def test_el_rechequeo_no_pisa_ninguna_de_las_8_columnas():
 def test_auditoria_clasifica_los_numeros_de_orden_repetidos():
     cab = CAB + ["EstadoVenta", "EstadoPago", "Sku's Vendidos", "Precio Final"]
     def f(o, sku="A", precio="100", ev="ok", ep="pagado", fecha="10/12/2026", canal="Mercadolibre"):
-        return [o, canal, "GROUP", fecha, "1", ev, ep, sku, precio]
+        return [o, canal, "GLOBALELECTRONICSGROUP", fecha, "1", ev, ep, sku, precio]
     h = FakeHoja([f("1"), f("1"), f("2", sku="A"), f("2", sku="B"), f("3", precio="100"), f("3", precio="120", ev="cancelada"), f("4"), f("4", fecha="11/12/2026"), f("5")], cab)
     r = M.auditar(h)["repetidas"]
     c = r["categorias"]
@@ -433,7 +436,7 @@ def real(neto, bruto, release="released", status="approved", **kw):
 
 
 def correr_orden(orden, pagos_mp, costo=None):
-    h = FakeHoja([fila(orden, usuario="ARG")])
+    h = FakeHoja([fila(orden, usuario="GLOBALELECTRONICSARG")])
     ecom = EcomConEnvio({orden: list(pagos_mp)}, {orden: costo} if costo else {})
     r = M.procesar(M.leer_filas(h), ecom, cliente(mp_de({(pid, "MT"): (200, j) for pid, j in pagos_mp.items()})), HOY)
     return r["updates"][0][1], r
@@ -496,7 +499,7 @@ def test_1452546_y_1460431_con_el_pago_de_envio_real():
 # ── duplicados idénticos ──
 def test_duplicadas_identicas_llevan_la_fila_principal_y_los_montos_solo_en_la_principal():
     cab = CAB + ["EstadoVenta", "EstadoPago", "Sku's Vendidos", "Precio Final"]
-    f = lambda o, sku="A", precio="100", fecha="10/12/2026": [o, "Mercadolibre", "ARG", fecha, "1", "ok", "pagado", sku, precio]  # noqa: E731
+    f = lambda o, sku="A", precio="100", fecha="10/12/2026": [o, "Mercadolibre", "GLOBALELECTRONICSARG", fecha, "1", "ok", "pagado", sku, precio]  # noqa: E731
     h = FakeHoja([f("1"), f("1"), f("1"), f("2"), f("2", sku="B"), f("3"), f("3", fecha="11/12/2026")], cab)
     filas = M.leer_filas(h)
     assert M.duplicadas_identicas(filas) == {3: 2, 4: 2}                       # solo el grupo «1» es idéntico (las demás son líneas de carrito / conflicto)
@@ -510,7 +513,7 @@ def test_duplicadas_identicas_llevan_la_fila_principal_y_los_montos_solo_en_la_p
 
 def test_correr_escribe_la_columna_duplicada_de_sin_borrar_filas():
     cab = CAB + ["EstadoVenta", "EstadoPago", "Sku's Vendidos", "Precio Final"]
-    f = lambda o: [o, "Mercadolibre", "ARG", "10/12/2026", "1", "ok", "pagado", "A", "100"]  # noqa: E731
+    f = lambda o: [o, "Mercadolibre", "GLOBALELECTRONICSARG", "10/12/2026", "1", "ok", "pagado", "A", "100"]  # noqa: E731
     h = FakeHoja([f("1"), f("1")], cab)
     r = M.correr(h, FakeEcom({"1": ["5"]}), cliente(mp_de({("5", "MT"): (200, pago())})), escribir=True, prueba=False, ahora=HOY)
     assert r["duplicadas_identicas"]["filas"] == 1 and len(h.ws.tabla) == 3 and h.encabezados[-1] == "Fila duplicada de"
@@ -520,15 +523,123 @@ def test_correr_escribe_la_columna_duplicada_de_sin_borrar_filas():
 
 def test_conflictos_muestran_las_columnas_que_difieren():
     cab = CAB + ["EstadoVenta", "EstadoPago", "Sku's Vendidos", "Precio Final"]
-    f = lambda o, canal="Mercadolibre", u="ARG", fecha="10/12/2026", sku="A": [o, canal, u, fecha, "1", "ok", "pagado", sku, "100"]  # noqa: E731
-    r = M.auditar(FakeHoja([f("1"), f("1", canal="Web", u="GROUP"), f("2"), f("2", fecha="11/12/2026", sku="B")], cab))["repetidas"]
+    f = lambda o, canal="Mercadolibre", u="GLOBALELECTRONICSARG", fecha="10/12/2026", sku="A": [o, canal, u, fecha, "1", "ok", "pagado", sku, "100"]  # noqa: E731
+    r = M.auditar(FakeHoja([f("1"), f("1", canal="Web", u="GLOBALELECTRONICSGROUP"), f("2"), f("2", fecha="11/12/2026", sku="B")], cab))["repetidas"]
     cs = {c["orden"]: c for c in r["conflictos"]}
     assert set(cs["1"]["difieren"]) == {"canal", "usuario"} and set(cs["2"]["difieren"]) == {"fecha", "sku"} and cs["1"]["filas"] == [2, 3]
 
 
 def test_la_prueba_estima_los_envios_para_toda_la_hoja():
-    h = FakeHoja([fila("1", usuario="ARG"), fila("2", usuario="ARG")])
+    h = FakeHoja([fila("1", usuario="GLOBALELECTRONICSARG"), fila("2", usuario="GLOBALELECTRONICSARG")])
     envio = pago(neto=15.0, description="marketplace_shipment")
     r = M.correr(h, FakeEcom({"1": ["5", "6"], "2": ["7"]}), cliente(mp_de({("5", "MT"): (200, pago()), ("6", "MT"): (200, envio), ("7", "MT"): (200, pago())})), escribir=False, prueba=True, ahora=HOY)
     e = r["pagos_de_envio_excluidos"]
     assert e["cantidad"] == 1 and e["estimacion_hoja"]["estimado_filas_de_ml_con_pago_de_envio"] == 1 and h.ws.escrituras == [] and h.ws.encabezados_escritos == []
+
+
+# ── usuarios exactos, cuenta no vinculada y mp_external_reference ──
+def test_el_mapeo_de_usuario_a_cuenta_es_por_igualdad_exacta():
+    assert M.cuenta_de("GLOBALELECTRONICSGROUP") == "IT" and M.cuenta_de("GLOBALELECTRONICSARG") == "MT"
+    for otro in ("GLOBALELECTRONICSARGENTINA", "MERCADOECOMSA", "Global Fravega", "Global WEB", "Global Megatone", "OnCity", "", None, "GROUP", "ARG", "GLOBALELECTRONICSARG2", "xGLOBALELECTRONICSGROUP"):
+        assert M.cuenta_de(otro) is None, otro
+    assert M.es_no_vinculada("MERCADOECOMSA") and not M.es_no_vinculada("GLOBALELECTRONICSARGENTINA")
+
+
+def test_mercadoecomsa_de_ml_no_se_consulta_ni_cambia_y_mp_external_reference_queda_no_aplica():
+    cab = CAB
+    h = FakeHoja([fila("1", usuario="MERCADOECOMSA"), fila("2", usuario="MERCADOECOMSA", extra=["", "Acreditado"]), fila("3", canal="mp_external_reference", usuario="GLOBALELECTRONICSARGENTINA"),
+                  fila("4", canal="mp_external_reference", usuario="MERCADOECOMSA"), fila("5", usuario="GLOBALELECTRONICSARG")], cab + M.COLUMNAS_MP)
+    p = M.planificar(M.leer_filas(h), date(2026, 12, 21))
+    assert [f["orden"] for f in p["no_vinculadas"]] == ["1", "2"] and [f["orden"] for f in p["nuevos"]] == ["5"]
+    assert sorted(f["orden"] for f in p["no_aplica"]) == ["3", "4"] and p["mp_externas"] == 2
+    ordenes_consultadas = [f["orden"] for f in p["orden"]]
+    assert "1" not in ordenes_consultadas and "2" not in ordenes_consultadas
+    r = M.correr(FakeHoja([fila("1", usuario="MERCADOECOMSA"), fila("3", canal="mp_external_reference", usuario="GLOBALELECTRONICSARGENTINA")]), FakeEcom({"1": ["5"]}),
+                 cliente(mp_de({})), escribir=False, prueba=True, ahora=HOY)
+    assert r["plan"]["cuenta_no_vinculada_sin_tocar"] == 1 and r["plan"]["mp_external_reference_no_aplica"] == 1 and r["llamadas_mp"] == 0
+
+
+def test_probar_orden_de_cuenta_no_vinculada_no_consulta_nada():
+    h = FakeHoja([fila("1", usuario="MERCADOECOMSA")])
+    g = mp_de({})
+    r = M.probar_orden(h, FakeEcom({"1": ["5"]}), cliente(g), "1", ahora=HOY)
+    assert r["cuenta_no_vinculada"] and g.llamadas == [] and r["se_escribiria"] == []
+
+
+def test_la_auditoria_muestra_los_usuarios_reales_y_la_cuenta_no_vinculada():
+    h = FakeHoja([fila("1", usuario="MERCADOECOMSA"), fila("2", usuario="GLOBALELECTRONICSARGENTINA", canal="mp_external_reference"), fila("3", usuario="GLOBALELECTRONICSARG")])
+    r = M.auditar(h)
+    assert r["cuentas_de_ml"] == {"no vinculada": 1, "MT": 1} and any(k.startswith("GLOBALELECTRONICSARGENTINA") for k in r["usuarios_y_canales"])
+    assert any("mp_external_reference" in k for k in r["motivos"])
+
+
+# ── filas corridas (datos fuera de la columna A) ──
+def test_la_auditoria_avisa_filas_con_datos_pero_sin_numero_orden():
+    h = FakeHoja([fila("1"), fila("2")])
+    corrida = [""] * 35 + ["1452698", "Mercadolibre", "GLOBALELECTRONICSARG", "10/12/2026"]       # escrita desde la columna AI
+    h.ws.tabla.append(corrida)
+    r = M.auditar(h)["datos_corridos"]
+    assert r["filas"] == 1 and r["ejemplos"][0]["fila"] == 4 and r["ejemplos"][0]["primera_columna_con_datos"] == "AJ" and "movelas a la columna A" in r["alerta"]
+    assert M.auditar(FakeHoja([fila("1")]))["datos_corridos"]["alerta"] is None
+
+
+# ── escritura segura: siempre desde la columna A ──
+class WsEscritura(FakeWs):
+    def __init__(self, cab, filas, ancho=None):
+        super().__init__(cab, filas)
+        self.row_count = len(self.tabla)
+        self.col_count = ancho or len(cab)
+        self.updates, self.appends = [], []
+
+    def row_values(self, n):
+        return list(self.tabla[n - 1])
+
+    def get(self, rango):
+        from gspread.utils import a1_range_to_grid_range
+        g = a1_range_to_grid_range(rango)
+        return [[(self.tabla[r][c] if r < len(self.tabla) and c < len(self.tabla[r]) else "") for c in range(g["startColumnIndex"], g["endColumnIndex"])] for r in range(g["startRowIndex"], g["endRowIndex"])]
+
+    def update(self, rango, valores, value_input_option=None):
+        self.updates.append((rango, valores))
+
+    def append_rows(self, *a, **k):
+        self.appends.append((a, k))
+
+    def add_rows(self, n):
+        self.row_count += n
+
+
+def test_agregar_escribe_con_rango_explicito_desde_la_columna_a_y_no_usa_append():
+    from rentabilidad.rechequeo_ecom import HojaSheet
+    ws = WsEscritura(["Numero Orden", "Canal De Venta", "Comision Venta"], [["1", "ML", "5"], ["2", "ML", "5"]])
+    h = HojaSheet(ws)
+    n = h.agregar([{"Numero Orden": "3", "Canal De Venta": "ML", "Comision Venta": 7}, {"Numero Orden": "4"}])
+    assert n == 2 and ws.appends == [] and ws.updates[0][0] == "A4:C5" and ws.updates[0][1][0] == ["3", "ML", 7]
+
+
+def test_agregar_aborta_sin_escribir_si_hay_filas_corridas_a_la_derecha():
+    from rentabilidad.rechequeo_ecom import HojaSheet
+    from sheet_seguro import EscrituraFueraDeColumnaA
+    ws = WsEscritura(["Numero Orden", "Canal De Venta", "Comision Venta"], [["1", "ML", "5"], ["2", "ML", "5"], ["", "", "", "", "9999", "ML"]], ancho=6)
+    h = HojaSheet(ws)
+    with pytest.raises(EscrituraFueraDeColumnaA) as e:
+        h.agregar([{"Numero Orden": "3"}])
+    assert "columna A vacía" in str(e.value) and ws.updates == [] and ws.appends == []
+
+
+def test_exigir_desde_columna_a():
+    from sheet_seguro import EscrituraFueraDeColumnaA, exigir_desde_columna_a
+    exigir_desde_columna_a("A10:AH20")
+    exigir_desde_columna_a("'Ventas'!A5:C6")
+    for malo in ("AI10:AR20", "B2:C3", "F2:M2", ""):
+        with pytest.raises(EscrituraFueraDeColumnaA):
+            exigir_desde_columna_a(malo)
+
+
+def test_actualizar_del_rechequeo_empieza_siempre_en_la_columna_a():
+    from rentabilidad.rechequeo_ecom import HojaSheet
+    ws = WsEscritura(["Numero Orden", "Canal De Venta", "Comision Venta", *M.COLUMNAS_MP], [["1", "ML", "5"]])
+    h = HojaSheet(ws)
+    ws.batch_update = lambda datos, value_input_option=None: ws.updates.extend(d["range"] for d in datos)
+    h.actualizar([(2, {"Numero Orden": "1", "Canal De Venta": "ML", "Comision Venta": 8})])
+    assert ws.updates == ["A2:C2"]                 # llega hasta la última columna que no es de MP: no pisa las 8 de acreditación

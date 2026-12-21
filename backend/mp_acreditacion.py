@@ -81,14 +81,27 @@ def parse_fecha(v) -> date | None:
     return None
 
 
+# «Usuario Integracion» → cuenta de ML por IGUALDAD EXACTA (nunca «empieza con» ni «contiene»: GLOBALELECTRONICSARGENTINA empieza igual que GLOBALELECTRONICSARG y NO es MT).
+USUARIOS_CUENTA = {"GLOBALELECTRONICSGROUP": "IT", "GLOBALELECTRONICSARG": "MT"}
+USUARIOS_NO_VINCULADOS = {"MERCADOECOMSA"}          # cuenta de ML que todavía no está conectada al ERP: no se consulta con los tokens de IT/MT
+CANAL_MP_EXTERNO = "mp_external_reference"
+
+
+def _usuario_norm(usuario) -> str:
+    return str(usuario or "").strip().upper()
+
+
 def cuenta_de(usuario: str | None) -> str | None:
-    """«Usuario Integracion» → cuenta de ML: ARG = MT, GROUP = IT (None si no se reconoce: se prueban las dos)."""
-    t = str(usuario or "").lower()
-    if "arg" in t or re.search(r"\bmt\b", t):
-        return "MT"
-    if "group" in t or re.search(r"\bit\b", t):
-        return "IT"
-    return None
+    """«Usuario Integracion» → cuenta de ML ('IT' / 'MT') solo si el valor es EXACTAMENTE uno de los dos usuarios; cualquier otro → None."""
+    return USUARIOS_CUENTA.get(_usuario_norm(usuario))
+
+
+def es_no_vinculada(usuario: str | None) -> bool:
+    return _usuario_norm(usuario) in USUARIOS_NO_VINCULADOS
+
+
+def es_mp_externo(canal: str | None) -> bool:
+    return str(canal or "").strip().lower() == CANAL_MP_EXTERNO
 
 
 def es_ml(canal: str | None) -> bool:
@@ -272,6 +285,39 @@ def leer_filas(hoja) -> list[dict]:
     return out
 
 
+def _col_letras(n: int) -> str:
+    from gspread.utils import rowcol_to_a1
+    return rowcol_to_a1(1, n).rstrip("1")
+
+
+def detectar_corridas(hoja) -> dict:
+    """Filas con DATOS pero con «Numero Orden» vacío (en la hoja entera, cualquier columna): son filas corridas (p. ej. escritas desde la columna AI en vez de la A) y el ERP las ve vacías.
+    Solo lectura. `alerta` es el aviso a mostrar; `filas` cuenta cuántas son."""
+    cab = hoja.encabezados
+    if COL_CLAVE not in cab:
+        return {"filas": 0, "alerta": None}
+    k = cab.index(COL_CLAVE)
+    try:
+        todo = hoja.ws.get_all_values()
+    except Exception as e:  # noqa: BLE001
+        return {"filas": None, "alerta": f"No pude revisar corrimientos: {type(e).__name__}"}
+    malas, ejemplos, desde = 0, [], {}
+    for i, fila in enumerate(todo[1:], start=2):
+        if (fila[k].strip() if k < len(fila) else "") or not any(str(c).strip() for c in fila):
+            continue
+        malas += 1
+        j = next(x for x, c in enumerate(fila) if str(c).strip())
+        col = _col_letras(j + 1)
+        desde[col] = desde.get(col, 0) + 1
+        if len(ejemplos) < 5:
+            ejemplos.append({"fila": i, "primera_columna_con_datos": col, "primer_valor": str(fila[j]).strip()[:20]})
+    out = {"filas": malas, "ejemplos": ejemplos, "empiezan_en_la_columna": dict(sorted(desde.items(), key=lambda x: -x[1])[:5]), "alerta": None}
+    if malas:
+        out["alerta"] = (f"⚠ {malas} fila(s) con datos pero con «Numero Orden» vacío: están corridas (primera columna con datos: "
+                         + ", ".join(f"{c} ×{n}" for c, n in out["empiezan_en_la_columna"].items()) + "). El ERP las ve como vacías: movelas a la columna A.")
+    return out
+
+
 def auditar(hoja) -> dict:
     """De las filas que hay en la hoja: cuántas se leen y cuántas se saltean, por motivo, con 3 n.º de fila de ejemplo de cada uno. Solo lectura."""
     cols, n = _leer_columnas(hoja)
@@ -283,7 +329,7 @@ def auditar(hoja) -> dict:
         m["cantidad"] += 1
         if len(m["ejemplos"]) < 3:
             m["ejemplos"].append(fila)
-    leidas, vistos, canales, cuentas, grupos = 0, {}, {}, {}, {}
+    leidas, vistos, canales, cuentas, grupos, usuarios = 0, {}, {}, {}, {}, {}
     otros = (COL_CANAL, COL_USUARIO, COL_FECHA_VENTA, "EstadoVenta", "EstadoPago", "Sku's Vendidos", "Precio Final", *COLUMNAS_MP)
     for i in range(1, n):
         fila, orden = i + 1, norm_orden(g(COL_CLAVE, i))
@@ -304,9 +350,13 @@ def auditar(hoja) -> dict:
         grupos.setdefault(orden, []).append({"fila": fila, "canal": g(COL_CANAL, i), "usuario": g(COL_USUARIO, i), "fecha": g(COL_FECHA_VENTA, i), "sku": g("Sku's Vendidos", i),
                                              "precio": g("Precio Final", i), "estado_venta": g("EstadoVenta", i), "estado_pago": g("EstadoPago", i)})
         canal = g(COL_CANAL, i)
+        uk = f"{g(COL_USUARIO, i) or '(vacío)'} · {canal or '(sin canal)'}"
+        usuarios[uk] = usuarios.get(uk, 0) + 1
         canales[canal or "(vacío)"] = canales.get(canal or "(vacío)", 0) + 1
         if not canal:
             marca("leída, SIN canal (no se marca «No aplica»: queda sin tocar)", fila)
+        elif es_mp_externo(canal):
+            marca("leída, canal mp_external_reference: NO es venta de ML (→ «No aplica»)", fila)
         elif not es_ml(canal):
             marca("leída, canal que no es ML (→ «No aplica»)", fila)
         else:
@@ -316,14 +366,19 @@ def auditar(hoja) -> dict:
             elif parse_fecha(g(COL_FECHA_VENTA, i)) is None:
                 marca("ML con FechaCreacionVenta ilegible: «" + g(COL_FECHA_VENTA, i)[:25] + "»", fila)
             cu = cuenta_de(g(COL_USUARIO, i))
-            cuentas[cu or "no reconocida"] = cuentas.get(cu or "no reconocida", 0) + 1
-            if cu is None:
+            nv = es_no_vinculada(g(COL_USUARIO, i))
+            clave = cu or ("no vinculada" if nv else "no reconocida")
+            cuentas[clave] = cuentas.get(clave, 0) + 1
+            if nv:
+                marca("ML de cuenta NO VINCULADA (" + g(COL_USUARIO, i)[:25] + "): no se consulta ni se cambia el estado", fila)
+            elif cu is None:
                 marca("ML con «Usuario Integracion» no reconocido: «" + g(COL_USUARIO, i)[:25] + "» (se prueban las dos cuentas)", fila)
     salteadas = sum(m["cantidad"] for k, m in motivos.items() if k in ("SALTEADA: sin Numero Orden pero con otros datos", "SALTEADA: fila vacía"))
     ml_sin = motivos.get("SALTEADA: de canal ML, sin Numero Orden (no se puede cruzar con Ecom)", {}).get("cantidad", 0)
     rep_ = clasificar_repetidas({o: v for o, v in grupos.items() if len(v) > 1})
     return {"repetidas": rep_, "ultima_fila_con_datos": n, "filas_de_datos_hasta_la_ultima": n - 1, "leidas_con_numero_orden": leidas, "salteadas": salteadas, "motivos": motivos,
-            "canales": dict(sorted(canales.items(), key=lambda x: -x[1])[:12]), "cuentas_de_ml": cuentas,
+            "canales": dict(sorted(canales.items(), key=lambda x: -x[1])[:12]), "cuentas_de_ml": cuentas, "usuarios_y_canales": dict(sorted(usuarios.items(), key=lambda x: -x[1])[:40]),
+            "datos_corridos": detectar_corridas(hoja),
             "conclusion": (f"El lector saltea SOLO las filas sin Numero Orden: {salteadas}. De esas, {ml_sin} son de canal ML (ventas de ML que no se pueden cruzar con Ecom sin su Numero Orden)."
                            if salteadas else "El lector no saltea ninguna fila: todas las filas con datos tienen Numero Orden.")}
 
@@ -424,14 +479,18 @@ def escribir_columnas(hoja, updates: list[tuple[int, dict]]) -> int:
 # ───────────────────────── plan ─────────────────────────
 def planificar(filas: list[dict], hoy: date) -> dict:
     """Qué hacer con cada fila. Prioridad de las que llaman a MP: pendientes (No acreditado / Parcial) → filas sin estado (las más recientes primero) → Acreditado/Devuelto de los últimos 30 días."""
-    no_aplica, pend, nuevos, reclamo, finales, sin_canal = [], [], [], [], 0, []
+    no_aplica, pend, nuevos, reclamo, finales, sin_canal, no_vinc, mp_ext = [], [], [], [], 0, [], [], 0
     for f in filas:
         if not f["canal"]:
             sin_canal.append(f)          # sin canal no se sabe si es de ML: NO se marca «No aplica» (podría ser una venta de ML real)
             continue
         if not es_ml(f["canal"]):
+            mp_ext += es_mp_externo(f["canal"])             # no es una venta de ML (es una referencia de MP): queda «No aplica», no se consulta
             if f["estado"] != NO_APLICA:
                 no_aplica.append(f)
+            continue
+        if es_no_vinculada(f["usuario"]):                    # ML de una cuenta no conectada: no se consulta ni se cambia su estado
+            no_vinc.append(f)
             continue
         if not f["estado"]:
             nuevos.append(f)
@@ -447,7 +506,7 @@ def planificar(filas: list[dict], hoy: date) -> dict:
             nuevos.append(f)             # estado raro/escrito a mano: se vuelve a calcular
     nuevos.sort(key=lambda f: f["fecha_venta"] or date.min, reverse=True)
     pend.sort(key=lambda f: f["verif"] or "")
-    return {"sin_canal": sin_canal, "no_aplica": no_aplica, "pendientes": pend, "nuevos": nuevos, "reclamos": reclamo, "finales_omitidas": finales,
+    return {"sin_canal": sin_canal, "no_vinculadas": no_vinc, "mp_externas": mp_ext, "no_aplica": no_aplica, "pendientes": pend, "nuevos": nuevos, "reclamos": reclamo, "finales_omitidas": finales,
             "orden": pend + nuevos + reclamo}
 
 
@@ -855,7 +914,8 @@ def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahor
     ml = [f for f in filas if es_ml(f["canal"])]
     res: dict = {"modo": "PRUEBA" if prueba else ("ESCRITURA" if escribir else "SIN ESCRIBIR"), "filas_en_hoja": len(filas), "filas_de_ml": len(ml),
                  "plan": {"no_aplica_por_escribir": len(plan["no_aplica"]), "sin_estado": len(plan["nuevos"]), "no_acreditado_o_parcial": len(plan["pendientes"]),
-                          "acreditado_ultimos_30_dias": len(plan["reclamos"]), "finales_omitidas": plan["finales_omitidas"], "sin_canal_sin_tocar": len(plan["sin_canal"])}}
+                          "acreditado_ultimos_30_dias": len(plan["reclamos"]), "finales_omitidas": plan["finales_omitidas"], "sin_canal_sin_tocar": len(plan["sin_canal"]),
+                          "cuenta_no_vinculada_sin_tocar": len(plan["no_vinculadas"]), "mp_external_reference_no_aplica": plan["mp_externas"]}}
     if prueba:
         elegidas = elegir_muestra(plan, hoy=hoy)
     else:
@@ -914,6 +974,10 @@ def probar_orden(hoja, cliente_ecom, mp: ClienteMP, numero: str, fecha: str | No
     if not filas and fecha and parse_fecha(fecha):
         filas = [{"fila": None, "orden": n, "canal": "Mercadolibre (manual)", "usuario": usuario or "", "fecha_venta": parse_fecha(fecha), "ids": [], "estado": "", "fecha_acred": None, "verif": "",
                   "estado_venta": "", "estado_pago": ""}]
+    nv = [f for f in filas if es_ml(f["canal"]) and es_no_vinculada(f["usuario"])]
+    if filas and len(nv) == len(filas):
+        return {"encontrada": True, "orden": n, "filas_en_hoja": [f["fila"] for f in filas], "resultado": [], "se_escribiria": [], "cuenta_no_vinculada": True,
+                "aviso": f"«{filas[0]['usuario']}» es una cuenta de ML que todavía no está vinculada al ERP: no se consulta con los tokens de IT/MT ni se cambia el estado."}
     if not filas:
         return {"encontrada": False, "aviso": f"El Numero Orden {n} no está en la hoja (se busca EXACTO). Pasá también la fecha de venta (AAAA-MM-DD) para probarlo igual."}
     r = procesar([{**f, "ids": []} for f in filas], cliente_ecom, mp, ahora, con_montos=True)          # ids vacíos: se piden de nuevo a Ecom (pagos reales, no lo guardado)
