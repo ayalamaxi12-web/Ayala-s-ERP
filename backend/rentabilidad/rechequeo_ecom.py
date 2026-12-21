@@ -64,9 +64,8 @@ class HojaSheet:
 
     def agregar(self, filas: list[dict]) -> int:
         valores = [[f.get(t, "") if f.get(t) is not None else "" for t in self.encabezados] for f in filas]
-        if valores:
-            self.ws.append_rows(valores, value_input_option="USER_ENTERED")
-        return len(valores)
+        from sheet_seguro import agregar_desde_a
+        return agregar_desde_a(self.ws, valores)          # rango calculado, SIEMPRE desde la columna A (nunca `append_rows` con detección de tabla)
 
     def actualizar(self, items: list[tuple[int, dict]]) -> int:
         """PISA las filas indicadas (n.º de fila en el Sheet, valores por título de columna). Por lotes; no agrega ni borra filas."""
@@ -76,6 +75,9 @@ class HojaSheet:
         # Las columnas de acreditación de Mercado Pago (las escribe `mp_acreditacion`) NO se pisan: el rango llega hasta la última columna que no es de ellas.
         ultima = max((i + 1 for i, t in enumerate(self.encabezados) if t not in COLUMNAS_MP), default=len(self.encabezados))
         datos = [{"range": f"{rowcol_to_a1(r, 1)}:{rowcol_to_a1(r, ultima)}", "values": [[f.get(t, "") if f.get(t) is not None else "" for t in self.encabezados]]} for r, f in items]
+        from sheet_seguro import exigir_desde_columna_a
+        for d in datos:
+            exigir_desde_columna_a(d["range"])
         for i in range(0, len(datos), 200):
             self.ws.batch_update(datos[i:i + 200], value_input_option="USER_ENTERED")
         return len(items)
