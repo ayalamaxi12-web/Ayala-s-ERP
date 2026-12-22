@@ -106,7 +106,7 @@ def test_plan_recorre_pendientes_nuevos_y_acreditados_recientes_pero_no_los_fina
     p = M.planificar(M.leer_filas(h), date(2026, 12, 11))
     assert [f["orden"] for f in p["nuevos"]] == ["1"] and [f["orden"] for f in p["pendientes"]] == ["2"] and [f["orden"] for f in p["reclamos"]] == ["4"]
     assert p["finales_omitidas"] == 1 and [f["orden"] for f in p["no_aplica"]] == ["5"]
-    assert [f["orden"] for f in p["orden"]] == ["2", "1", "4"]
+    assert [f["orden"] for f in p["orden"]] == ["1", "2", "4"]          # primero las sin estado (primera pasada), después los rechequeos
 
 
 # ── cruce por customOrderId EXACTO y pagos ──
@@ -695,3 +695,75 @@ def test_la_tarjeta_dice_8_columnas_y_los_tres_montos():
     src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "index.html"), encoding="utf-8").read()
     assert "Neto acreditado" not in src[src.index("Acreditación de Mercado Pago"):src.index("Acreditación de Mercado Pago") + 1500]
     assert "Neto liberado, Neto pendiente y Monto devuelto" in src and "8 columnas nuevas" in src
+
+
+# ── Prioridad dentro del tope y rechequeo inteligente ──
+HOY_P = date(2026, 12, 21)
+
+
+def _plan(filas_hoja):
+    return M.planificar(M.leer_filas(FakeHoja(filas_hoja, CAB + M.COLUMNAS_MP)), HOY_P)
+
+
+def _ords(lista):
+    return [f["orden"] for f in lista]
+
+
+def test_las_sin_estado_van_antes_que_cualquier_rechequeo():
+    p = _plan([fila("pend", extra=["9", M.PARCIAL, "2026-12-30", "", "", "", "2026-12-01 09:00"]), fila("nueva1", fecha="20/12/2026"), fila("nueva2", fecha="19/12/2026"),
+               fila("acred", fecha="18/12/2026", extra=["9", M.ACREDITADO, "2026-12-19", "", "", "", "2026-12-01 09:00"])])
+    assert _ords(p["orden"]) == ["nueva1", "nueva2", "pend", "acred"]
+
+
+def test_no_acreditado_con_liberacion_futura_solo_si_pasaron_7_dias_o_llego_la_fecha():
+    v = lambda o, fecha_prev, verif: fila(o, extra=["9", M.NO_ACRED, fecha_prev, "", "", "", verif])  # noqa: E731
+    p = _plan([v("reciente", "2026-12-30", "2026-12-18 09:00"),        # 3 días: se omite
+               v("justo7", "2026-12-30", "2026-12-14 09:00"),          # 7 días: toca
+               v("viejo", "2026-12-30", "2026-12-01 09:00"),           # >7: toca
+               v("llego", "2026-12-21", "2026-12-20 09:00"),           # la fecha prevista es hoy: toca aunque se verificó ayer
+               v("pasada", "2026-12-15", "2026-12-20 09:00"),          # ya pasó: toca
+               v("sinfecha", "", "2026-12-20 09:00"),                  # sin fecha prevista: toca
+               v("sinverif", "2026-12-30", "")])                      # nunca verificada: toca
+    assert set(_ords(p["rechequeos"])) == {"justo7", "viejo", "llego", "pasada", "sinfecha", "sinverif"}
+    assert _ords(p["rechequeos_omitidos"]) == ["reciente"] and p["no_acred_omitidas"] == 1
+    assert len(p["pendientes"]) == 7                                   # el conteo «No acreditado/Parcial» de la tarjeta sigue mostrando todas
+
+
+def test_parcial_sin_pago_y_devuelto_se_rechequean_siempre():
+    rec = ["9", None, "2026-12-30", "", "", "", "2026-12-20 09:00"]      # verificadas ayer, liberación futura
+    mk = lambda o, est: fila(o, fecha="15/12/2026", extra=[rec[0], est] + rec[2:])  # noqa: E731
+    p = _plan([mk("par", M.PARCIAL), mk("sp", M.SIN_PAGO), mk("dev", M.DEVUELTO)])
+    assert set(_ords(p["rechequeos"])) == {"par", "sp", "dev"} and p["rechequeos_omitidos"] == []
+
+
+def test_orden_de_rechequeos_siempre_luego_no_acreditado_luego_acreditado():
+    p = _plan([fila("acred", fecha="18/12/2026", extra=["9", M.ACREDITADO, "2026-12-19", "", "", "", "2026-12-01 09:00"]),
+               fila("noacred", extra=["9", M.NO_ACRED, "2026-12-10", "", "", "", "2026-12-02 09:00"]),
+               fila("parcial", extra=["9", M.PARCIAL, "2026-12-25", "", "", "", "2026-12-20 09:00"])])
+    assert _ords(p["rechequeos"]) == ["parcial", "noacred", "acred"]
+
+
+def test_acreditado_30_dias_cada_corrida_por_defecto_y_cada_n_dias_si_se_configura(monkeypatch):
+    f = lambda o, verif: fila(o, fecha="15/12/2026", extra=["9", M.ACREDITADO, "2026-12-16", "", "", "", verif])  # noqa: E731
+    filas = [f("ayer", "2026-12-20 09:00"), f("hace8", "2026-12-13 09:00"), f("nunca", "")]
+    assert set(_ords(_plan(filas)["rechequeos"])) == {"ayer", "hace8", "nunca"}                 # defecto = como hoy
+    monkeypatch.setattr(M, "DIAS_RECHEQUEO_ACREDITADO", 7)
+    p = _plan(filas)
+    assert set(_ords(p["rechequeos"])) == {"hace8", "nunca"} and p["acreditado_omitidas"] == 1
+
+
+def test_resumen_separa_nuevas_rechequeos_y_pendientes_por_tope():
+    h = FakeHoja([fila("n1", fecha="20/12/2026"), fila("n2", fecha="19/12/2026"), fila("n3", fecha="18/12/2026"),
+                  fila("r1", extra=["9", M.PARCIAL, "2026-12-30", "", "", "", "2026-12-01 09:00"])], CAB + M.COLUMNAS_MP)
+    ecom = FakeEcom({"n1": ["1"], "n2": ["2"], "n3": ["3"]})
+    get = mp_de({("1", "IT"): (200, pago()), ("2", "IT"): (200, pago()), ("3", "IT"): (200, pago())})
+    res = M.correr(h, ecom, cliente(get, tope=2), escribir=False, prueba=False, ahora=datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc))
+    rc = res["resumen_corrida"]
+    assert rc["nuevas_consultadas"] == 2 and rc["rechequeos_consultados"] == 0 and rc["nuevas_pendientes_por_tope"] == 1 and rc["rechequeos_pendientes_por_tope"] == 1
+    assert rc["pendientes_por_tope"] == 2 == res["pendientes_por_tope"] and rc["texto"] == "nuevas: 2 · rechequeos: 0 · pendientes por tope: 2"
+
+
+def test_estimacion_primera_pasada_cuenta_solo_nuevas():
+    h = FakeHoja([fila("n1", fecha="20/12/2026")] + [fila(f"r{i}", extra=["9", M.PARCIAL, "2026-12-30", "", "", "", "2026-12-01 09:00"]) for i in range(5)], CAB + M.COLUMNAS_MP)
+    res = M.correr(h, FakeEcom({"n1": ["1"]}), cliente(mp_de({("1", "IT"): (200, pago())})), escribir=False, prueba=False, ahora=datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc))
+    assert res["estimacion_primera_vez"]["filas_de_ml_sin_estado"] == 1
