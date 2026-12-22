@@ -292,11 +292,19 @@ class Extractor:
     def _bajar_lote_items(self, cuenta: str, lote: list[str], estado_de: dict) -> list[dict]:
         """Un lote de `/items` (un solo pedido por lote, sin `attributes`). Si ML igual lo rechaza (403/400), se pide ÍTEM POR ÍTEM: así se aísla cuáles publicaciones lo disparan,
         se baja todo lo que ML entrega y cada rechazo definitivo queda con su código y cuerpo."""
-        d, info = self._pedir("items", cuenta, f"{len(lote)} ids desde {lote[0]}", f"{API}/items", {"ids": ",".join(lote)}, parametros=f"lote de {len(lote)} publicaciones")
-        if info is None:
-            return self._items_de_respuesta(cuenta, d, estado_de)
-        if info["transitorio"]:
-            return []                     # 429/503/timeout: queda sin bajar y «Reanudar» lo reintenta
+        from ml_full import marcar_multiget_retirado, multiget_retirado
+        if not multiget_retirado():
+            # ML retiró el multiget (410 Gone de nginx): al primer 410 se marca «retirado» (una hora, en memoria; lo comparte toda la app) y se va directo ítem por ítem, SIN anotarlo como fallo.
+            d, info = self._pedir("items", cuenta, f"{len(lote)} ids desde {lote[0]}", f"{API}/items", {"ids": ",".join(lote)}, parametros=f"lote de {len(lote)} publicaciones", anotar=False)
+            if info is None:
+                return self._items_de_respuesta(cuenta, d, estado_de)
+            if info.get("status") == 410:
+                marcar_multiget_retirado(motivo(info.get("cuerpo")) or "410 Gone")
+                self.log(f"  {cuenta}: ML respondió 410 al multiget /items?ids=: está retirado; se lee publicación por publicación")
+            else:
+                self._anotar_rechazo("items", cuenta, f"{len(lote)} ids desde {lote[0]}", info, f"lote de {len(lote)} publicaciones")
+                if info["transitorio"]:
+                    return []             # 429/503/timeout: queda sin bajar y «Reanudar» lo reintenta
         buenos = []
         for iid in lote:
             d, info = self._pedir("items", cuenta, iid, f"{API}/items/{iid}", {}, parametros="una sola publicación", corte=False)
