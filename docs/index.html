@@ -2997,6 +2997,9 @@ function mpaHtml(d){
   if(!d)return '';
   const r=d.resultado;
   let h=`<div>${d.corriendo?'<b>Corriendo…</b> ':''}Modo: <b>${acEsc(d.modo||'—')}</b> · escritura ${d.escritura_habilitada?'<b>habilitada</b>':'<b>apagada</b> (MP_ACRED_ESCRITURA)'} · diaria ${d.automatica?'activa':'apagada'}</div>`;
+  if(d.corriendo){const g=d.progreso;h+=g&&g.fase==='mp'?`<div style="margin:4px 0"><b>Consultas a MP: consultadas ${g.consultadas} de ${g.total} · escritas ${g.escritas}</b> <span style="font-size:11px;color:var(--text3)">(se escribe en el Sheet cada 200 filas; si el número no se mueve, la corrida está trabada)</span></div>`:g&&g.fase==='ecom'?`<div style="margin:4px 0">Leyendo los pagos de Ecom… (${g.total} filas a consultar en MP después)</div>`:'';}
+  else if(d.progreso&&d.progreso.fase==='mp'&&d.progreso.terminada)h+=`<div style="font-size:11px;color:var(--text3)">Última corrida: consultadas ${d.progreso.consultadas} de ${d.progreso.total} · escritas ${d.progreso.escritas}</div>`;
+  if(d.resultado_guardado_de&&!d.corriendo)h+=`<div style="font-size:11px;color:var(--yellow)">Resultado guardado de la última corrida (${acEsc(String(d.resultado_guardado_de).replace('T',' ').slice(0,16))} UTC): el servidor se reinició desde entonces; el estado actual se ve al volver a correr la PRUEBA o la auditoría.</div>`;
   if(d.error)h+=`<div style="color:var(--red)">${acEsc(d.error)}</div>`;
   if(!r)return h+`<div style="font-size:11px;color:var(--text3)">${acEsc((d.log||[]).slice(-4).join(' · '))}</div>`;
   const pl=r.plan||{},es=r.estimacion_primera_vez||{};

@@ -767,3 +767,138 @@ def test_estimacion_primera_pasada_cuenta_solo_nuevas():
     h = FakeHoja([fila("n1", fecha="20/12/2026")] + [fila(f"r{i}", extra=["9", M.PARCIAL, "2026-12-30", "", "", "", "2026-12-01 09:00"]) for i in range(5)], CAB + M.COLUMNAS_MP)
     res = M.correr(h, FakeEcom({"n1": ["1"]}), cliente(mp_de({("1", "IT"): (200, pago())})), escribir=False, prueba=False, ahora=datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc))
     assert res["estimacion_primera_vez"]["filas_de_ml_sin_estado"] == 1
+
+
+# ── Escritura por lotes durante la corrida, contador de progreso y persistencia ──
+AHORA_L = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+
+
+def _hoja_n(n, **kw):
+    filas = [fila(str(1000 + i), fecha="20/12/2026") for i in range(n)]
+    h = FakeHoja(filas, CAB + M.COLUMNAS_MP)
+    ecom = FakeEcom({str(1000 + i): [str(i)] for i in range(n)})
+    get = mp_de({(str(i), "IT"): (200, pago()) for i in range(n)})
+    return h, ecom, get
+
+
+def test_escribe_por_lotes_durante_la_corrida(monkeypatch):
+    monkeypatch.setattr(M, "LOTE_CORRIDA", 5)
+    h, ecom, get = _hoja_n(12)
+    vistos = []
+    real = M.escribir_columnas
+    monkeypatch.setattr(M, "escribir_columnas", lambda hoja, ups: (vistos.append(len(ups)), real(hoja, ups))[1])
+    r = M.correr(h, ecom, cliente(get), escribir=True, prueba=False, ahora=AHORA_L)
+    assert vistos == [0, 5, 5, 2] or vistos[1:] == [5, 5, 2]          # (el primero es el de «No aplica», vacío) lotes de 5, 5 y el resto
+    assert r["escrito"] == 12 and r["escrito_en_lotes_durante_la_corrida"] == 12 and r["con_resultado"] == 12
+
+
+def test_un_corte_a_mitad_no_pierde_lo_ya_consultado(monkeypatch):
+    monkeypatch.setattr(M, "LOTE_CORRIDA", 4)
+    h, ecom, get = _hoja_n(10)
+
+    class Corte(BaseException):          # un corte que ningún `except Exception` atrapa (deploy, kill)
+        pass
+
+    def get_corta(pid, cuenta):
+        if pid == "9":
+            raise Corte("deploy")
+        return get(pid, cuenta)
+    get_corta.llamadas = get.llamadas
+    with pytest.raises(Corte):
+        M.correr(h, ecom, cliente(get_corta), escribir=True, prueba=False, ahora=AHORA_L)
+    escritas = {d["range"] for d in h.ws.escrituras}
+    assert len(escritas) == 9                                          # las 9 filas resueltas antes del corte quedaron en el Sheet (8 en dos lotes + 1 al cortar)
+
+
+def test_la_corrida_siguiente_retoma_sin_repetir(monkeypatch):
+    monkeypatch.setattr(M, "LOTE_CORRIDA", 3)
+    h, ecom, get = _hoja_n(7)
+    M.correr(h, ecom, cliente(get, tope=4), escribir=True, prueba=False, ahora=AHORA_L)              # tope 4: resuelve 4
+    filas = M.leer_filas(h)                                                    # el Sheet real ya trae lo escrito: estado + verificación de hoy en las 4 resueltas
+    plan = M.planificar([{**f, "estado": M.ACREDITADO, "verif": "2026-12-21 09:00"} if f["fila"] in {2, 3, 4, 5} else f for f in filas], date(2026, 12, 21))
+    assert len(plan["nuevos"]) == 3 and len(plan["rechequeos"]) == 0
+
+
+def test_rechequeo_ya_verificado_hoy_no_se_repite(monkeypatch):
+    mk = lambda o, est, verif: fila(o, extra=["9", est, "2026-12-10", "", "", "", verif])  # noqa: E731
+    p = _plan([mk("hoy", M.NO_ACRED, "2026-12-21 05:10"), mk("ayer", M.NO_ACRED, "2026-12-20 05:10"), mk("par_hoy", M.PARCIAL, "2026-12-21 06:00")])
+    assert _ords(p["rechequeos"]) == ["ayer"] and p["verificadas_hoy_omitidas"] == 2
+    monkeypatch.setattr(M, "SALTAR_VERIFICADAS_HOY", False)
+    assert set(_ords(_plan([mk("hoy", M.NO_ACRED, "2026-12-21 05:10")])["rechequeos"])) == {"hoy"}
+
+
+def test_los_valores_escritos_llevan_ultima_verificacion(monkeypatch):
+    h, ecom, get = _hoja_n(2)
+    M.correr(h, ecom, cliente(get), escribir=True, prueba=False, ahora=AHORA_L)
+    assert h.ws.escrituras and all("2026-12-21" in str(d["values"]) for d in h.ws.escrituras)
+
+
+def test_progreso_cuenta_consultadas_de_y_escritas(monkeypatch):
+    monkeypatch.setattr(M, "LOTE_CORRIDA", 2)
+    h, ecom, get = _hoja_n(5)
+    vistos = []
+    M.correr(h, ecom, cliente(get), escribir=True, prueba=False, ahora=AHORA_L, avance=lambda d: vistos.append(dict(d)))
+    mp_ = [v for v in vistos if v["fase"] == "mp"]
+    assert mp_[0]["consultadas"] == 0 and mp_[0]["total"] == 5
+    assert max(v["escritas"] for v in mp_) == 5 and max(v["consultadas"] for v in mp_) == 5 and mp_[-1].get("terminada")
+    assert [v["consultadas"] for v in mp_[:-1]] == sorted(v["consultadas"] for v in mp_[:-1])      # solo avanza
+
+
+def test_prueba_no_escribe_nada_ni_por_lotes():
+    h, ecom, get = _hoja_n(6)
+    M.correr(h, ecom, cliente(get), escribir=False, prueba=True, ahora=AHORA_L)
+    assert h.ws.escrituras == [] and h.ws.encabezados_escritos == []
+
+
+def test_estado_se_restaura_tras_un_reinicio(monkeypatch):
+    guardado = {"payload": {"modo": "ESCRITURA", "plan": {"sin_estado": 10}, "resumen_corrida": {"texto": "nuevas: 3 · rechequeos: 1 · pendientes por tope: 6"}, "_corrida": {"modo": "ESCRITURA", "inicio": "2026-12-21T08:00:00+00:00"}},
+                "obtenido_en": "2026-12-21T09:30:00Z"}
+    monkeypatch.setattr(M, "_cargar_ultima", lambda: {"payload": dict(guardado["payload"]), "obtenido_en": guardado["obtenido_en"]})
+    monkeypatch.setitem(M._estado, "resultado", None)
+    monkeypatch.setitem(M._estado, "modo", None)
+    monkeypatch.setitem(M._estado, "restaurado_de", None)
+    monkeypatch.setitem(M._estado, "corriendo", False)
+    M._estado.pop("intento_restaurar", None)
+    e = M.estado()
+    assert e["modo"] == "ESCRITURA" and e["resultado"]["plan"]["sin_estado"] == 10 and e["resultado_guardado_de"] == "2026-12-21T09:30:00Z"
+    assert "_corrida" not in e["resultado"]
+
+
+def test_estado_sin_base_no_rompe(monkeypatch):
+    monkeypatch.setattr(M, "_cargar_ultima", lambda: None)
+    monkeypatch.setitem(M._estado, "resultado", None)
+    monkeypatch.setitem(M._estado, "restaurado_de", None)
+    M._estado.pop("intento_restaurar", None)
+    assert M.estado()["resultado"] is None
+
+
+def test_lanzar_guarda_el_resultado_de_una_corrida_real_pero_no_el_de_la_prueba(monkeypatch):
+    guardados = []
+    monkeypatch.setattr(M, "_guardar_ultima", lambda r, modo, inicio: guardados.append(modo) or True)
+    monkeypatch.setattr(M, "escritura_habilitada", lambda: True)
+    h, ecom, get = _hoja_n(2)
+    M.lanzar(True, hoja_fn=lambda: h, ecom_fn=lambda: ecom, mp_get=get, sincrono=True)
+    assert guardados == []
+    h2, ecom2, get2 = _hoja_n(2)
+    M.lanzar(False, hoja_fn=lambda: h2, ecom_fn=lambda: ecom2, mp_get=get2, sincrono=True)
+    assert guardados == ["ESCRITURA"]
+
+
+def test_guardar_ultima_saca_la_muestra_de_la_prueba(monkeypatch):
+    capturado = {}
+    import contextlib
+    from rentabilidad import db as _db
+    import ml_foto
+
+    @contextlib.contextmanager
+    def ses():
+        yield object()
+    monkeypatch.setattr(_db, "sesion", ses)
+    monkeypatch.setattr(ml_foto, "guardar_exito", lambda db, m, c, p, payload, *a, **k: capturado.update(modulo=m, payload=payload))
+    assert M._guardar_ultima({"modo": "ESCRITURA", "muestra": [1] * 100, "plan": {}}, "ESCRITURA", "x")
+    assert capturado["modulo"] == "mp_acred" and "muestra" not in capturado["payload"] and capturado["payload"]["_corrida"]["modo"] == "ESCRITURA"
+
+
+def test_la_tarjeta_muestra_el_contador():
+    html = open("../docs/index.html", encoding="utf-8").read()
+    assert "consultadas ${g.consultadas} de ${g.total} · escritas ${g.escritas}" in html

@@ -48,6 +48,11 @@ DIAS_RECHEQUEO_FUTURO = int(os.getenv("MP_ACRED_RECHEQUEO_FUTURO_DIAS", "7"))
 DIAS_RECHEQUEO_ACREDITADO = int(os.getenv("MP_ACRED_RECHEQUEO_ACREDITADO_DIAS", "0"))
 TOPE_LLAMADAS_MP = int(os.getenv("MP_ACRED_TOPE", "6000"))
 LOTE_ESCRITURA = 200
+# Durante la corrida se escribe en el Sheet cada LOTE_CORRIDA filas resueltas (no una sola vez al final): un deploy o un corte no pierde lo ya consultado.
+LOTE_CORRIDA = int(os.getenv("MP_ACRED_LOTE_CORRIDA", "200"))
+# Una fila de rechequeo ya verificada HOY (por la misma corrida cortada y retomada, o por otra del mismo día) no se vuelve a consultar: retomar sin duplicar trabajo. "0" lo apaga.
+SALTAR_VERIFICADAS_HOY = os.getenv("MP_ACRED_SALTAR_VERIFICADAS_HOY", "1") != "0"
+MODULO_FOTO, CUENTA_FOTO = "mp_acred", "todas"      # dónde se guarda el resultado de la última corrida (tabla `ml_foto`)
 PAUSA_MP = 0.2
 REINTENTOS_MP = 3
 CORTE_429 = 3
@@ -58,7 +63,7 @@ _AR = timezone(timedelta(hours=-3))
 TABS = ("closed", "active")
 
 _lock = threading.Lock()
-_estado: dict = {"corriendo": False, "modo": None, "inicio": None, "log": [], "resultado": None, "error": None}
+_estado: dict = {"corriendo": False, "modo": None, "inicio": None, "log": [], "resultado": None, "error": None, "progreso": None, "restaurado_de": None}
 
 
 # ───────────────────────── utilidades ─────────────────────────
@@ -556,6 +561,13 @@ def planificar(filas: list[dict], hoy: date) -> dict:
                 finales += 1
         else:
             nuevos.append(f)             # estado raro/escrito a mano: se vuelve a calcular
+    hoy_verificadas = 0
+    if SALTAR_VERIFICADAS_HOY:
+        for lst in (siempre, no_acred, acred):
+            ya = [f for f in lst if parse_verif(f.get("verif")) == hoy]
+            hoy_verificadas += len(ya)
+            no_acred_omitidas += ya
+            lst[:] = [f for f in lst if parse_verif(f.get("verif")) != hoy]
     por_verif = lambda f: f["verif"] or ""  # noqa: E731 -- la verificación más vieja primero
     nuevos.sort(key=lambda f: f["fecha_venta"] or date.min, reverse=True)
     for lst in (siempre, no_acred, acred):
@@ -563,7 +575,7 @@ def planificar(filas: list[dict], hoy: date) -> dict:
     rechequeos = siempre + no_acred + acred
     return {"sin_canal": sin_canal, "no_vinculadas": no_vinc, "mp_externas": mp_ext, "no_aplica": no_aplica, "pendientes": pendientes_todas, "nuevos": nuevos, "reclamos": reclamos_todos,
             "finales_omitidas": finales, "rechequeos": rechequeos, "rechequeos_omitidos": no_acred_omitidas + acred_omitidas, "no_acred_omitidas": len(no_acred_omitidas),
-            "acreditado_omitidas": len(acred_omitidas), "orden": nuevos + rechequeos}
+            "acreditado_omitidas": len(acred_omitidas), "verificadas_hoy_omitidas": hoy_verificadas, "orden": nuevos + rechequeos}
 
 
 def elegir_muestra(plan: dict, n: int = MUESTRA, hoy: date | None = None) -> list[dict]:
@@ -820,11 +832,14 @@ def _valores(c: dict, ids: list[str], ahora: datetime) -> dict:
             C_VERIF: ahora.astimezone(_AR).strftime("%Y-%m-%d %H:%M")}
 
 
-def procesar(filas: list[dict], cliente_ecom, mp: ClienteMP, ahora: datetime, progreso: Callable[[str], None] = lambda t: None, con_montos: bool = False) -> dict:
-    """Resuelve las filas (ya elegidas y ordenadas). Devuelve los valores a escribir y el detalle; una fila que falla NO produce valores."""
+def procesar(filas: list[dict], cliente_ecom, mp: ClienteMP, ahora: datetime, progreso: Callable[[str], None] = lambda t: None, con_montos: bool = False,
+             volcar: Callable[[list], int] | None = None, cada: int | None = None, avance: Callable[[dict], None] = lambda d: None) -> dict:
+    """Resuelve las filas (ya elegidas y ordenadas). Devuelve los valores a escribir y el detalle; una fila que falla NO produce valores.
+    `volcar(lote)` (si se pasa) escribe cada `cada` filas resueltas y lo que quede al terminar o ante un corte; devuelve cuántas escribió. `avance` recibe el progreso (consultadas / total / escritas)."""
     out = {"updates": [], "detalle": [], "fallas": {}, "sin_pago_en_ecom": [], "pendientes_por_tope": 0, "corte_429": False, "ecom": {}, "ecom_fallos": {}, "envios_excluidos": [], "costo_envio_info": {}, "costo_envio_ordenes": 0}
     sin_ids = [f for f in filas if not f["ids"]]
     por_orden: dict[str, list[str]] = {}
+    avance({"fase": "ecom", "consultadas": 0, "total": len(filas), "escritas": 0})
     if sin_ids:
         medir: dict = {}
         por_orden, out["ecom_fallos"] = ecom_pagos(cliente_ecom, {f["fecha_venta"] for f in sin_ids if f["fecha_venta"]}, progreso, medir)
@@ -835,7 +850,40 @@ def procesar(filas: list[dict], cliente_ecom, mp: ClienteMP, ahora: datetime, pr
     costos, out["costo_envio_info"] = ecom_costos_envio(cliente_ecom, {f["fecha_venta"] for f in filas if f["fecha_venta"]})
     out["costo_envio_ordenes"] = len(costos)
     cache: dict = {}
+    cada = cada or LOTE_CORRIDA
+    ctl = {"volcadas": 0, "escritas": 0, "fallo_volcar": False}
+
+    def _volcar(todo: bool = False):
+        """Escribe lo resuelto que todavía no se escribió (de a `cada`, o todo lo que quede)."""
+        if volcar is None or ctl["fallo_volcar"]:
+            return
+        pend = out["updates"][ctl["volcadas"]:]
+        while pend and (todo or len(pend) >= cada):
+            lote = pend[:cada] if not todo else pend
+            try:
+                ctl["escritas"] += volcar(lote)
+            except Exception:
+                ctl["fallo_volcar"] = True
+                raise
+            ctl["volcadas"] += len(lote)
+            pend = out["updates"][ctl["volcadas"]:]
+            if todo:
+                break
+
+    avance({"fase": "mp", "consultadas": 0, "total": len(filas), "escritas": 0})
+    try:
+        _recorrer(filas, out, por_orden, costos, cache, mp, ahora, con_montos, montos, _volcar, avance, ctl)
+    finally:
+        if volcar is not None and not ctl["fallo_volcar"]:
+            _volcar(todo=True)                       # también ante un corte inesperado: lo ya resuelto queda escrito
+            avance({"fase": "mp", "consultadas": len(filas) - out["pendientes_por_tope"] if filas else 0, "total": len(filas), "escritas": ctl["escritas"], "terminada": True})
+    out["escritas_durante_la_corrida"] = ctl["escritas"]
+    return out
+
+
+def _recorrer(filas, out, por_orden, costos, cache, mp, ahora, con_montos, montos, _volcar, avance, ctl) -> None:
     for k, f in enumerate(filas):
+        avance({"fase": "mp", "consultadas": k, "total": len(filas), "escritas": ctl["escritas"]})
         ids = f["ids"] or por_orden.get(f["orden"], [])
         base = {"fila": f["fila"], "orden": f["orden"], "cuenta": cuenta_de(f["usuario"])}
         if not f["ids"]:
@@ -878,13 +926,13 @@ def procesar(filas: list[dict], cliente_ecom, mp: ClienteMP, ahora: datetime, pr
         out["envios_excluidos"] += [{"orden": f["orden"], **e} for e in c["envio"]]
         v = _valores(c, ids, ahora)
         out["updates"].append((f["fila"], v))
+        _volcar()                                   # cada LOTE_CORRIDA filas resueltas se escribe en el Sheet
         out["detalle"].append({**base, "resultado": c["estado"], "estado_anterior": f["estado"] or None, "valores": v,
                                "neto_mp_api": c["neto_api"], "neto_liberado": c["liberado"], "neto_pendiente": c["pendiente"], "monto_devuelto": c["devuelto"], "pagos_de_envio_excluidos": c["envio"], "costo_envio_ecom": costos.get(f["orden"]), "reembolso_parcial_no_validado": c["reembolso_parcial_no_validado"],
                                "pagos": [{"id": p["id"], "cuenta_mp": p["cuenta_mp"], "status": p["status"], "status_detail": p["status_detail"], "money_release_status": p["money_release_status"],
                                           "money_release_date": p["fecha"].isoformat() if p["fecha"] else None, "net_received_amount": p["neto_api"], "liberado": p["liberado"], "pendiente": p["pendiente"],
                                           "devuelto": p["devuelto"], "es_envio": p["es_envio"], "senal_envio": p["senal_envio"], "reembolso_parcial_no_validado": p["reembolso_parcial_no_validado"], "desglose": p["desglose"], "reembolsado": p["reembolsado"], "contracargo": p["contracargo"],
                                           **({"ecom": montos.get(p["id"])} if con_montos else {})} for p in pagos]})
-    return out
 
 
 CAT_REEMB_PARCIAL = "Reembolso parcial (proporción NO validada)"
@@ -980,7 +1028,8 @@ def resumen_corrida(plan: dict, elegidas: list[dict], r: dict) -> dict:
             "texto": f"nuevas: {n_int} · rechequeos: {r_int} · pendientes por tope: {pend_n + pend_r}"}
 
 
-def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahora: datetime | None = None, progreso: Callable[[str], None] = lambda t: None) -> dict:
+def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahora: datetime | None = None, progreso: Callable[[str], None] = lambda t: None,
+           avance: Callable[[dict], None] = lambda d: None) -> dict:
     ahora = ahora or datetime.now(timezone.utc)
     hoy = ahora.astimezone(_AR).date()
     filas = leer_filas(hoja)
@@ -1000,13 +1049,16 @@ def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahor
             elegidas.append(f)
             calls += max(len(f["ids"]), 1)
     progreso(f"{len(elegidas)} filas a consultar ({res['modo']})")
-    r = procesar(elegidas, cliente_ecom, mp, ahora, progreso, con_montos=prueba)
     dup = duplicadas_identicas(filas)
-    updates = aplicar_duplicadas(list(r["updates"]), dup)
+    volcar, escrito_previo = None, 0
+    if escribir and not prueba:
+        # Escritura por lotes DURANTE la corrida: las «No aplica» (no necesitan MP) y los encabezados primero; después, cada LOTE_CORRIDA filas resueltas.
+        res["columnas_agregadas"] = asegurar_columnas(hoja)
+        marca = ahora.astimezone(_AR).strftime("%Y-%m-%d %H:%M")
+        escrito_previo = escribir_columnas(hoja, [(f["fila"], {C_ESTADO: NO_APLICA, C_VERIF: marca}) for f in plan["no_aplica"]])
+        volcar = lambda lote: escribir_columnas(hoja, aplicar_duplicadas(list(lote), dup))  # noqa: E731
+    r = procesar(elegidas, cliente_ecom, mp, ahora, progreso, con_montos=prueba, volcar=volcar, avance=avance)
     res["duplicadas_identicas"] = {"filas": len(dup), "en_esta_corrida": sum(1 for f, _ in r["updates"] if f in dup)}
-    if not prueba:
-        for f in plan["no_aplica"]:
-            updates.append((f["fila"], {C_ESTADO: NO_APLICA, C_VERIF: ahora.astimezone(_AR).strftime("%Y-%m-%d %H:%M")}))
     res.update(consultadas=len(elegidas), con_resultado=len(r["updates"]), llamadas_mp=mp.llamadas, llamadas_ecom=(r["ecom"] or {}).get("paginas", 0), fallas=r["fallas"],
                sin_pago_en_ecom=len(r["sin_pago_en_ecom"]), pendientes_por_tope=r["pendientes_por_tope"], corte_429=r["corte_429"], ecom_fallos=r["ecom_fallos"])
     res["resumen_corrida"] = resumen_corrida(plan, elegidas, r)
@@ -1035,8 +1087,8 @@ def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahor
         res["escrito"] = 0
         res["aviso"] = "PRUEBA: no se escribió nada (ni encabezados). Validá estas filas contra el reporte de Liberaciones de MP antes de activar la escritura."
     elif escribir:
-        res["columnas_agregadas"] = asegurar_columnas(hoja)
-        res["escrito"] = escribir_columnas(hoja, updates)
+        res["escrito"] = escrito_previo + r["escritas_durante_la_corrida"]
+        res["escrito_en_lotes_durante_la_corrida"] = r["escritas_durante_la_corrida"]
         res["detalle_corto"] = r["detalle"][:50]
     else:
         res["escrito"] = 0
@@ -1239,16 +1291,21 @@ def lanzar(prueba: bool, origen: str = "manual", hoja_fn=None, ecom_fn=None, mp_
         if _estado["corriendo"]:
             return {"status": "ya_corriendo", **estado()}
         _estado.update(corriendo=True, modo="PRUEBA" if prueba else ("ESCRITURA" if escribir else "SIN ESCRIBIR"), inicio=datetime.now(timezone.utc).isoformat(), log=[f"Inicio ({origen})."],
-                       resultado=None, error=None)
+                       resultado=None, error=None, progreso=None, restaurado_de=None)
 
     def hilo():
         try:
-            r = correr((hoja_fn or _hoja_real)(), (ecom_fn or _ecom_real)(), ClienteMP(mp_get or mp_real()), escribir, prueba, progreso=lambda t: _estado["log"].append(t))
+            r = correr((hoja_fn or _hoja_real)(), (ecom_fn or _ecom_real)(), ClienteMP(mp_get or mp_real()), escribir, prueba, progreso=lambda t: _estado["log"].append(t),
+                       avance=lambda d: _estado.__setitem__("progreso", d))
             _estado["resultado"] = r
             _estado["log"].append(f"Listo: {r.get('con_resultado')} filas resueltas, {r.get('escrito')} escritas.")
+            if not prueba:
+                _guardar_ultima(r, _estado["modo"], _estado["inicio"])
         except Exception as e:  # noqa: BLE001 -- el motivo sin secretos
             _estado["error"] = f"{type(e).__name__}: {str(e)[:200]}"
             _estado["log"].append("Error: " + _estado["error"])
+            if not prueba:
+                _guardar_fallo(_estado["error"])
         finally:
             _estado["corriendo"] = False
     if sincrono:
@@ -1258,8 +1315,65 @@ def lanzar(prueba: bool, origen: str = "manual", hoja_fn=None, ecom_fn=None, mp_
     return {"status": "started", **estado()}
 
 
+# ── Persistencia del resultado de la última corrida (tabla `ml_foto`, módulo «mp_acred»): sobrevive a reinicios y deploys. Si la base no responde, no rompe nada. ──
+_NO_GUARDAR = ("muestra", "casos_especiales", "busqueda_casos")      # solo de la PRUEBA; pesan y no hacen falta para el resumen
+
+
+def _guardar_ultima(resultado: dict, modo: str | None, inicio: str | None) -> bool:
+    try:
+        import ml_foto
+        from rentabilidad import db as _db
+        payload = {k: v for k, v in resultado.items() if k not in _NO_GUARDAR}
+        payload["_corrida"] = {"modo": modo, "inicio": inicio}
+        with _db.sesion() as db:
+            ml_foto.guardar_exito(db, MODULO_FOTO, CUENTA_FOTO, "", payload, "completa", 0, 0, [])
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[mp_acreditacion] no se pudo guardar el resultado de la corrida: {type(e).__name__}")
+        return False
+
+
+def _guardar_fallo(mensaje: str) -> None:
+    try:
+        import ml_foto
+        from rentabilidad import db as _db
+        with _db.sesion() as db:
+            ml_foto.guardar_fallo(db, MODULO_FOTO, CUENTA_FOTO, "", mensaje)
+    except Exception as e:  # noqa: BLE001
+        print(f"[mp_acreditacion] no se pudo guardar el fallo de la corrida: {type(e).__name__}")
+
+
+def _cargar_ultima() -> dict | None:
+    """El resultado guardado de la última corrida real, o None (sin base, sin corridas o error)."""
+    try:
+        import ml_foto
+        from rentabilidad import db as _db
+        with _db.sesion() as db:
+            f = ml_foto.leer(db, MODULO_FOTO, CUENTA_FOTO, "")
+            if f is None or f.payload is None:
+                return None
+            return {"payload": dict(f.payload), "obtenido_en": f.obtenido_en.isoformat() + "Z" if f.obtenido_en else None}
+    except Exception as e:  # noqa: BLE001
+        print(f"[mp_acreditacion] no se pudo leer el resultado guardado: {type(e).__name__}")
+        return None
+
+
+def _restaurar_si_hace_falta() -> None:
+    """Tras un reinicio `_estado` está vacío: se rellena UNA vez con el resultado guardado (modo, inicio, «por hacer», resumen), marcado como guardado."""
+    if _estado["corriendo"] or _estado["resultado"] is not None or _estado.get("restaurado_de") or _estado.get("intento_restaurar"):
+        return
+    _estado["intento_restaurar"] = True
+    g = _cargar_ultima()
+    if not g:
+        return
+    meta = g["payload"].pop("_corrida", {}) or {}
+    _estado.update(resultado=g["payload"], modo=meta.get("modo") or g["payload"].get("modo"), inicio=meta.get("inicio"), restaurado_de=g["obtenido_en"])
+
+
 def estado() -> dict:
+    _restaurar_si_hace_falta()
     return {"corriendo": _estado["corriendo"], "modo": _estado["modo"], "inicio": _estado["inicio"], "log": _estado["log"][-30:], "resultado": _estado["resultado"], "error": _estado["error"],
+            "progreso": _estado.get("progreso"), "resultado_guardado_de": _estado.get("restaurado_de"),
             "escritura_habilitada": escritura_habilitada(), "automatica": auto_activa()}
 
 
