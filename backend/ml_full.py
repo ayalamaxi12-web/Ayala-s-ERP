@@ -3,7 +3,7 @@ Conciliación de stock Full — Mercado Libre vs depósito Full de Ecom.
 
 Fase 6 de `docs/00_LEEME_PRIMERO.md`, detallada en
 `docs/business/COMERCIAL/canales/mercadolibre/03_MODULO_FULL.md`. Reemplaza
-la planilla `FULL_TABLA_OPERATIVA.xlsx` (bajada de reportes a mano) por una
+la planilla `FULL_TABLA_OPERATIVA.xlsx` (ya no está en el repo; bajada de reportes a mano) por una
 consulta en vivo. **Solo lectura** — no escribe a ningún canal ni a Ecom
 (la puerta de escritura del dominio Comercial sigue cerrada, ver
 `docs/business/COMERCIAL/00_LEEME.md` §5; esto no la necesita).

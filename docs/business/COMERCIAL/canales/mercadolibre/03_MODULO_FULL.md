@@ -341,7 +341,7 @@ La planilla actual solo cubre IT, y eso es una limitación que hay que resolver.
 
 ## 5. Lo que la planilla ya calcula y el sistema tiene que replicar
 
-La planilla `FULL_TABLA_OPERATIVA.xlsx` es la especificación funcional. Está toda en fórmulas,
+La planilla `FULL_TABLA_OPERATIVA.xlsx` (sacada del repo por contener datos comerciales; las fórmulas están replicadas en `backend/ml_full.py`) fue la especificación funcional. Está toda en fórmulas,
 así que la lógica se puede leer directo de las celdas. Lo esencial:
 
 ```

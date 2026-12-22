@@ -8,7 +8,7 @@ cuando llega, se reemplazan por estos valores reales y se recalcula la
 rentabilidad (`persistencia.aplicar_liquidacion_fravega`).
 
 Estructura real del archivo (verificada contra `Liq-al-15062026.xlsx`,
-período 01/06→15/06/2026, y `liquidacion actual.xlsx`, 16/07→31/07/2026):
+período 01/06→15/06/2026, y una segunda liquidación, 16/07→31/07/2026; los Excel ya no están en el repo):
 
 - Pestaña `Totales`: pares etiqueta/valor (`Liquidación desde:`,
   `Total Comisiones  (1)`, `Total Servicios logísticos - Fee (2)`...) —
