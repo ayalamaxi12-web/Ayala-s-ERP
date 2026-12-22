@@ -19,8 +19,10 @@ from .extraer import API, BORDES_VISITAS, Extractor
 from .http_ml import describir, limpiar, motivo
 
 MUESTRA = 5
-# (last, unit) a probar en `/items/{id}/visits/time_window`: 90/180/365/730 días y 12/24 meses.
-VENTANAS_PRUEBA = ((90, "day"), (180, "day"), (365, "day"), (730, "day"), (12, "month"), (24, "month"))
+# (last, unit) a probar en `/items/{id}/visits/time_window`. ML (confirmado con esta misma prueba) responde 400 «should be smaller or equal to 150 days» para last=180/365/730 y, con
+# unit=month, interpreta el número como DÍAS: ninguna ventana de este endpoint puede pasar de 150 días (`MAX_DIAS_VENTANA_VISITAS`). Por eso solo se prueban 30/90/150 días.
+MAX_DIAS_VENTANA_VISITAS = 150
+VENTANAS_PRUEBA = ((30, "day"), (90, "day"), (MAX_DIAS_VENTANA_VISITAS, "day"))
 
 
 def _describir_ventana(d) -> str:

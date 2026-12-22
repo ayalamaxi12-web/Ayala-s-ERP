@@ -11,6 +11,10 @@ class Resp:
         self.status_code, self._b, self.text = code, body, str(body or "")
         self.headers = {}
 
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(str(self.status_code), response=self)
+
     def json(self):
         if self._b is None:
             raise ValueError("sin json")
@@ -21,10 +25,11 @@ def e410(msg="resource gone"):
     return MLGone("https://api.mercadolibre.com/items", Resp(410, {"message": msg, "error": "gone"}))
 
 
-@pytest.fixture(autouse=True)
-def limpiar(monkeypatch):
-    ml_full._ELIMINADAS.clear()
-    ml_full._SIN_PERMISO.clear()
+def e410_nginx():
+    """El 410 real de ML al retirar el multiget: una página HTML de nginx, no JSON."""
+    r = Resp(410, None)
+    r.text = "<html><head><title>410 Gone</title></head><body><center><h1>410 Gone</h1></center><hr><center>nginx</center></body></html>"
+    return MLGone("https://api.mercadolibre.com/items", r)
 
 
 def cliente(get):
@@ -39,7 +44,9 @@ def get_con_borradas(borradas, multiget_retirado=False):
         if url.endswith("/items"):
             llamadas["multi"] += 1
             ids = params["ids"].split(",")
-            if multiget_retirado or any(i in borradas for i in ids):
+            if multiget_retirado:
+                raise e410_nginx()
+            if any(i in borradas for i in ids):
                 raise e410()
             return [{"code": 200, "body": {"id": i, "title": "t"}} for i in ids]
         iid = url.rsplit("/", 1)[1]
@@ -64,19 +71,109 @@ def test_un_id_eliminado_se_aisla_y_el_resto_se_lee():
     assert get.llamadas["multi"] < 20                                                  # se aisló partiendo a la mitad, no ítem por ítem
 
 
-def test_si_el_multiget_esta_retirado_se_lee_item_por_item():
+def test_si_el_multiget_esta_retirado_va_directo_item_por_item_sin_partir_lotes():
     get = get_con_borradas(set(), multiget_retirado=True)
     ml = cliente(get)
     r = items_multiget(ml, IDS, "IT", "id,title")
-    assert sorted(x["body"]["id"] for x in r) == sorted(IDS) and ml.items_sin_acceso == []
-    assert ml.__dict__["_multiget_410"] is True and all(set(x["body"]) <= {"id", "title"} for x in r)      # recortado a los campos pedidos
-    antes = get.llamadas["multi"]
+    assert [x["body"]["id"] for x in r] == IDS and ml.items_sin_acceso == []          # mismo orden que el lote
+    assert get.llamadas["multi"] == 1 and get.llamadas["suelto"] == 20                  # UN solo intento de multiget (no se parte): después, un pedido por ítem
+    assert ml_full.multiget_retirado() and all(set(x["body"]) <= {"id", "title"} for x in r)      # marcado en memoria y recortado a los campos pedidos
     items_multiget(ml, IDS[:5], "IT", "id,title")                                        # el siguiente lote ya no intenta el multiget
-    assert get.llamadas["multi"] == antes
+    assert get.llamadas["multi"] == 1 and get.llamadas["suelto"] == 25
+
+
+def test_la_marca_dura_una_hora_y_despues_se_reprueba_con_un_solo_lote():
+    get = get_con_borradas(set(), multiget_retirado=True)
+    ml = cliente(get)
+    t = [1000.0]
+    reloj = lambda: t[0]  # noqa: E731
+    items_multiget(ml, IDS[:4], "IT", "id", reloj=reloj)
+    assert get.llamadas["multi"] == 1
+    t[0] += 3599
+    items_multiget(ml, IDS[4:8], "IT", "id", reloj=reloj)
+    assert get.llamadas["multi"] == 1                                                    # todavía vigente
+    t[0] += 2
+    items_multiget(ml, IDS[8:12], "IT", "id", reloj=reloj)
+    assert get.llamadas["multi"] == 2                                                    # vencida: UNA reprueba, sigue retirado → otra hora
+    items_multiget(ml, IDS[12:16], "IT", "id", reloj=reloj)
+    assert get.llamadas["multi"] == 2 and ml_full.multiget_retirado(reloj)
+
+
+def test_si_en_la_reprueba_el_multiget_vuelve_se_borra_la_marca():
+    estado = {"retirado": True}
+
+    def get(url, params, headers):
+        if url.endswith("/items"):
+            if estado["retirado"]:
+                raise e410_nginx()
+            return [{"code": 200, "body": {"id": i}} for i in params["ids"].split(",")]
+        return {"id": url.rsplit("/", 1)[1]}
+    ml = cliente(get)
+    t = [0.0]
+    reloj = lambda: t[0]  # noqa: E731
+    items_multiget(ml, IDS[:3], "IT", "id", reloj=reloj)
+    assert ml_full.multiget_retirado(reloj)
+    estado["retirado"] = False
+    t[0] += 4000
+    r = items_multiget(ml, IDS[3:6], "IT", "id", reloj=reloj)
+    assert len(r) == 3 and not ml_full.multiget_retirado(reloj) and not ml_full._MULTIGET["marcado"]
+
+
+def test_solo_un_hilo_reprueba_mientras_los_demas_siguen_por_item():
+    ml_full.marcar_multiget_retirado("x", reloj=lambda: 0.0)
+    assert ml_full._usar_multiget(lambda: 4000.0) is True and ml_full._usar_multiget(lambda: 4001.0) is False
+    assert ml_full._usar_multiget(lambda: 4000.0 + ml_full.REPRUEBA_MAX_SEG + 1) is True          # si el que prueba no informa, otro puede
+
+
+def test_se_lee_con_varios_hilos_pero_no_mas_que_el_tope(monkeypatch):
+    import threading
+    import time
+    hilos, activos, pico = set(), [0], [0]
+    cerrojo = threading.Lock()
+
+    def get(url, params, headers):
+        if url.endswith("/items"):
+            raise e410_nginx()
+        with cerrojo:
+            hilos.add(threading.current_thread().name)
+            activos[0] += 1
+            pico[0] = max(pico[0], activos[0])
+        time.sleep(0.02)
+        with cerrojo:
+            activos[0] -= 1
+        return {"id": url.rsplit("/", 1)[1]}
+    monkeypatch.setattr(ml_full, "HILOS_ITEM", 5)
+    r = items_multiget(cliente(get), IDS, "IT", "id")
+    assert [x["body"]["id"] for x in r] == IDS and 2 <= pico[0] <= 5 and len(hilos) <= 5
+
+
+def test_un_429_enfria_a_todos_los_hilos(monkeypatch):
+    llamadas = []
+    respuestas = [Resp(429, {"message": "slow down"}), Resp(200, {"id": "MLA1"})]
+
+    class R429(Resp):
+        def __init__(self):
+            super().__init__(429, {})
+            self.headers = {"Retry-After": "3"}
+    monkeypatch.setattr(ml_full.requests, "get", lambda *a, **k: (llamadas.append(1), R429() if len(llamadas) == 1 else Resp(200, {"id": "MLA1"}))[1])
+    dormidas = []
+    visto = []
+    orig = ml_full.time.sleep
+    monkeypatch.setattr(ml_full.time, "sleep", lambda x: (visto.append(ml_full._frio_hasta[0] - ml_full.time.monotonic()), dormidas.append(x))[1])
+    ml_full._get_real("https://api.mercadolibre.com/items/MLA1", {}, {})
+    assert dormidas == [3.0] and visto[0] > 2                       # mientras este hilo duerme, `_frio_hasta` frena a los demás en `_esperar_turno`
+    assert ml_full._frio_hasta[0] == 0.0                            # y al terminar no queda un enfriamiento colgado
+
+
+def test_el_mensaje_del_410_de_nginx_es_claro_y_no_lleva_ids():
+    e = e410_nginx()
+    assert "nginx" in str(e) and "retirado" in str(e) and "?ids" not in str(e)
 
 
 def test_el_freno_corta_con_un_mensaje_claro_si_todo_da_410():
     def get(url, params, headers):
+        if url.endswith("/items"):
+            raise e410_nginx()
         raise e410("endpoint retired")
     ml = cliente(get)
     with pytest.raises(MLEndpointRetirado) as e:

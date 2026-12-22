@@ -33,3 +33,17 @@ def _sin_memoria_de_403(monkeypatch):
     """La memoria de publicaciones «sin permiso» (`ml_full._SIN_PERMISO`) es de proceso: cada test arranca sin ella."""
     import ml_full
     ml_full._SIN_PERMISO.clear()
+
+
+@pytest.fixture(autouse=True)
+def _multiget_de_ml_limpio():
+    """La marca «multiget de ML retirado» y las publicaciones recordadas (403/410) son estado del proceso: cada test arranca sin ellas."""
+    import ml_full
+    def limpiar():
+        ml_full._MULTIGET.update(hasta=0.0, motivo="", marcado=False, prueba_desde=None)
+        ml_full._ELIMINADAS.clear()
+        ml_full._SIN_PERMISO.clear()
+        ml_full._frio_hasta[0] = 0.0
+    limpiar()
+    yield
+    limpiar()

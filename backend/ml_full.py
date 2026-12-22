@@ -44,6 +44,7 @@ Lado Ecom, descubierto por introspección GraphQL contra la cuenta real
 from __future__ import annotations
 
 import threading
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -101,6 +102,18 @@ def motivo_ml(r_o_e) -> str:
     return t[:200]
 
 
+def es_respuesta_html(r_o_e) -> bool:
+    """True si la respuesta no es JSON (p. ej. la página HTML «410 Gone» de nginx que devuelve ML cuando retira un endpoint)."""
+    r = getattr(r_o_e, "response", r_o_e)
+    if r is None:
+        return False
+    try:
+        r.json()
+        return False
+    except Exception:  # noqa: BLE001
+        return True
+
+
 class MLGone(requests.HTTPError):
     """ML respondió 410 (Gone): el recurso o el parámetro está retirado, o la publicación fue eliminada. Es un `requests.HTTPError` con `response.status_code == 410`.
     Lleva SOLO el endpoint (sin ids) y el mensaje de ML (sin ids ni tokens)."""
@@ -108,7 +121,7 @@ class MLGone(requests.HTTPError):
     def __init__(self, url: str, response=None):
         ruta = re.sub(r"^https?://[^/]+", "", url.split("?")[0])
         ruta = re.sub(r"/[A-Z]{2,}\d{6,}|/\d{5,}", "/{id}", ruta)
-        self.motivo = motivo_ml(response) if response is not None else ""
+        self.motivo = (motivo_ml(response) or ("nginx devolvió una página HTML «410 Gone» (endpoint retirado)" if es_respuesta_html(response) else "")) if response is not None else ""
         super().__init__(f"Mercado Libre respondió 410 (Gone: retirado o eliminado) en {ruta}" + (f": {self.motivo}" if self.motivo else ""), response=response)
         self.ruta = ruta
 
@@ -126,13 +139,14 @@ REINTENTOS = 6            # 1 intento + 5 reintentos con espera creciente (2, 4,
 ESPERA_MAX_SEG = 60.0
 _puerta = threading.Lock()
 _ultimo_pedido = {"general": 0.0, "ops": 0.0}
+_frio_hasta = [0.0]      # time.monotonic() hasta el que TODOS los hilos esperan después de un 429/503 (si uno recibe «frená», los demás no siguen pidiendo)
 
 
 def _esperar_turno(url: str) -> None:
     clase = "ops" if "operations/search" in url else "general"
     pausa = PAUSA_OPS_SEG if clase == "ops" else PAUSA_GENERAL_SEG
     with _puerta:
-        falta = _ultimo_pedido[clase] + pausa - time.monotonic()
+        falta = max(_ultimo_pedido[clase] + pausa, _frio_hasta[0]) - time.monotonic()
         if falta > 0:
             time.sleep(falta)
         _ultimo_pedido[clase] = time.monotonic()
@@ -171,7 +185,12 @@ def _get_real(url: str, params: dict, headers: dict):
         if r.status_code in (429, 503):
             ultimo = r.status_code
             if intento < REINTENTOS - 1:
-                time.sleep(_espera_reintento(r, intento))
+                espera = _espera_reintento(r, intento)
+                mio = time.monotonic() + espera
+                _frio_hasta[0] = max(_frio_hasta[0], mio)                            # los demás hilos también esperan (se aplica en `_esperar_turno`)
+                time.sleep(espera)
+                if _frio_hasta[0] == mio:                                           # nadie lo extendió: ya pasó, este hilo no espera dos veces
+                    _frio_hasta[0] = 0.0
                 continue
             raise MLCuotaAgotada(ultimo)
         if r.status_code == 400:
@@ -198,7 +217,46 @@ _SIN_PERMISO: dict[str, float] = {}      # item_id -> cuándo dio 403 aislado (d
 MOTIVO_403 = "ML respondió 403 (sin acceso a esta publicación)"
 MOTIVO_410 = "ML respondió 410 (publicación eliminada o retirada)"
 LIMITE_410_SEGUIDOS = 10                   # publicaciones seguidas con 410 también por ítem, sin ninguna lectura buena en el medio → se corta con MLEndpointRetirado
-_ELIMINADAS: dict[str, float] = {}         # item_id -> cuándo dio 410 aislado (de este proceso); no se vuelve a probar durante TTL_SIN_PERMISO_SEG
+_ELIMINADAS: dict[str, float] = {}
+# ML RETIRÓ el multiget `GET /items?ids=` (410 Gone de nginx, confirmado con «Probar conexión»; `GET /items/{id}` suelto sigue en 200). Al primer 410 de nginx se marca en memoria (de este proceso)
+# y se lee ítem por ítem con pocos hilos; pasada la hora se reprueba con UN solo lote (mientras prueba, los demás siguen por ítem): si responde, vuelve el multiget; si da 410, otra hora.
+MULTIGET_TTL_SEG = 3600
+HILOS_ITEM = max(1, min(8, int(os.getenv("ML_ITEM_HILOS", "6"))))     # hilos para leer ítem por ítem (5 a 8); el ritmo real lo marca `PAUSA_GENERAL_SEG` de `_esperar_turno`
+_MULTIGET = {"hasta": 0.0, "motivo": "", "marcado": False, "prueba_desde": None}
+_mg_lock = threading.Lock()
+REPRUEBA_MAX_SEG = 120      # si el hilo que reprueba no informa en este tiempo, otro puede reprobar
+
+
+def multiget_retirado(reloj=time.time) -> bool:
+    """True mientras la marca «multiget retirado» esté vigente."""
+    return reloj() < _MULTIGET["hasta"]
+
+
+def marcar_multiget_retirado(motivo: str = "", reloj=time.time) -> None:
+    with _mg_lock:
+        _MULTIGET.update(hasta=reloj() + MULTIGET_TTL_SEG, motivo=motivo or _MULTIGET["motivo"], marcado=True, prueba_desde=None)
+
+
+def _usar_multiget(reloj=time.time) -> bool:
+    """¿Se puede intentar el multiget? No mientras la marca esté vigente. Vencida la hora, UN solo hilo hace la reprueba (los demás siguen por ítem hasta que informe)."""
+    with _mg_lock:
+        ahora = reloj()
+        if ahora < _MULTIGET["hasta"]:
+            return False
+        if not _MULTIGET["marcado"]:
+            return True
+        desde = _MULTIGET["prueba_desde"]
+        if desde is not None and ahora - desde < REPRUEBA_MAX_SEG:
+            return False
+        _MULTIGET["prueba_desde"] = ahora
+        return True
+
+
+def _multiget_respondio() -> None:
+    """El multiget respondió bien (p. ej. en la reprueba): se borra la marca."""
+    with _mg_lock:
+        if _MULTIGET["marcado"]:
+            _MULTIGET.update(hasta=0.0, marcado=False, prueba_desde=None)
 
 
 def _es_403(e: BaseException) -> bool:
@@ -210,27 +268,32 @@ def _es_410(e: BaseException) -> bool:
 
 
 def items_multiget(ml, lote: list[str], cuenta: str, campos: str, headers: dict | None = None, *, reloj=time.time) -> list:
-    """`GET /items?ids=` de un lote (hasta 20) con `attributes=campos` (el cliente lo saca y recorta: ver `ml_items_compat`). Devuelve la lista de entradas como ML ({code, body}).
-    `ml` es cualquier cliente con `_get` y `_token` (MLFullClient y derivados, o un doble de pruebas). Las publicaciones que ML no deja leer quedan en `ml.items_sin_acceso`
-    ([{item_id, cuenta, motivo, codigo}]), sin repetirse: 403 (sin permiso) y 410 (eliminada o retirada).
-    410 en el lote: se parte a la mitad hasta aislar el id y ese se pide con `GET /items/{id}` (sirve aunque el multiget esté retirado); si las DOS mitades dan 410 no es un id suelto
-    sino el multiget, y el resto de la lectura de este cliente va ítem por ítem. Freno: `LIMITE_410_SEGUIDOS` ítems seguidos con 410 sin ninguna lectura buena → `MLEndpointRetirado`."""
+    """Lectura de publicaciones por lote (hasta 20) con los campos `campos`. Devuelve la lista de entradas como el multiget de ML ({code, body}), recortadas a `campos`.
+    ÚNICA puerta para todos los módulos (Motor, Operador, Full, Candidatos, Cyber, Competencia, Campañas…).
+    ML RETIRÓ `GET /items?ids=` (410 Gone de nginx): al primer 410 de nginx se marca «multiget retirado» (en memoria, una hora, ver `MULTIGET_TTL_SEG`) y se lee `GET /items/{id}`
+    por ítem con `HILOS_ITEM` hilos; vencida la hora se reprueba con un solo lote. Los 429 los maneja `_get_real` (espera y enfría a todos los hilos).
+    `ml` es cualquier cliente con `_get` y `_token`. Las publicaciones que ML no deja leer quedan en `ml.items_sin_acceso` ([{item_id, cuenta, motivo, codigo}]), sin repetirse:
+    403 (sin permiso; se prueba con el token de la otra cuenta) y 410/404 (eliminada o retirada). Un 410 con JSON (no nginx) en el multiget se aísla partiendo el lote.
+    Freno: `LIMITE_410_SEGUIDOS` ítems seguidos con 410 sin ninguna lectura buena → `MLEndpointRetirado` con el mensaje de ML."""
     anotadas = ml.__dict__.setdefault("items_sin_acceso", [])
     if "_presupuesto_items_403" not in ml.__dict__:
         ml.__dict__["_presupuesto_items_403"] = PRESUPUESTO_ITEMS_403
     ml.__dict__.setdefault("_presupuesto_items_410", PRESUPUESTO_ITEMS_403)
     ml.__dict__.setdefault("_gone_seguidos", 0)
+    trabado = ml.__dict__.setdefault("_lock_items", threading.Lock())
     headers = headers or {"Authorization": f"Bearer {ml._token(cuenta)}"}
     ya = {x["item_id"] for x in anotadas}
     campos_lista = [c.strip() for c in str(campos).split(",") if c.strip()]
 
     def anotar(iid: str, motivo: str, codigo: int = 403) -> None:
-        if iid not in ya:
-            ya.add(iid)
-            anotadas.append({"item_id": iid, "cuenta": cuenta, "motivo": motivo, **({"codigo": codigo} if codigo != 403 else {})})   # los 403 conservan su forma de siempre
+        with trabado:
+            if iid not in ya:
+                ya.add(iid)
+                anotadas.append({"item_id": iid, "cuenta": cuenta, "motivo": motivo, **({"codigo": codigo} if codigo != 403 else {})})   # los 403 conservan su forma de siempre
 
     def bien() -> None:
-        ml.__dict__["_gone_seguidos"] = 0
+        with trabado:
+            ml.__dict__["_gone_seguidos"] = 0
 
     ahora = reloj()
     sanos = []
@@ -249,33 +312,56 @@ def items_multiget(ml, lote: list[str], cuenta: str, campos: str, headers: dict 
 
     def suelto(iid: str) -> list:
         """Una publicación con `GET /items/{id}` (no depende del multiget). 410/404 → eliminada; 403 → se prueba con el token de la otra cuenta."""
-        for hdrs in [headers] + [None] * len(otras):
-            if hdrs is None:
-                continue
+        hdrs_lista = [headers]
+        for otra in otras:
+            try:
+                hdrs_lista.append({"Authorization": f"Bearer {ml._token(otra)}"})
+            except Exception:  # noqa: BLE001 -- sin token de la otra cuenta: se sigue sin él
+                pass
+        for k, hdrs in enumerate(hdrs_lista):
             try:
                 d = ml._get(f"https://api.mercadolibre.com/items/{iid}", {}, hdrs)
             except requests.HTTPError as e:
                 st = getattr(getattr(e, "response", None), "status_code", None)
                 if _es_410(e) or st == 404:
+                    motivo = getattr(e, "motivo", "") or motivo_ml(e)
                     _ELIMINADAS[iid] = reloj()
-                    anotar(iid, MOTIVO_410 + (f": {getattr(e, 'motivo', '') or motivo_ml(e)}" if (getattr(e, 'motivo', '') or motivo_ml(e)) else ""), 410)
-                    ml.__dict__["_gone_seguidos"] += 1
-                    if ml.__dict__["_gone_seguidos"] >= LIMITE_410_SEGUIDOS:
+                    anotar(iid, MOTIVO_410 + (f": {motivo}" if motivo else ""), 410)
+                    with trabado:
+                        ml.__dict__["_gone_seguidos"] += 1
+                        n = ml.__dict__["_gone_seguidos"]
+                    if n >= LIMITE_410_SEGUIDOS:
                         raise MLEndpointRetirado(f"ML respondió 410 en {LIMITE_410_SEGUIDOS} publicaciones seguidas, también pidiéndolas una por una, sin ninguna lectura buena en el medio: "
-                                                 f"es probable que haya retirado el endpoint y no que estén eliminadas. Mensaje de ML: {getattr(e, 'motivo', '') or motivo_ml(e) or 'sin mensaje'}") from e
+                                                 f"es probable que haya retirado el endpoint y no que estén eliminadas. Mensaje de ML: {motivo or 'sin mensaje'}") from e
                     return []
                 if not _es_403(e):
                     raise
                 continue
             bien()
             if isinstance(d, dict) and campos_lista:
-                d = {k: d[k] for k in campos_lista if k in d}
+                d = {k2: d[k2] for k2 in campos_lista if k2 in d}
             return [{"code": 200, "body": d}]
         _SIN_PERMISO[iid] = reloj()
         anotar(iid, MOTIVO_403)
         return []
 
-    def en_410(ids: list[str]) -> list:
+    def por_item(ids: list[str]) -> list:
+        """Ítem por ítem con pocos hilos (el ritmo lo ordena `_esperar_turno`; un 429 enfría a todos). El orden de la respuesta es el de `ids`."""
+        if len(ids) <= 1 or HILOS_ITEM <= 1:
+            return [x for iid in ids for x in suelto(iid)]
+        from concurrent.futures import ThreadPoolExecutor
+        ex = ThreadPoolExecutor(max_workers=min(HILOS_ITEM, len(ids)), thread_name_prefix="ml-item")
+        try:
+            futs = [ex.submit(suelto, iid) for iid in ids]
+            out: list = []
+            for f in futs:
+                out += f.result()
+            return out
+        finally:
+            ex.shutdown(wait=True, cancel_futures=True)         # ante un error (freno, cuota) no se siguen lanzando los pendientes
+
+    def en_410_json(ids: list[str]) -> list:
+        """410 del multiget con cuerpo JSON de ML (no el nginx de «retirado»): se parte a la mitad hasta aislar el id eliminado."""
         if len(ids) == 1:
             return suelto(ids[0])
         if ml.__dict__["_presupuesto_items_410"] <= 0:
@@ -297,23 +383,27 @@ def items_multiget(ml, lote: list[str], cuenta: str, campos: str, headers: dict 
                     res += leer(mitad)
                 else:
                     raise
-        if len(fallan) == 2 and len(ids) >= 4:
-            ml.__dict__["_multiget_410"] = True            # las dos mitades dan 410: no es un id suelto, es el multiget → de acá en adelante ítem por ítem
-            ml.__dict__["_motivo_410"] = motivo_ml(ultimo_410)
+        if len(fallan) == 2 and len(ids) >= 4:                 # las dos mitades dan 410: no es un id suelto, es el multiget
+            marcar_multiget_retirado(motivo_ml(ultimo_410), reloj)
+            return res + por_item([i for mitad in fallan for i in mitad])
         for mitad in fallan:
-            res += en_410(mitad) if not ml.__dict__.get("_multiget_410") else [x for iid in mitad for x in suelto(iid)]
+            res += en_410_json(mitad)
         return res
 
     def leer(ids: list[str]) -> list:
-        if ml.__dict__.get("_multiget_410") and len(ids) > 1:
-            return [x for iid in ids for x in suelto(iid)]
+        if len(ids) > 1 and not _usar_multiget(reloj):
+            return por_item(ids)                                 # multiget retirado (o reprobando en otro hilo): directo ítem por ítem
         try:
             r = pedir(ids, headers)
             bien()
+            _multiget_respondio()
             return r
         except requests.HTTPError as e:
             if _es_410(e):
-                return en_410(ids)
+                if es_respuesta_html(e) or len(ids) == 1:
+                    marcar_multiget_retirado(getattr(e, "motivo", "") or motivo_ml(e), reloj)
+                    return por_item(ids)
+                return en_410_json(ids)
             if not _es_403(e):
                 raise
         if len(ids) == 1:

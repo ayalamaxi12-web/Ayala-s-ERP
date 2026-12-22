@@ -537,8 +537,10 @@ def test_probar_conexion_muestra_cada_etapa_sin_tokens(sf, sim):
     assert len(por_pub) == 5 and sum(1 for f in por_pub if f["http"] == 403) == 1
     assert not any("attributes=" in f["pedido"] for f in r["filas"])                         # el pedido de lote ya no lleva attributes
     vent = [f for f in r["filas"] if f["etapa"] == "visitas-ventana"]
-    assert {f["pedido"].split("?")[-1] for f in vent if "last=" in f["pedido"]} >= {"last=90&unit=day", "last=730&unit=day", "last=12&unit=month", "last=24&unit=month"}
+    assert {f["pedido"].split("?")[-1] for f in vent if "last=" in f["pedido"] and "CONTROL" not in f["pedido"]} == {"last=30&unit=day", "last=90&unit=day", "last=150&unit=day"}
     assert any("CONTROL" in f["pedido"] for f in vent)
+    from reestructura_ml.prueba import MAX_DIAS_VENTANA_VISITAS, VENTANAS_PRUEBA
+    assert all(n <= MAX_DIAS_VENTANA_VISITAS for n, _ in VENTANAS_PRUEBA) and all(u == "day" for _, u in VENTANAS_PRUEBA)      # ML: máximo 150 días y «month» se lee como días
     assert r["ok"] is False and any("HTTP 403" in c for c in r["conclusion"]) and any("HTTP 404" in c and "alternativa" not in c for c in r["conclusion"])
     assert TOKEN_FALSO not in _json.dumps(r)
 
@@ -864,3 +866,33 @@ def test_reintentar_fallos_completa_visitas_parciales_y_baja_vinculos(sf, sim):
                                                               vinculos_fn=lambda iid: (vinc.append(iid), None)[1]))
     r1 = PEND.resumen(PEND.calcular(AlmacenDB(sf, cid), ("IT",)))["IT"]
     assert r1["visitas_parciales"] == 0 and r1["visitas_ventana_2_anios"] == 0 and vinc            # visitas completas y después bajó la etapa de vínculos
+
+
+def test_ninguna_ventana_de_visitas_pasa_de_150_dias():
+    from reestructura_ml.extraer import BORDES_VISITAS
+    from reestructura_ml.prueba import MAX_DIAS_VENTANA_VISITAS
+    assert max(b - a for a, b in zip(BORDES_VISITAS, BORDES_VISITAS[1:])) <= MAX_DIAS_VENTANA_VISITAS          # tramos de ~90 días (date_from/date_to), todos dentro del límite de ML
+
+
+def test_multiget_retirado_410_nginx_se_lee_publicacion_por_publicacion_sin_anotar_fallos(sf, sim):
+    """ML retiró `GET /items?ids=` (410 Gone de nginx, HTML): se marca «retirado», se baja todo por `/items/{id}` y NO queda ningún fallo ni se corta la etapa."""
+    import ml_full
+    import requests as rq
+    cid = _nueva(sf, pasos=("items",), cuentas=("IT",))
+    pedidos = []
+
+    class Html410(_R):
+        def json(self):
+            raise ValueError("html")
+
+    def get(url, params, headers):
+        pedidos.append(url)
+        if url.endswith("/items") and "ids" in params:
+            raise ml_full.MLGone(url, Html410(410, "<html><center>nginx</center></html>"))
+        if re.search(r"/items/[A-Z]{3}\d+$", url):
+            return sim(f"{API}/items", {"ids": url.rsplit("/", 1)[-1]}, headers)[0]["body"]
+        return sim(url, params, headers)
+    S.ejecutar(sf, cid, get_fn=get, token_fn=lambda c: "x", pausa=0, enfriamiento=0, log=NADA)
+    assert _cant(sf, RmlPublicacion, corrida_id=cid) == 12 and S.estado(sf, cid)["corrida"]["estado"] == "completa"
+    assert _cant(sf, RmlFallo, corrida_id=cid) == 0 and ml_full.multiget_retirado()
+    assert sum(1 for u in pedidos if u.endswith("/items")) == 1                                    # UN solo intento de multiget; el resto, por publicación
