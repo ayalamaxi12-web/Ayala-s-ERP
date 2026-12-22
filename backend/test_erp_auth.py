@@ -211,3 +211,93 @@ def test_auth_check_con_clave_activa(cliente, con_clave):
 def test_auth_check_permisivo(cliente, sin_clave):
     r = cliente.post("/auth/check")
     assert r.status_code == 200 and r.json() == {"ok": True, "clave_activa": False}
+
+
+# ── /ml-proxy/all-ids y /ml-proxy/visits exigen clave; modo aviso de los demás GET abiertos ──
+
+@pytest.mark.parametrize("path", ["/ml-proxy/all-ids/115764017", "/ml-proxy/visits", "/ml-proxy/all-ids"])
+def test_ml_proxy_subrutas_get_exigen_clave(path):
+    assert requiere_clave("GET", path)
+
+
+def test_ml_proxy_no_atrapa_rutas_parecidas():
+    assert not requiere_clave("GET", "/ml-proxyx")
+
+
+def test_all_ids_y_visits_dan_401_sin_clave_con_clave_activa(cliente, con_clave):
+    assert cliente.get("/ml-proxy/all-ids/1").status_code == 401
+    assert cliente.get("/ml-proxy/visits?ids=MLA1").status_code == 401
+    assert cliente.get("/ml-proxy/visits?ids=MLA1", headers={"X-ERP-Key": "mala"}).status_code == 401
+
+
+def test_all_ids_y_visits_con_clave_pasan_el_middleware(cliente, con_clave, monkeypatch):
+    import requests
+    monkeypatch.setattr(requests, "get", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("sin red")))
+    for ruta in ("/ml-proxy/visits?ids=MLA1", "/ml-proxy/all-ids/1"):
+        assert cliente.get(ruta, headers={"X-ERP-Key": CLAVE}).status_code != 401
+
+
+def test_es_get_de_aviso():
+    from erp_auth import es_get_de_aviso
+    for ok in ("/rentabilidad/pricing/skus", "/ayala-core/motor-lote", "/jobs", "/ml-full/foto/reposicion", "/limpieza-ml/resumen"):
+        assert es_get_de_aviso("GET", ok), ok
+    for no in ("/", "/health", "/tc/bna", "/ml/auth/login", "/auth/yo", "/auth/usuarios", "/rentabilidad/reporte/ecom/diario",
+               "/picking/pedidos", "/ml-proxy/visits", "/ml/token"):
+        assert not es_get_de_aviso("GET", no), no
+    assert not es_get_de_aviso("POST", "/rentabilidad/pricing/skus")
+
+
+def _limpiar_avisos(monkeypatch):
+    import erp_auth
+    monkeypatch.setattr(erp_auth, "_avisados_get", set())
+
+
+def test_aviso_loguea_get_abierto_sin_clave_y_responde_igual(cliente, con_clave, capsys, monkeypatch):
+    _limpiar_avisos(monkeypatch)
+    r = cliente.get("/criterios", headers={"Origin": "https://ayalamaxi12-web.github.io", "User-Agent": "n8n/1.2 (flow)"})
+    assert r.status_code != 401                                      # el aviso NO bloquea
+    salida = capsys.readouterr().out
+    assert "[auth] AVISO GET" in salida and "/criterios" in salida and "cliente=n8n" in salida and "clave=ausente" in salida
+    assert "1.2" not in salida                                       # solo la familia del cliente, no la versión
+
+
+def test_aviso_marca_clave_invalida_y_no_loguea_la_clave(cliente, con_clave, capsys, monkeypatch):
+    _limpiar_avisos(monkeypatch)
+    cliente.get("/criterios/ml", headers={"X-ERP-Key": "intento-secreto-xyz"})
+    salida = capsys.readouterr().out
+    assert "clave=invalida" in salida and "intento-secreto-xyz" not in salida
+
+
+def test_aviso_no_loguea_con_clave_valida(cliente, con_clave, capsys, monkeypatch):
+    _limpiar_avisos(monkeypatch)
+    cliente.get("/criterios", headers={"X-ERP-Key": CLAVE})
+    assert "AVISO GET" not in capsys.readouterr().out
+
+
+def test_aviso_no_loguea_sin_clave_definida(cliente, sin_clave, capsys, monkeypatch):
+    _limpiar_avisos(monkeypatch)
+    cliente.get("/criterios")
+    assert "AVISO GET" not in capsys.readouterr().out
+
+
+def test_aviso_agrupa_ids_y_no_repite(cliente, con_clave, capsys, monkeypatch):
+    _limpiar_avisos(monkeypatch)
+    for i in (111, 222, 333):
+        cliente.get(f"/ml-ofertas/item/MLA{i}/promociones")
+    cliente.get("/criterios")
+    cliente.get("/criterios")
+    salida = capsys.readouterr().out
+    assert salida.count("AVISO GET") == 2 and "/ml-ofertas/item/{id}/promociones" in salida and "MLA111" not in salida
+
+
+def test_aviso_no_loguea_query(cliente, con_clave, capsys, monkeypatch):
+    _limpiar_avisos(monkeypatch)
+    cliente.get("/criterios?token=valor-secreto-123")
+    assert "valor-secreto-123" not in capsys.readouterr().out
+
+
+def test_aviso_exentas_no_se_loguean(cliente, con_clave, capsys, monkeypatch):
+    _limpiar_avisos(monkeypatch)
+    for ruta in ("/health", "/tc/bna", "/ml/auth/login", "/auth/estado"):
+        cliente.get(ruta)
+    assert "AVISO GET" not in capsys.readouterr().out

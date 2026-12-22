@@ -1,8 +1,13 @@
 # Clave del backend (`X-ERP-Key`) — cómo funciona y cómo activarla
 
-**Qué exige clave** (`backend/erp_auth.py`): todo POST/PUT/PATCH/DELETE, `GET /ml/token` y `GET /ml-proxy`.
+**Qué exige clave** (`backend/erp_auth.py`): todo POST/PUT/PATCH/DELETE, `GET /ml/token` y `GET /ml-proxy` con todas sus sub-rutas (`/ml-proxy/all-ids/{seller}`, `/ml-proxy/visits`).
 **Qué sigue abierto:** `/`, `/health`, `/tc/bna`, el resto de los GET, y `GET /rentabilidad/reporte/*`
 (n8n, con su propio `X-Reporte-Token` / `RENT_REPORTE_TOKEN`). El cron de Ecom corre en proceso, sin HTTP.
+
+**Modo aviso (GET abiertos):** con `ERP_API_KEY` activa, cada GET que sigue abierto y llega sin clave válida deja una línea
+`[auth] AVISO GET sin X-ERP-Key válida ... {ruta} origin=... cliente=... clave=ausente|invalida` en el log de Railway (una vez por
+ruta/origin/cliente y por arranque; los ids se agrupan en `{id}`; sin query ni valores). **No bloquea.** Exentos: `/`, `/health`,
+`/tc/bna`, `/ml/auth/login`, `/auth/*`, `/rentabilidad/reporte/*`, `/picking/*`. Se revisa una semana de log antes de cerrar más prefijos.
 
 **Modo permisivo:** sin `ERP_API_KEY` en Railway no se bloquea nada; el log de Railway muestra líneas
 `[auth] PERMISIVO ... METHOD /ruta origin=...` con los requests protegidos que llegaron (una vez por ruta
