@@ -87,6 +87,36 @@ class MLSinAcceso(requests.HTTPError):
         self.ruta = ruta
 
 
+def motivo_ml(r_o_e) -> str:
+    """El mensaje que da ML en la respuesta (campo `message`/`error`), SIN ids de publicación ni tokens, para mostrarlo. Acepta una respuesta o un `HTTPError`."""
+    r = getattr(r_o_e, "response", r_o_e)
+    try:
+        j = r.json() or {}
+        t = str(j.get("message") or j.get("error") or "")
+    except Exception:  # noqa: BLE001
+        t = ""
+    t = re.sub(r"\b(?:APP_USR|TG)-[A-Za-z0-9_\-]{8,}|Bearer\s+\S+", "***", t)
+    t = re.sub(r"\b[A-Z]{2,4}\d{6,}\b", "{id}", t)
+    t = re.sub(r"\d{6,}", "{n}", t)
+    return t[:200]
+
+
+class MLGone(requests.HTTPError):
+    """ML respondió 410 (Gone): el recurso o el parámetro está retirado, o la publicación fue eliminada. Es un `requests.HTTPError` con `response.status_code == 410`.
+    Lleva SOLO el endpoint (sin ids) y el mensaje de ML (sin ids ni tokens)."""
+
+    def __init__(self, url: str, response=None):
+        ruta = re.sub(r"^https?://[^/]+", "", url.split("?")[0])
+        ruta = re.sub(r"/[A-Z]{2,}\d{6,}|/\d{5,}", "/{id}", ruta)
+        self.motivo = motivo_ml(response) if response is not None else ""
+        super().__init__(f"Mercado Libre respondió 410 (Gone: retirado o eliminado) en {ruta}" + (f": {self.motivo}" if self.motivo else ""), response=response)
+        self.ruta = ruta
+
+
+class MLEndpointRetirado(RuntimeError):
+    """Muchas publicaciones seguidas dieron 410 también una por una: probablemente ML retiró el endpoint (no son publicaciones eliminadas). Corta la lectura con un mensaje claro."""
+
+
 # Ritmo de lectura. Una sola puerta para TODA lectura de ML de este módulo (conciliación y simulador comparten proceso): como mucho una consulta a la vez
 # y una pausa mínima entre consultas. `stock/fulfillment/operations/search` tiene una cuota más ajustada (ver `_get_real`), por eso su pausa es mayor.
 # Son valores de ritmo nuestros, NO límites publicados por Mercado Libre: ML no documenta la cuota exacta de ese endpoint.
@@ -136,6 +166,8 @@ def _get_real(url: str, params: dict, headers: dict):
             continue
         if r.status_code == 403:
             raise MLSinAcceso(url, r)
+        if r.status_code == 410:
+            raise MLGone(url, r)             # antes caía en raise_for_status: «410 Client Error: Gone for url: …/items?ids=<20 ids>» sin el motivo de ML
         if r.status_code in (429, 503):
             ultimo = r.status_code
             if intento < REINTENTOS - 1:
@@ -164,33 +196,50 @@ PRESUPUESTO_ITEMS_403 = 1500
 TTL_SIN_PERMISO_SEG = 1800
 _SIN_PERMISO: dict[str, float] = {}      # item_id -> cuándo dio 403 aislado (de este proceso): en la próxima lectura no se vuelve a probar durante TTL_SIN_PERMISO_SEG
 MOTIVO_403 = "ML respondió 403 (sin acceso a esta publicación)"
+MOTIVO_410 = "ML respondió 410 (publicación eliminada o retirada)"
+LIMITE_410_SEGUIDOS = 10                   # publicaciones seguidas con 410 también por ítem, sin ninguna lectura buena en el medio → se corta con MLEndpointRetirado
+_ELIMINADAS: dict[str, float] = {}         # item_id -> cuándo dio 410 aislado (de este proceso); no se vuelve a probar durante TTL_SIN_PERMISO_SEG
 
 
 def _es_403(e: BaseException) -> bool:
     return isinstance(e, requests.HTTPError) and getattr(getattr(e, "response", None), "status_code", None) == 403
 
 
+def _es_410(e: BaseException) -> bool:
+    return isinstance(e, requests.HTTPError) and getattr(getattr(e, "response", None), "status_code", None) == 410
+
+
 def items_multiget(ml, lote: list[str], cuenta: str, campos: str, headers: dict | None = None, *, reloj=time.time) -> list:
     """`GET /items?ids=` de un lote (hasta 20) con `attributes=campos` (el cliente lo saca y recorta: ver `ml_items_compat`). Devuelve la lista de entradas como ML ({code, body}).
-    `ml` es cualquier cliente con `_get` y `_token` (MLFullClient y derivados, o un doble de pruebas). Las publicaciones sin permiso quedan en `ml.items_sin_acceso`
-    ([{item_id, cuenta, motivo}]), sin repetirse."""
+    `ml` es cualquier cliente con `_get` y `_token` (MLFullClient y derivados, o un doble de pruebas). Las publicaciones que ML no deja leer quedan en `ml.items_sin_acceso`
+    ([{item_id, cuenta, motivo, codigo}]), sin repetirse: 403 (sin permiso) y 410 (eliminada o retirada).
+    410 en el lote: se parte a la mitad hasta aislar el id y ese se pide con `GET /items/{id}` (sirve aunque el multiget esté retirado); si las DOS mitades dan 410 no es un id suelto
+    sino el multiget, y el resto de la lectura de este cliente va ítem por ítem. Freno: `LIMITE_410_SEGUIDOS` ítems seguidos con 410 sin ninguna lectura buena → `MLEndpointRetirado`."""
     anotadas = ml.__dict__.setdefault("items_sin_acceso", [])
     if "_presupuesto_items_403" not in ml.__dict__:
         ml.__dict__["_presupuesto_items_403"] = PRESUPUESTO_ITEMS_403
+    ml.__dict__.setdefault("_presupuesto_items_410", PRESUPUESTO_ITEMS_403)
+    ml.__dict__.setdefault("_gone_seguidos", 0)
     headers = headers or {"Authorization": f"Bearer {ml._token(cuenta)}"}
     ya = {x["item_id"] for x in anotadas}
+    campos_lista = [c.strip() for c in str(campos).split(",") if c.strip()]
 
-    def anotar(iid: str, motivo: str) -> None:
+    def anotar(iid: str, motivo: str, codigo: int = 403) -> None:
         if iid not in ya:
             ya.add(iid)
-            anotadas.append({"item_id": iid, "cuenta": cuenta, "motivo": motivo})
+            anotadas.append({"item_id": iid, "cuenta": cuenta, "motivo": motivo, **({"codigo": codigo} if codigo != 403 else {})})   # los 403 conservan su forma de siempre
+
+    def bien() -> None:
+        ml.__dict__["_gone_seguidos"] = 0
 
     ahora = reloj()
     sanos = []
     for iid in lote:
-        t = _SIN_PERMISO.get(iid)
+        t, g = _SIN_PERMISO.get(iid), _ELIMINADAS.get(iid)
         if t is not None and ahora - t < TTL_SIN_PERMISO_SEG:
             anotar(iid, MOTIVO_403 + " · recordada de una lectura reciente")
+        elif g is not None and ahora - g < TTL_SIN_PERMISO_SEG:
+            anotar(iid, MOTIVO_410 + " · recordada de una lectura reciente", 410)
         else:
             sanos.append(iid)
     otras = [c for c in SELLERS if c != cuenta]
@@ -198,10 +247,73 @@ def items_multiget(ml, lote: list[str], cuenta: str, campos: str, headers: dict 
     def pedir(ids: list[str], hdrs: dict) -> list:
         return ml._get("https://api.mercadolibre.com/items", {"ids": ",".join(ids), "attributes": campos}, hdrs) or []
 
+    def suelto(iid: str) -> list:
+        """Una publicación con `GET /items/{id}` (no depende del multiget). 410/404 → eliminada; 403 → se prueba con el token de la otra cuenta."""
+        for hdrs in [headers] + [None] * len(otras):
+            if hdrs is None:
+                continue
+            try:
+                d = ml._get(f"https://api.mercadolibre.com/items/{iid}", {}, hdrs)
+            except requests.HTTPError as e:
+                st = getattr(getattr(e, "response", None), "status_code", None)
+                if _es_410(e) or st == 404:
+                    _ELIMINADAS[iid] = reloj()
+                    anotar(iid, MOTIVO_410 + (f": {getattr(e, 'motivo', '') or motivo_ml(e)}" if (getattr(e, 'motivo', '') or motivo_ml(e)) else ""), 410)
+                    ml.__dict__["_gone_seguidos"] += 1
+                    if ml.__dict__["_gone_seguidos"] >= LIMITE_410_SEGUIDOS:
+                        raise MLEndpointRetirado(f"ML respondió 410 en {LIMITE_410_SEGUIDOS} publicaciones seguidas, también pidiéndolas una por una, sin ninguna lectura buena en el medio: "
+                                                 f"es probable que haya retirado el endpoint y no que estén eliminadas. Mensaje de ML: {getattr(e, 'motivo', '') or motivo_ml(e) or 'sin mensaje'}") from e
+                    return []
+                if not _es_403(e):
+                    raise
+                continue
+            bien()
+            if isinstance(d, dict) and campos_lista:
+                d = {k: d[k] for k in campos_lista if k in d}
+            return [{"code": 200, "body": d}]
+        _SIN_PERMISO[iid] = reloj()
+        anotar(iid, MOTIVO_403)
+        return []
+
+    def en_410(ids: list[str]) -> list:
+        if len(ids) == 1:
+            return suelto(ids[0])
+        if ml.__dict__["_presupuesto_items_410"] <= 0:
+            for iid in ids:
+                anotar(iid, "ML respondió 410 y no se pudo aislar cuál (tope de consultas)", 410)
+            return []
+        ml.__dict__["_presupuesto_items_410"] -= 2
+        m = len(ids) // 2
+        res, fallan, ultimo_410 = [], [], None
+        for mitad in (ids[:m], ids[m:]):
+            try:
+                res += pedir(mitad, headers)
+                bien()
+            except requests.HTTPError as e2:
+                if _es_410(e2):
+                    fallan.append(mitad)
+                    ultimo_410 = e2
+                elif _es_403(e2):
+                    res += leer(mitad)
+                else:
+                    raise
+        if len(fallan) == 2 and len(ids) >= 4:
+            ml.__dict__["_multiget_410"] = True            # las dos mitades dan 410: no es un id suelto, es el multiget → de acá en adelante ítem por ítem
+            ml.__dict__["_motivo_410"] = motivo_ml(ultimo_410)
+        for mitad in fallan:
+            res += en_410(mitad) if not ml.__dict__.get("_multiget_410") else [x for iid in mitad for x in suelto(iid)]
+        return res
+
     def leer(ids: list[str]) -> list:
+        if ml.__dict__.get("_multiget_410") and len(ids) > 1:
+            return [x for iid in ids for x in suelto(iid)]
         try:
-            return pedir(ids, headers)
+            r = pedir(ids, headers)
+            bien()
+            return r
         except requests.HTTPError as e:
+            if _es_410(e):
+                return en_410(ids)
             if not _es_403(e):
                 raise
         if len(ids) == 1:

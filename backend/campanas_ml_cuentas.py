@@ -11,14 +11,13 @@ from typing import Callable
 from ml_auth import SELLERS, token_de
 import requests
 
-from ml_full import _get_real, _sku_de_item
+from ml_full import _get_real, _sku_de_item, items_multiget
 
 _CAMPOS = "id,seller_id,seller_custom_field,attributes,category_id,listing_type_id"
 _POR_SELLER = {v: k for k, v in SELLERS.items()}
 
 
-def _lote(ids: list[str], get_fn, headers: dict) -> dict[str, dict]:
-    d = get_fn("https://api.mercadolibre.com/items", {"ids": ",".join(ids), "attributes": _CAMPOS}, headers)
+def _parsear(d) -> dict[str, dict]:
     out = {}
     for entrada in d or []:
         cuerpo = entrada.get("body") if isinstance(entrada, dict) and "body" in entrada else entrada
@@ -30,36 +29,13 @@ def _lote(ids: list[str], get_fn, headers: dict) -> dict[str, dict]:
     return out
 
 
-def _es_403(e: Exception) -> bool:
-    return isinstance(e, requests.HTTPError) and getattr(getattr(e, "response", None), "status_code", None) == 403
+class _Cliente:
+    """Lo mínimo que pide `ml_full.items_multiget` (`_get` y `_token`): así esta pantalla usa LA MISMA puerta de lectura por lote que Full, Ofertas y Competencia
+    (aísla 403 y 410, prueba la otra cuenta, freno si ML retiró el endpoint) en vez de tener su propia copia."""
 
-
-def _lote_aislando(ids: list[str], get_fn, headers_lista: list[dict], sin_acceso: list[str], presupuesto: list[int]) -> dict[str, dict]:
-    """Lee un lote. Si ML responde 403 al lote (basta UNA publicación que la cuenta no pueda leer) se parte a la mitad hasta aislarla: esa publicación se prueba con
-    el token de la otra cuenta y, si tampoco, se anota en `sin_acceso` y el resto del lote se lee igual. `presupuesto[0]` limita las consultas extra (si se agota, el
-    error 403 sube como antes). Otros errores (401, 5xx, cuota) suben sin tocar. Solo lectura."""
-    try:
-        return _lote(ids, get_fn, headers_lista[0])
-    except Exception as e:  # noqa: BLE001
-        if not _es_403(e):
-            raise
-        if len(ids) == 1:
-            for h in headers_lista[1:]:
-                if presupuesto[0] <= 0:
-                    break
-                presupuesto[0] -= 1
-                try:
-                    return _lote(ids, get_fn, h)
-                except Exception as e2:  # noqa: BLE001
-                    if not _es_403(e2):
-                        raise
-            sin_acceso.append(ids[0])
-            return {}
-        if presupuesto[0] <= 0:
-            raise
-        presupuesto[0] -= 1
-        m = len(ids) // 2
-        return {**_lote_aislando(ids[:m], get_fn, headers_lista, sin_acceso, presupuesto), **_lote_aislando(ids[m:], get_fn, headers_lista, sin_acceso, presupuesto)}
+    def __init__(self, get_fn, token_fn):
+        self._get, self._token = get_fn, token_fn
+        self.items_sin_acceso: list[dict] = []
 
 
 # Lo que ML devuelve de cada publicación (cuenta, SKU, categoría, tipo) casi no cambia: se guarda 30 min para que volver a subir el
@@ -79,13 +55,7 @@ def detectar(item_ids: list[str], get_fn: Callable | None = None, token_fn: Call
     get_fn, token_fn = get_fn or _get_real, token_fn or token_de
     ids = list(dict.fromkeys(i for i in item_ids if i))
     headers = {"Authorization": f"Bearer {token_fn(next(iter(SELLERS)))}"}
-    headers_lista = [headers]
-    for c in list(SELLERS)[1:]:
-        try:
-            headers_lista.append({"Authorization": f"Bearer {token_fn(c)}"})
-        except Exception:  # noqa: BLE001 -- sin token de la otra cuenta: se sigue con la primera
-            pass
-    presupuesto = [200]                      # consultas extra para aislar publicaciones con 403 (entre todos los lotes)
+    cliente = _Cliente(get_fn, token_fn)
     ahora = time.time()
     res, avisos = {}, []
     for i in ids:
@@ -95,12 +65,12 @@ def detectar(item_ids: list[str], get_fn: Callable | None = None, token_fn: Call
     pendientes = [i for i in ids if i not in res]
     lotes = [pendientes[i:i + 20] for i in range(0, len(pendientes), 20)]
 
-    sin_acceso: list[str] = []
     errores: Counter = Counter()
+    primera = next(iter(SELLERS))
 
     def uno(lote):
         try:
-            return _lote_aislando(lote, get_fn, headers_lista, sin_acceso, presupuesto), None
+            return _parsear(items_multiget(cliente, lote, primera, _CAMPOS, headers)), None
         except Exception as e:  # noqa: BLE001 -- un lote caído no debe tirar el análisis
             return {}, f"{type(e).__name__}: {e}"
 
@@ -114,6 +84,12 @@ def detectar(item_ids: list[str], get_fn: Callable | None = None, token_fn: Call
         avisos.append(f"{n} lote{'s' if n != 1 else ''} sin consultar a ML (el resto sí se leyó)")
         if detalle is not None:
             detalle.extend(f"{v} × {k}" for k, v in errores.most_common())
+    sin_acceso = sorted({x["item_id"] for x in cliente.items_sin_acceso if x.get("codigo", 403) == 403})
+    eliminadas = sorted({x["item_id"] for x in cliente.items_sin_acceso if x.get("codigo") == 410})
+    if eliminadas:
+        avisos.append(f"{len(eliminadas)} publicaci{'ones' if len(eliminadas) != 1 else 'ón'} que ML da por eliminada o retirada (410): quedan sin cuenta ni SKU de ML")
+        if detalle is not None:
+            detalle.append("Eliminadas (410): " + ", ".join(eliminadas[:60]) + (" …" if len(eliminadas) > 60 else ""))
     if sin_acceso:
         avisos.append(f"{len(sin_acceso)} publicaci{'ones' if len(sin_acceso) != 1 else 'ón'} que ML no deja leer (403, sin permiso): quedan sin cuenta ni SKU de ML")
         if detalle is not None:
