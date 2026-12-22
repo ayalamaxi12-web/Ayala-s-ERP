@@ -11,6 +11,8 @@ Estado por fila (varios pagos → se consolidan SOLO con los pagos de producto A
   Devuelto o retenido por reclamo (reembolso, contracargo o mediación) · Sin pago aprobado (todos los pagos de la orden son rejected/cancelled; se vuelve a consultar) · No aplica (canal que no es Mercado Libre).
 «Fecha de acreditacion»: la real si ya se liberó, la estimada si está pendiente (cambia cuando se entrega: por eso se vuelve a mirar). Montos: «Neto liberado», «Neto pendiente» y «Monto devuelto» (`net_received_amount` de los pagos).
 
+Orden dentro del tope: 1) filas SIN estado (primera pasada), 2) rechequeos con lo que sobre: Parcial/Sin pago/Devuelto siempre; «No acreditado» con liberación futura solo si pasaron 7 días
+(`MP_ACRED_RECHEQUEO_FUTURO_DIAS`) o llegó la fecha; Acreditado de 30 días según `MP_ACRED_RECHEQUEO_ACREDITADO_DIAS` (0 = cada corrida).
 Recorrido completo, no solo lo nuevo: filas vacías, «No acreditado», «Parcial» y las «Acreditado»/«Devuelto» de los últimos 30 días (puede entrar un reclamo). Si una consulta falla (429/5xx/timeout/403)
 NO se cambia el estado: se anota el motivo y se reintenta en la corrida siguiente. Tope de consultas a MP por corrida; ritmo con pausa, reintentos con espera y corte si MP responde 429 seguido.
 Una sola corrida a la vez. PRUEBA (por defecto): 20 filas de ejemplo con lo que SE ESCRIBIRÍA, sin escribir nada (ni encabezados) para validar contra el reporte de Liberaciones de MP.
@@ -40,6 +42,10 @@ ACREDITADO, NO_ACRED, PARCIAL, DEVUELTO, NO_APLICA, SIN_PAGO = "Acreditado", "No
 FINALES_DEF = (ACREDITADO, DEVUELTO)
 
 DIAS_RECHEQUEO = 30
+# Rechequeo inteligente (ver `planificar`): un «No acreditado» con liberación prevista FUTURA se vuelve a consultar solo si pasaron estos días desde «Ultima verificacion» (o si la fecha prevista ya llegó).
+DIAS_RECHEQUEO_FUTURO = int(os.getenv("MP_ACRED_RECHEQUEO_FUTURO_DIAS", "7"))
+# Cada cuántos días se vuelve a consultar un «Acreditado»/«Devuelto» de los últimos 30 días. 0 = en cada corrida (comportamiento de siempre); 7 = una vez por semana.
+DIAS_RECHEQUEO_ACREDITADO = int(os.getenv("MP_ACRED_RECHEQUEO_ACREDITADO_DIAS", "0"))
 TOPE_LLAMADAS_MP = int(os.getenv("MP_ACRED_TOPE", "6000"))
 LOTE_ESCRITURA = 200
 PAUSA_MP = 0.2
@@ -58,6 +64,11 @@ _estado: dict = {"corriendo": False, "modo": None, "inicio": None, "log": [], "r
 # ───────────────────────── utilidades ─────────────────────────
 def norm_orden(v) -> str:
     return re.sub(r"\.0+$", "", str(v if v is not None else "").strip())
+
+
+def parse_verif(v) -> date | None:
+    """Fecha de «Ultima verificacion» («2026-12-21 09:30»); None si está vacía o no se entiende (en ese caso la fila se rechequea)."""
+    return parse_fecha(str(v or "").strip()[:10]) if v else None
 
 
 def parse_fecha(v) -> date | None:
@@ -481,9 +492,34 @@ def escribir_columnas(hoja, updates: list[tuple[int, dict]]) -> int:
 
 
 # ───────────────────────── plan ─────────────────────────
+def _dias_desde_verif(f: dict, hoy: date) -> int | None:
+    v = parse_verif(f.get("verif"))
+    return (hoy - v).days if v else None
+
+
+def toca_rechequear_no_acred(f: dict, hoy: date) -> bool:
+    """«No acreditado»: si la liberación prevista (Fecha de acreditacion) es FUTURA solo se re-consulta con ≥ DIAS_RECHEQUEO_FUTURO días desde la última verificación; con la fecha ya llegada, sin fecha o sin verificación previa, siempre."""
+    prevista = f.get("fecha_acred")
+    if prevista is None or prevista <= hoy:
+        return True
+    d = _dias_desde_verif(f, hoy)
+    return d is None or d >= DIAS_RECHEQUEO_FUTURO
+
+
+def toca_rechequear_acreditado(f: dict, hoy: date) -> bool:
+    if DIAS_RECHEQUEO_ACREDITADO <= 0:
+        return True
+    d = _dias_desde_verif(f, hoy)
+    return d is None or d >= DIAS_RECHEQUEO_ACREDITADO
+
+
 def planificar(filas: list[dict], hoy: date) -> dict:
-    """Qué hacer con cada fila. Prioridad de las que llaman a MP: pendientes (No acreditado / Parcial) → filas sin estado (las más recientes primero) → Acreditado/Devuelto de los últimos 30 días."""
-    no_aplica, pend, nuevos, reclamo, finales, sin_canal, no_vinc, mp_ext = [], [], [], [], 0, [], [], 0
+    """Qué hacer con cada fila. Orden de las que llaman a MP (el tope diario se gasta en este orden):
+    1) filas SIN estado (primera pasada, las más recientes primero);
+    2) rechequeos con lo que sobre: Parcial / Sin pago aprobado / Devuelto (últimos 30 días), que siempre se consultan →
+       «No acreditado» que toca (liberación ya llegada, sin fecha, o ≥ DIAS_RECHEQUEO_FUTURO días sin verificar) → Acreditado de los últimos 30 días (según DIAS_RECHEQUEO_ACREDITADO)."""
+    no_aplica, nuevos, finales, sin_canal, no_vinc, mp_ext = [], [], 0, [], [], 0
+    siempre, no_acred, no_acred_omitidas, acred, acred_omitidas, pendientes_todas, reclamos_todos = [], [], [], [], [], [], []
     for f in filas:
         if not f["canal"]:
             sin_canal.append(f)          # sin canal no se sabe si es de ML: NO se marca «No aplica» (podría ser una venta de ML real)
@@ -499,19 +535,35 @@ def planificar(filas: list[dict], hoy: date) -> dict:
         if not f["estado"]:
             nuevos.append(f)
         elif f["estado"] in (NO_ACRED, PARCIAL, SIN_PAGO):
-            pend.append(f)
+            pendientes_todas.append(f)
+            if f["estado"] != NO_ACRED:
+                siempre.append(f)
+            elif toca_rechequear_no_acred(f, hoy):
+                no_acred.append(f)
+            else:
+                no_acred_omitidas.append(f)
         elif f["estado"] in FINALES_DEF:
             ref = f["fecha_acred"] or f["fecha_venta"]
             if ref and (hoy - ref).days <= DIAS_RECHEQUEO:
-                reclamo.append(f)
+                reclamos_todos.append(f)
+                if f["estado"] == DEVUELTO:
+                    siempre.append(f)
+                elif toca_rechequear_acreditado(f, hoy):
+                    acred.append(f)
+                else:
+                    acred_omitidas.append(f)
             else:
                 finales += 1
         else:
             nuevos.append(f)             # estado raro/escrito a mano: se vuelve a calcular
+    por_verif = lambda f: f["verif"] or ""  # noqa: E731 -- la verificación más vieja primero
     nuevos.sort(key=lambda f: f["fecha_venta"] or date.min, reverse=True)
-    pend.sort(key=lambda f: f["verif"] or "")
-    return {"sin_canal": sin_canal, "no_vinculadas": no_vinc, "mp_externas": mp_ext, "no_aplica": no_aplica, "pendientes": pend, "nuevos": nuevos, "reclamos": reclamo, "finales_omitidas": finales,
-            "orden": pend + nuevos + reclamo}
+    for lst in (siempre, no_acred, acred):
+        lst.sort(key=por_verif)
+    rechequeos = siempre + no_acred + acred
+    return {"sin_canal": sin_canal, "no_vinculadas": no_vinc, "mp_externas": mp_ext, "no_aplica": no_aplica, "pendientes": pendientes_todas, "nuevos": nuevos, "reclamos": reclamos_todos,
+            "finales_omitidas": finales, "rechequeos": rechequeos, "rechequeos_omitidos": no_acred_omitidas + acred_omitidas, "no_acred_omitidas": len(no_acred_omitidas),
+            "acreditado_omitidas": len(acred_omitidas), "orden": nuevos + rechequeos}
 
 
 def elegir_muestra(plan: dict, n: int = MUESTRA, hoy: date | None = None) -> list[dict]:
@@ -905,9 +957,27 @@ def estimar_primera_vez(plan: dict, observado_ecom: dict, mp: ClienteMP, filas_p
         out.update(llamadas_mp_primera_vez=llamadas, horas_mp=round(llamadas * seg / 3600, 1), corridas_necesarias=-(-llamadas // mp.tope))
     if ec.get("paginas") and ec.get("ordenes"):
         out.update(ordenes_por_pagina_ecom=round(ec["ordenes"] / ec["paginas"], 1))
+    out["aclaracion"] = "Cuenta SOLO las filas nuevas (sin estado). Los rechequeos van después en el tope, con lo que sobre; no restan de esta estimación."
     out["nota"] = ("Con GET por pago la primera pasada son ~1 consulta por pago. /v1/payments/search por rango de fechas traería hasta 1000 pagos por consulta (decenas de consultas en total), pero "
                    "necesita validar el paginado, el campo de fecha y si incluye reembolsos con el reporte de Liberaciones: se propone después de validar la PRUEBA.")
     return out
+
+
+def resumen_corrida(plan: dict, elegidas: list[dict], r: dict) -> dict:
+    """«nuevas: X · rechequeos: Y · pendientes por tope: Z» de ESTA corrida. Consultadas = las que llegaron a pedirse a MP (las del final de la lista que no entraron en el tope quedan pendientes); no cambia ningún monto ni estado."""
+    nuevas = {f["fila"] for f in plan["nuevos"]}
+    rech = {f["fila"] for f in plan["rechequeos"]}
+    intentadas = elegidas[:len(elegidas) - r["pendientes_por_tope"]] if r["pendientes_por_tope"] else elegidas
+    n_int = sum(1 for f in intentadas if f["fila"] in nuevas)
+    r_int = sum(1 for f in intentadas if f["fila"] in rech)
+    resueltas = [fila for fila, _ in r["updates"]]
+    n_res = sum(1 for x in resueltas if x in nuevas)
+    r_res = sum(1 for x in resueltas if x in rech)
+    pend_n, pend_r = len(plan["nuevos"]) - n_int, len(plan["rechequeos"]) - r_int
+    return {"nuevas_consultadas": n_int, "nuevas_resueltas": n_res, "rechequeos_consultados": r_int, "rechequeos_resueltos": r_res,
+            "pendientes_por_tope": pend_n + pend_r, "nuevas_pendientes_por_tope": pend_n, "rechequeos_pendientes_por_tope": pend_r,
+            "rechequeos_omitidos_por_regla": len(plan["rechequeos_omitidos"]),
+            "texto": f"nuevas: {n_int} · rechequeos: {r_int} · pendientes por tope: {pend_n + pend_r}"}
 
 
 def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahora: datetime | None = None, progreso: Callable[[str], None] = lambda t: None) -> dict:
@@ -917,7 +987,7 @@ def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahor
     plan = planificar(filas, hoy)
     ml = [f for f in filas if es_ml(f["canal"])]
     res: dict = {"modo": "PRUEBA" if prueba else ("ESCRITURA" if escribir else "SIN ESCRIBIR"), "filas_en_hoja": len(filas), "filas_de_ml": len(ml),
-                 "plan": {"no_aplica_por_escribir": len(plan["no_aplica"]), "sin_estado": len(plan["nuevos"]), "no_acreditado_o_parcial": len(plan["pendientes"]),
+                 "plan": {"no_aplica_por_escribir": len(plan["no_aplica"]), "sin_estado": len(plan["nuevos"]), "no_acreditado_o_parcial": len(plan["pendientes"]), "rechequeos_a_consultar": len(plan["rechequeos"]), "rechequeos_omitidos_por_regla": len(plan["rechequeos_omitidos"]),
                           "acreditado_ultimos_30_dias": len(plan["reclamos"]), "finales_omitidas": plan["finales_omitidas"], "sin_canal_sin_tocar": len(plan["sin_canal"]),
                           "cuenta_no_vinculada_sin_tocar": len(plan["no_vinculadas"]), "mp_external_reference_no_aplica": plan["mp_externas"]}}
     if prueba:
@@ -939,6 +1009,8 @@ def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahor
             updates.append((f["fila"], {C_ESTADO: NO_APLICA, C_VERIF: ahora.astimezone(_AR).strftime("%Y-%m-%d %H:%M")}))
     res.update(consultadas=len(elegidas), con_resultado=len(r["updates"]), llamadas_mp=mp.llamadas, llamadas_ecom=(r["ecom"] or {}).get("paginas", 0), fallas=r["fallas"],
                sin_pago_en_ecom=len(r["sin_pago_en_ecom"]), pendientes_por_tope=r["pendientes_por_tope"], corte_429=r["corte_429"], ecom_fallos=r["ecom_fallos"])
+    res["resumen_corrida"] = resumen_corrida(plan, elegidas, r)
+    res["pendientes_por_tope"] = res["resumen_corrida"]["pendientes_por_tope"]
     res["pagos_de_envio_excluidos"] = {"cantidad": len(r["envios_excluidos"]), "ordenes_afectadas": len({e["orden"] for e in r["envios_excluidos"]}), "ejemplos": r["envios_excluidos"][:10]}
     res["costo_de_envio_ecom"] = {"ordenes_con_costo": r["costo_envio_ordenes"], "campos_no_disponibles": r["costo_envio_info"]}
     pm = len([d for d in r["detalle"] if d.get("pagos")]) or 0
@@ -950,7 +1022,10 @@ def correr(hoja, cliente_ecom, mp: ClienteMP, escribir: bool, prueba: bool, ahor
     for _, v in r["updates"]:
         res["por_estado"][v[C_ESTADO]] = res["por_estado"].get(v[C_ESTADO], 0) + 1
     pagos_proc = sum(len(d.get("pagos", [])) for d in r["detalle"])
-    res["estimacion_primera_vez"] = estimar_primera_vez(plan, r["ecom"], mp, len([d for d in r["detalle"] if d.get("pagos")]), pagos_proc)
+    nuevas_filas = {f["fila"] for f in plan["nuevos"]}
+    det_nuevas = [d for d in r["detalle"] if d.get("pagos") and d.get("fila") in nuevas_filas]
+    res["estimacion_primera_vez"] = estimar_primera_vez(plan, r["ecom"], mp, len(det_nuevas) or len([d for d in r["detalle"] if d.get("pagos")]),
+                                                        sum(len(d.get("pagos", [])) for d in det_nuevas) or pagos_proc)
     if prueba:
         res["muestra"] = r["detalle"]
         try:
