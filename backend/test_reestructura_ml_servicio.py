@@ -396,7 +396,7 @@ from ml_full import MLSinAcceso
 from reestructura_ml.extraer import API, EtapaCortada
 from reestructura_ml.http_ml import limpiar
 
-TOKEN_FALSO = "APP_USR-1234567890123456-120700-abcdef0123456789abcdef0123456789-115764017"
+TOKEN_FALSO = "APP_USR-FALSO-FALSO-FALSO-0000000000"
 
 
 class _R:
