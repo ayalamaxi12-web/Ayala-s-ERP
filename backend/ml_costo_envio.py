@@ -55,11 +55,27 @@ def num_es(v) -> float | None:
         return None
 
 
-def _col(ws, i: int) -> list:
+def _col(ws, i: int, crudo: bool = True) -> list:
+    """Una columna. `crudo=True` (números: Costo Envio, Precio Final) trae el valor sin formato; las de TEXTO y FECHA se leen como se ven en el Sheet, igual que el lector de acreditación:
+    sin formato una fecha llega como número de serie (46000.5) y no se entiende como fecha."""
+    if not crudo:
+        return ws.col_values(i)
     try:
         return ws.col_values(i, value_render_option="UNFORMATTED_VALUE")
     except TypeError:
         return ws.col_values(i)
+
+
+def fecha_de_celda(v) -> date | None:
+    """Fecha de «FechaCreacionVenta»: texto (ISO o dd/mm/aaaa, con o sin hora) o, si llegó sin formato, el número de serie de Google Sheets (días desde 1899-12-30)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return (date(1899, 12, 30) + timedelta(days=int(v))) if 20000 < float(v) < 80000 else None
+    t = str(v or "").strip()
+    if re.fullmatch(r"\d{5}(\.\d+)?", t):
+        return fecha_de_celda(float(t))
+    return MA.parse_fecha(t)
 
 
 def leer_ventas(hoja) -> list[dict]:
@@ -68,7 +84,8 @@ def leer_ventas(hoja) -> list[dict]:
     pedidas = (MA.COL_CLAVE, MA.COL_CANAL, MA.COL_USUARIO, MA.COL_FECHA_VENTA, C_COSTO, C_PRECIO, MA.C_ID, MA.C_ESTADO)
     if MA.COL_CLAVE not in cab or C_COSTO not in cab:
         raise ValueError("La hoja no tiene «Numero Orden» o «Costo Envio».")
-    cols = {n: (_col(hoja.ws, cab.index(n) + 1) if n in cab else []) for n in pedidas}
+    numericas = (C_COSTO, C_PRECIO)
+    cols = {n: (_col(hoja.ws, cab.index(n) + 1, crudo=n in numericas) if n in cab else []) for n in pedidas}
     n = max(len(v) for v in cols.values())
     g = lambda nombre, i: cols[nombre][i] if i < len(cols[nombre]) else ""  # noqa: E731
     out = []
@@ -76,7 +93,7 @@ def leer_ventas(hoja) -> list[dict]:
         orden = MA.norm_orden(g(MA.COL_CLAVE, i))
         if not orden or not MA.es_ml(str(g(MA.COL_CANAL, i))):
             continue
-        out.append({"fila": i + 1, "orden": orden, "usuario": str(g(MA.COL_USUARIO, i)).strip(), "cuenta": MA.cuenta_de(str(g(MA.COL_USUARIO, i))), "fecha": MA.parse_fecha(str(g(MA.COL_FECHA_VENTA, i))),
+        out.append({"fila": i + 1, "orden": orden, "usuario": str(g(MA.COL_USUARIO, i)).strip(), "cuenta": MA.cuenta_de(str(g(MA.COL_USUARIO, i))), "fecha": fecha_de_celda(g(MA.COL_FECHA_VENTA, i)), "fecha_texto": str(g(MA.COL_FECHA_VENTA, i)).strip()[:25],
                     "costo": num_es(g(C_COSTO, i)) or 0.0, "precio": num_es(g(C_PRECIO, i)), "ids": [x.strip() for x in str(g(MA.C_ID, i)).split(",") if x.strip()], "estado": str(g(MA.C_ESTADO, i)).strip()})
     return out
 
@@ -134,10 +151,7 @@ def elegir_muestra(filas: list[dict], n: int, ceros: int, desde: date) -> tuple[
 
 
 # ───────────────────────── Ecom ─────────────────────────
-def ecom_envios(cliente, dias: set[date], ordenes: set[str]) -> tuple[dict, dict]:
-    """{customOrderId: {listCost, cost, tag, pagos:[{id, monto}]}} de las órdenes pedidas (consulta por día, solo lectura) + tramos que fallaron."""
-    out: dict = {}
-    fallos: dict = {}
+def _leer_dias_ecom(cliente, dias: set[date], ordenes: set[str], out: dict, fallos: dict, stats: dict) -> None:
     for a, b in MA.tramos_de(dias):
         ini, fin = MA._rango(a, b)
         try:
@@ -147,18 +161,36 @@ def ecom_envios(cliente, dias: set[date], ordenes: set[str]) -> tuple[dict, dict
                     lote = f.get("data") or []
                     if not lote:
                         break
+                    stats["leidas"] += len(lote)
                     for o in lote:
                         k = MA.norm_orden(o.get("customOrderId"))
                         if k not in ordenes:
                             continue
                         sh = o.get("shipping") or {}
-                        out[k] = {"listCost": MA._num(sh.get("listCost")), "cost": MA._num(sh.get("cost")), "tag": sh.get("shippingTag"),
+                        out[k] = {"listCost": MA._num(sh.get("listCost")), "cost": MA._num(sh.get("cost")), "tag": sh.get("shippingTag"), "dia_buscado": f"{a}→{b}",
                                   "pagos": [{"id": str(p["ownerId"]).strip(), "monto": MA._num(p.get("transactionAmount"))} for p in (o.get("payments") or []) if p and p.get("ownerId")]}
                     pc = (f.get("pageInfo") or {}).get("pageCount")
                     if pc and pagina >= int(pc):
                         break
         except Exception as e:  # noqa: BLE001
             fallos[f"{a}→{b}"] = f"{type(e).__name__}: {str(e)[:100]}"
+
+
+def ecom_envios(cliente, dias: set[date], ordenes: set[str], stats: dict | None = None) -> tuple[dict, dict]:
+    """{customOrderId: {listCost, cost, tag, pagos:[{id, monto}]}} de las órdenes pedidas (consulta por día, solo lectura) + tramos que fallaron.
+    Primero se busca en los días de `FechaCreacionVenta`; las órdenes que no aparecen se buscan de nuevo en los días VECINOS (±1: el Sheet y Ecom pueden cortar el día distinto).
+    `stats` (opcional) recibe {leidas, dias_buscados, dias_vecinos} para explicar un «no hallada»."""
+    stats = stats if stats is not None else {}
+    stats["leidas"], stats["dias_buscados"], stats["dias_vecinos"] = 0, sorted(d.isoformat() for d in dias), []
+    out: dict = {}
+    fallos: dict = {}
+    _leer_dias_ecom(cliente, set(dias), set(ordenes), out, fallos, stats)
+    faltan = set(ordenes) - set(out)
+    if faltan and dias:
+        vecinos = {d + timedelta(days=k) for d in dias for k in (-1, 1)} - set(dias)
+        if vecinos:
+            stats["dias_vecinos"] = sorted(d.isoformat() for d in vecinos)
+            _leer_dias_ecom(cliente, vecinos, faltan, out, fallos, stats)
     return out, fallos
 
 
@@ -184,11 +216,24 @@ def cruce(hoja_filas: list[dict], ecom, mp: MA.ClienteMP, muestra: int = 60, cer
     muestra, ceros = max(1, min(int(muestra), MAX_MUESTRA)), max(0, min(int(ceros), MAX_CEROS))
     con, z = elegir_muestra(hoja_filas, muestra, ceros, desde)
     sel = con + z
+    ml_v = [f for f in hoja_filas if f["cuenta"]]
+    descartes = {"ventas_ml_de_IT_o_MT": len(ml_v), "sin_FechaCreacionVenta_legible": sum(1 for f in ml_v if not f["fecha"]), "sin_ids_de_pago": sum(1 for f in ml_v if f["fecha"] and not f["ids"]),
+                 "sin_estado_de_acreditacion": sum(1 for f in ml_v if f["fecha"] and f["ids"] and not f["estado"]),
+                 "anteriores_a_desde": sum(1 for f in ml_v if f["fecha"] and f["ids"] and f["estado"] and f["fecha"] < desde)}
+    descartes["candidatas_a_la_muestra"] = len(ml_v) - sum(v for k, v in descartes.items() if k not in ("ventas_ml_de_IT_o_MT", "candidatas_a_la_muestra"))
     res: dict = {"poblacion": poblacion(hoja_filas), "muestra": {"con_costo_envio": len(con), "con_costo_envio_cero": len(z), "desde": desde.isoformat(), "tope_mp": mp.tope,
-                 "aviso": "El cruce con MP es sobre esta MUESTRA de ventas ya acreditadas (no sobre toda la hoja); subí `muestra` (máx. 400) o corré de nuevo con otro `desde` para cubrir más."}}
+                 "descartes": descartes, "aviso": "El cruce con MP es sobre esta MUESTRA de ventas ya acreditadas (no sobre toda la hoja); subí `muestra` (máx. 400) o corré de nuevo con otro `desde` para cubrir más."}}
     progreso(f"Ecom: {len({f['fecha'] for f in sel})} día(s) para {len(sel)} ventas")
-    info, fallos = ecom_envios(ecom, {f["fecha"] for f in sel}, {f["orden"] for f in sel})
+    stats: dict = {}
+    info, fallos = ecom_envios(ecom, {f["fecha"] for f in sel}, {f["orden"] for f in sel}, stats)
     res["ecom_fallos"] = fallos
+    res["ecom_busqueda"] = {"ordenes_leidas": stats.get("leidas", 0), "dias_buscados": len(stats.get("dias_buscados", [])), "dias_vecinos_buscados": len(stats.get("dias_vecinos", [])),
+                            "ordenes_pedidas": len(sel), "ordenes_halladas": len(info)}
+    sin_dato_por: dict = {}
+
+    def sin_dato(motivo: str) -> None:
+        sin_dato_por[motivo] = sin_dato_por.get(motivo, 0) + 1
+
     cache: dict = {}
     celdas: dict = {}
     ceros_res = {"examinadas": 0, "con_pago_de_envio": 0, "sin_pago_de_envio": 0, "sin_dato": 0, "ejemplos": []}
@@ -202,6 +247,7 @@ def cruce(hoja_filas: list[dict], ecom, mp: MA.ClienteMP, muestra: int = 60, cer
             break
         e = info.get(f["orden"])
         if not e or not e["pagos"]:
+            sin_dato("orden no hallada en Ecom" if not e else "orden de Ecom sin pagos")
             (ceros_res if f["costo"] <= 0 else celdas.setdefault((f["cuenta"], _valor(f["costo"])), _celda()))["sin_dato"] += 1
             continue
         try:
@@ -210,6 +256,7 @@ def cruce(hoja_filas: list[dict], ecom, mp: MA.ClienteMP, muestra: int = 60, cer
             corte = "MP respondió 429 seguido: se cortó la corrida"
             break
         if len(pagos) != len(e["pagos"]):
+            sin_dato("pago de MP sin resolver (404 o error de MP)")
             (ceros_res if f["costo"] <= 0 else celdas.setdefault((f["cuenta"], _valor(f["costo"])), _celda()))["sin_dato"] += 1
             continue
         for p in pagos:
@@ -258,7 +305,10 @@ def cruce(hoja_filas: list[dict], ecom, mp: MA.ClienteMP, muestra: int = 60, cer
     res["llamadas_mp"] = mp.llamadas
     res["corte"] = corte
     tot = {k: sum(c[k] for d in por_cuenta.values() for c in d.values()) for k in ("examinadas", "con_pago_de_envio", "coincide_monto", "pago_de_envio_de_otro_monto", "sin_pago_de_envio", "sin_dato")}
-    res["resumen_muestra"] = tot
+    res["resumen_muestra"] = {**tot, "sin_dato_por_motivo": sin_dato_por, "descartes": descartes, "ecom": res["ecom_busqueda"]}      # la pantalla imprime este resumen entero
+    res["sin_dato_por_motivo"] = sin_dato_por
+    if not sel:
+        res["aviso_muestra_vacia"] = "No hay ventas para examinar: ver `muestra.descartes` (cuántas se descartan y por qué)."
     res["propuesta"] = propuesta(res)
     return res
 
@@ -317,7 +367,9 @@ def detalle_orden(filas_hoja: list[dict], numeros: list[str], ecom, mp: MA.Clien
     out: list = []
     ordenes = [MA.norm_orden(n) for n in numeros][:MAX_ORDENES]
     fechas = {por[o]["fecha"] for o in ordenes if o in por and por[o]["fecha"]}
-    info, fallos = ecom_envios(ecom, fechas, set(ordenes)) if fechas else ({}, {})
+    stats: dict = {}
+    buscar = {o for o in ordenes if o in por and por[o]["fecha"]}
+    info, fallos = ecom_envios(ecom, fechas, buscar, stats) if fechas else ({}, {})
     cache: dict = {}
     llamadas_ml = 0
     for o in ordenes:
@@ -326,8 +378,18 @@ def detalle_orden(filas_hoja: list[dict], numeros: list[str], ecom, mp: MA.Clien
             out.append({"orden": o, "aviso": "no es una venta de ML de la hoja (se busca EXACTO)"})
             continue
         e = info.get(o) or {}
+        motivo_ecom = None
+        if not f["fecha"]:
+            motivo_ecom = f"la fila {f['fila']} no tiene una FechaCreacionVenta legible (celda: «{f.get('fecha_texto') or ''}»): sin fecha no se puede ubicar la orden en Ecom"
+        elif not e:
+            motivo_ecom = (f"orden no hallada en Ecom: se buscó en {', '.join(stats.get('dias_buscados', []))} y en los días vecinos ({', '.join(stats.get('dias_vecinos', [])) or 'ninguno'}), {stats.get('leidas', 0)} órdenes leídas"
+                           + ("; hubo tramos con error: " + "; ".join(f"{k} {v}" for k, v in fallos.items()) if fallos else ""))
+        elif not e.get("pagos"):
+            motivo_ecom = "la orden está en Ecom pero no trae pagos"
         r: dict = {"orden": o, "cuenta": f["cuenta"], "fecha": f["fecha"].isoformat() if f["fecha"] else None, "precio_final": f["precio"], "costo_envio_en_el_sheet": f["costo"],
                    "ecom": {"listCost": e.get("listCost"), "cost": e.get("cost"), "shippingTag": e.get("tag"), "listCost_menos_cost": (round(e["listCost"] - (e.get("cost") or 0), 2) if e.get("listCost") is not None else None)}}
+        r["motivo_ecom"] = motivo_ecom
+        r["ecom"]["motivo"] = motivo_ecom          # la pantalla muestra `ecom` en el Detalle: el motivo tiene que estar ahí
         if not f["cuenta"]:
             r["aviso"] = "cuenta no vinculada o no reconocida: no se consulta ML/MP"
             out.append(r)
@@ -339,6 +401,9 @@ def detalle_orden(filas_hoja: list[dict], numeros: list[str], ecom, mp: MA.Clien
             out.append(r)
             break
         r["pagos_mp"] = pagos
+        ids_pedidos = [x["id"] for x in e.get("pagos", [])]
+        if ids_pedidos and len(pagos) < len(ids_pedidos):
+            r["pagos_mp_sin_resolver"] = [{"id": x, "motivo": (cache.get(x) or ("sin consultar", None, None))[2] or (cache.get(x) or ("sin consultar",))[0]} for x in ids_pedidos if x not in {p["id"] for p in pagos}]
         r["pagos_de_envio"] = [p for p in pagos if p["es_envio"]]
         r["pagos_chicos"] = [p for p in pagos if not p["es_envio"] and (p["bruto"] or 0) <= 1000]
         venta = next((p for p in pagos if not p["es_envio"] and p.get("order_id")), None)
@@ -346,7 +411,8 @@ def detalle_orden(filas_hoja: list[dict], numeros: list[str], ecom, mp: MA.Clien
             r["ml"] = _costos_ml(ml_get, f["cuenta"], venta["order_id"])
             llamadas_ml += 3
         elif not venta:
-            r["ml"] = {"aviso": "no hay un pago de venta con orden de ML para seguir la cadena"}
+            r["ml"] = {"aviso": "no hay un pago de venta con orden de ML para seguir la cadena",
+                       "motivo": motivo_ecom or ("MP no devolvió un pago de venta con orden de ML: " + ("; ".join(f"{x['id']}: {x['motivo']}" for x in r.get("pagos_mp_sin_resolver", [])) or "los pagos de la orden son solo de envío o no tienen orden de ML"))}
         costs = (r.get("ml") or {}).get("costs") or {}
         r["comparacion"] = {"costo_envio_sheet": f["costo"], "listCost_ecom": e.get("listCost"), "gross_amount_ml": costs.get("gross_amount"), "costo_real_al_vendedor_ml": costs.get("vendedor_cost"),
                             "bonificacion_ml": costs.get("vendedor_compensation"), "pago_de_envio_en_mp": (r["pagos_de_envio"][0]["bruto"] if r["pagos_de_envio"] else None),

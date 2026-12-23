@@ -73,7 +73,7 @@ def test_cruce_por_cuenta_y_valor_coincide_sin_pago_otro_monto_y_al_reves():
     it = r["por_cuenta_y_valor"]["IT"]["8091"]
     assert (it["examinadas"], it["coincide_monto"], it["pago_de_envio_de_otro_monto"]) == (2, 1, 1)
     assert r["costo_envio_cero"]["examinadas"] == 2 and r["costo_envio_cero"]["con_pago_de_envio"] == 1 and r["costo_envio_cero"]["sin_pago_de_envio"] == 1       # «al revés»
-    assert r["resumen_muestra"] == {"examinadas": 4, "con_pago_de_envio": 3, "coincide_monto": 2, "pago_de_envio_de_otro_monto": 1, "sin_pago_de_envio": 1, "sin_dato": 0}
+    assert {k: v for k, v in r["resumen_muestra"].items() if k not in ("sin_dato_por_motivo", "descartes", "ecom")} == {"examinadas": 4, "con_pago_de_envio": 3, "coincide_monto": 2, "pago_de_envio_de_otro_monto": 1, "sin_pago_de_envio": 1, "sin_dato": 0}
     assert r["listcost_y_cost_de_ecom_por_valor"]["6291"] == {"listCost=6291.0 cost=0.0": 2} and r["descripciones_de_los_pagos_vistos"]["marketplace_shipment"] == 4
     assert r["propuesta"]["estado"].startswith("solo propuesta") and r["poblacion"]["escalera_4491_6291_8091"]["filas"] == 4
     assert h.ws.escrituras == [] and h.ws.encabezados_escritos == []
@@ -142,3 +142,59 @@ def test_la_pantalla_trae_los_botones_de_costo_de_envio():
     from scripts.paridad_margenes import extraer_funcion
     src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "index.html"), encoding="utf-8").read()
     assert "/ml-costo-envio/orden" in extraer_funcion(src, "cenvOrden") and "/ml-costo-envio/cruce" in extraer_funcion(src, "cenvCruce") and "/ml-costo-envio/estado" in extraer_funcion(src, "cenvEstado")
+
+
+class FakeHojaSerial(FakeHoja):
+    """Como el Sheet real leído sin formato: la fecha llega como número de serie y no como texto."""
+    def __init__(self, filas, cols):
+        super().__init__(filas, cols)
+        orig = self.ws.col_values
+
+        def col_values(i, value_render_option=None):
+            v = orig(i)
+            if value_render_option == "UNFORMATTED_VALUE" and self.encabezados[i - 1] == "FechaCreacionVenta":
+                return [v[0]] + [46000.52 for _ in v[1:]]
+            return v
+        self.ws.col_values = col_values
+
+
+def test_la_fecha_leida_sin_formato_como_numero_de_serie_se_entiende():
+    assert C.fecha_de_celda(46371.5) == date(2026, 12, 15) and C.fecha_de_celda("46371") == date(2026, 12, 15) and C.fecha_de_celda("15/12/2026 10:30") == date(2026, 12, 15)
+    assert C.fecha_de_celda("") is None and C.fecha_de_celda("abc") is None
+
+
+def test_leer_ventas_toma_la_fecha_como_texto_aunque_el_sheet_tenga_formato_de_fecha():
+    h = FakeHojaSerial([fila("1458151", MT, 6291, fecha="15/12/2026")], COLS)
+    f = C.leer_ventas(h)[0]
+    assert f["fecha"] == date(2026, 12, 15) and f["costo"] == 6291
+
+
+def test_detalle_busca_en_los_dias_vecinos_y_explica_cada_motivo():
+    class EcomDia(Ecom2):
+        """La orden figura en Ecom un día después del que dice el Sheet (corte de día distinto)."""
+        def graphql(self, q, v=None):
+            self.consultas.append((v["start"], v["end"]))
+            from datetime import datetime as dt
+            dia = dt.fromtimestamp(v["start"], MA._AR).date()
+            if dia != date(2026, 12, 16):
+                return {"orders": {"find": {"pageInfo": {"page": 1, "pageCount": 1}, "data": []}}}
+            return super().graphql(q, v)
+    h = FakeHoja([fila("1458151", MT, 6291, ids="900", fecha="15/12/2026"), fila("777", MT, 6291, ids="901", fecha="15/12/2026"), fila("888", MT, 6291, ids="902", fecha="")], COLS)
+    ecom = EcomDia({"1458151": {"list": 6990, "cost": 699, "pagos": [("900", 100)]}})
+    get = mp_de({("900", "MT"): (200, mp_pago(100, order_id=5))})
+    r = C.detalle_orden(C.leer_ventas(h), ["1458151", "777", "888"], ecom, cliente(get), lambda u, c: {"shipping": {"id": 1}} if "/orders/" in u else {})
+    o1, o2, o3 = r["ordenes"]
+    assert o1["ecom"]["listCost"] == 6990 and o1["motivo_ecom"] is None and o1["pagos_mp"]            # hallada en el día vecino
+    assert "orden no hallada en Ecom" in o2["motivo_ecom"] and "2026-12-15" in o2["motivo_ecom"] and "2026-12-14" in o2["motivo_ecom"] and o2["ml"]["motivo"]
+    assert "FechaCreacionVenta" in o3["motivo_ecom"] and o3["ecom"]["motivo"] == o3["motivo_ecom"]
+
+
+def test_el_cruce_con_fechas_serie_examina_ventas_y_explica_los_descartes():
+    h = FakeHojaSerial([fila("1", MT, 6291, ids="900", fecha="15/12/2026"), fila("2", IT, 0, ids="901", fecha="15/12/2026"), fila("3", IT, 8091, ids="", fecha="15/12/2026")], COLS)
+    ecom = Ecom2({"1": {"list": 6990, "cost": 699, "pagos": [("900", 1)]}, "2": {"list": 0, "cost": 0, "pagos": [("901", 1)]}})
+    get = mp_de({("900", "MT"): (200, mp_pago(1)), ("901", "IT"): (200, mp_pago(1))})
+    res = C.cruce(C.leer_ventas(h), ecom, cliente(get), 10, 10, date(2026, 12, 1), hoy=HOY)
+    assert res["muestra"]["con_costo_envio"] == 1 and res["resumen_muestra"]["examinadas"] == 1
+    d = res["muestra"]["descartes"]
+    assert res["resumen_muestra"]["descartes"] == d and "sin_dato_por_motivo" in res["resumen_muestra"]
+    assert d["sin_ids_de_pago"] == 1 and d["candidatas_a_la_muestra"] == 2 and res["ecom_busqueda"]["ordenes_halladas"] == 2
