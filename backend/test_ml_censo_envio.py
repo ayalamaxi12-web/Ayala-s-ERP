@@ -94,5 +94,68 @@ def test_solo_lectura_y_persistencia_en_ml_foto(monkeypatch):
     guardados = []
     monkeypatch.setattr(K, "guardar", lambda c: guardados.append(dict(c)) or True)
     monkeypatch.setattr(K, "cargar", K._vacio)
-    K.lanzar(50, hoja_fn=lambda: h, mp_get=mp_de(tabla), ml_fn=lambda: ml_de([], {}), sincrono=True)
+    K.lanzar(50, hoja_fn=lambda: h, mp_get=mp_de(tabla), ml_fn=lambda: ml_de([], {}), sincrono=True, pausa=0)
     assert K._estado["error"] is None and K._estado["resultado"]["resueltas"] == 5 and guardados and h.ws.escrituras == [] and h.ws.encabezados_escritos == []
+
+
+def _correr(monkeypatch, n, ml, tabla=None, **kw):
+    fs, tabla0 = montar()
+    h = FakeHoja(filas(ESPECS), COLS_E)
+    K._estado["corriendo"] = False
+    K._parar.clear()
+    mem = {"c": K._vacio()}
+    monkeypatch.setattr(K, "guardar", lambda c: mem.update(c=c) or True)
+    monkeypatch.setattr(K, "cargar", lambda: mem["c"])
+    r = K.lanzar(n, hoja_fn=lambda: h, mp_get=mp_de(tabla or tabla0), ml_fn=lambda: ml, sincrono=True, pausa=0, **kw)
+    return r, mem
+
+
+def test_encadena_tandas_solo_hasta_censo_completo_con_progreso(monkeypatch):
+    ll = []
+    _correr(monkeypatch, 2, ml_de(ll, {}))
+    e = K.estado()
+    assert e["termino"] == "completo" and e["corriendo"] is False and e["error"] is None
+    assert e["progreso"] == {"resueltas": 5, "sin_resolver": 1, "total": 6} and e["resultado"]["completo"] is True
+    assert sum(1 for x in e["log"] if x.startswith("Tanda ")) >= 3 and e["log"][-1] == "Censo completo."          # 6 filas, de a 2
+
+
+def test_el_boton_frenar_corta_y_deja_lo_resuelto_guardado(monkeypatch):
+    ll = []
+    base = ml_de(ll, {})
+
+    def ml(url, cuenta):
+        if len(ll) >= 3:
+            K.frenar()
+        return base(url, cuenta)
+    _, mem = _correr(monkeypatch, 50, ml)
+    e = K.estado()
+    assert e["termino"] == "frenado" and e["resultado"]["completo"] is False and 0 < len(mem["c"]["res"]) < 5
+    assert K.frenar()["status"] == "no_corre"
+
+
+def test_no_arranca_con_una_acreditacion_corriendo_y_la_acreditacion_no_arranca_con_el_censo(monkeypatch):
+    MA._estado["corriendo"] = True
+    try:
+        r = K.lanzar(10, hoja_fn=lambda: None, sincrono=True)
+        assert r["status"] == "bloqueada_por_acreditacion" and "acreditación" in r["motivo"] and K._estado["corriendo"] is False
+    finally:
+        MA._estado["corriendo"] = False
+    K._estado["corriendo"] = True
+    try:
+        r = MA.lanzar(True, hoja_fn=lambda: None, sincrono=True)
+        assert r["status"] == "bloqueada_por_censo" and MA._estado["corriendo"] is False
+        import pytest
+        from fastapi import HTTPException
+        with pytest.raises(HTTPException) as ex:
+            MA._o_409(r)
+        assert ex.value.status_code == 409
+    finally:
+        K._estado["corriendo"] = False
+
+
+def test_si_ml_sigue_con_429_o_no_hay_progreso_se_frena_en_vez_de_insistir(monkeypatch):
+    def falla(url, cuenta):
+        raise TimeoutError("x")
+    _correr(monkeypatch, 50, falla)
+    e = K.estado()
+    assert e["termino"] == "cortado" and "sin resolver ninguna fila" in e["error"]
