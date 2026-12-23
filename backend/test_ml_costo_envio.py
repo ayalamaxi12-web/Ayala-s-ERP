@@ -253,3 +253,13 @@ def test_el_detalle_muestra_el_tipo_logistico_y_avisa_si_el_sheet_tiene_el_listc
     r = C.detalle_orden(C.leer_ventas(h), ["1460157"], ecom, cliente(get), ml_flex_y_cargo)["ordenes"][0]["regla"]
     assert r["tipo_logistico_ml"] == "self_service / me2" and r["es_flex"] is True and r["propuesta_costo_envio"] == 0.0 and r["entrega_en_el_sheet"] == "Prioritario a domicilio"
     assert r["regla_vigente_listCost_menos_cost_con_datos_de_hoy"] == 6091 and r["el_sheet_coincide_con_la_regla_vigente"] is False and "listCost completo" in r["aviso"]
+
+
+def test_la_regla_vigente_resta_lo_que_pago_el_comprador_listcost_menos_cost():
+    """1460157/1460159/1460160: si el comprador pagó parte del envío (Shipping.cost > 0) el Costo Envio es listCost − cost, nunca el listCost completo (con o sin cargo de envío en MP)."""
+    from rentabilidad.ingesta_ecom_api import _costo_envio_mercadolibre as regla
+    assert regla({"shipping": {"listCost": 8091, "cost": 2000}, "payments": [{"details": None}]}, False) == 6091
+    assert regla({"shipping": {"listCost": "8091.00", "cost": "2000.00"}, "payments": []}, False) == 6091
+    cargo = {"details": {"charges_details": [{"type": "shipping", "accounts": {"from": "collector"}, "amounts": {"original": 8091, "refunded": 0}}]}}
+    assert regla({"shipping": {"listCost": 8091, "cost": 2000}, "payments": [cargo]}, False) == 6091
+    assert regla({"shipping": {"listCost": 8091, "cost": 0}, "payments": []}, False) == 8091 and regla({"shipping": {"listCost": 8091, "cost": 9000}, "payments": []}, False) == 0
