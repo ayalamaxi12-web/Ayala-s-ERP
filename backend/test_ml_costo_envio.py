@@ -198,3 +198,58 @@ def test_el_cruce_con_fechas_serie_examina_ventas_y_explica_los_descartes():
     d = res["muestra"]["descartes"]
     assert res["resumen_muestra"]["descartes"] == d and "sin_dato_por_motivo" in res["resumen_muestra"]
     assert d["sin_ids_de_pago"] == 1 and d["candidatas_a_la_muestra"] == 2 and res["ecom_busqueda"]["ordenes_halladas"] == 2
+
+
+COLS_E = COLS + ["Entrega/Envio"]
+
+
+def fila_e(orden, entrega, **kw):
+    return fila(orden, **kw) + [entrega]
+
+
+def ml_flex_y_cargo(url, cuenta):
+    """ML simulado: la orden 111 es Flex (no cobra, bonifica 899); la 222 es a cargo del vendedor (cobra 9.590)."""
+    if "/orders/" in url:
+        return {"shipping": {"id": int(url.rsplit("/", 1)[1]) * 10}}
+    sid = int(url.split("/shipments/")[1].split("/")[0])
+    if url.endswith("/costs"):
+        return {"gross_amount": 8990, "senders": [{"cost": 0, "compensation": 899}]} if sid == 1110 else {"gross_amount": 9590, "senders": [{"cost": 9590, "compensation": 0}]}
+    return {"logistic_type": "self_service" if sid == 1110 else "cross_docking", "logistic": {"mode": "me2"}, "shipping_option": {"list_cost": 8091, "cost": 0, "name": "x"}, "status": "delivered"}
+
+
+def test_cruce_agrupa_por_tipo_logistico_y_propone_la_regla():
+    h = FakeHoja([fila_e("1", "Prioritario a domicilio", costo=8091, ids="900"), fila_e("2", "Estándar a domicilio", costo=8091, ids="901"), fila_e("3", "Prioritario a domicilio", costo=0, ids="902"),
+                  fila_e("4", "Prioritario a domicilio", costo=8091, ids="903", usuario=MT)], COLS_E)
+    ecom = Ecom2({"1": {"list": 8091, "cost": 0, "pagos": [("900", 1)]}, "2": {"list": 8091, "cost": 0, "pagos": [("901", 1)]}, "3": {"list": 0, "cost": 0, "pagos": [("902", 1)]},
+                  "4": {"list": 8091, "cost": 0, "pagos": [("903", 1)]}})
+    get = mp_de({("900", "IT"): (200, mp_pago(1000, order_id=111, neto=900)), ("901", "IT"): (200, mp_pago(1000, order_id=222)), ("902", "IT"): (200, mp_pago(1000, order_id=111)),
+                 ("903", "MT"): (200, mp_pago(1000, order_id=111))})
+    res = C.cruce(C.leer_ventas(h), ecom, cliente(get), 10, 10, date(2026, 12, 1), hoy=HOY, ml_get=ml_flex_y_cargo)
+    t = res["por_tipo_logistico"]["por_cuenta"]
+    fx = t["IT"]["self_service / me2"]
+    assert (fx["ventas"], fx["con_costo_envio_sheet"], fx["suma_costo_envio_sheet"], fx["suma_costo_real_vendedor_ml"], fx["suma_bonificacion_ml"], fx["sheet_cobra_y_ml_no"]) == (2, 1, 8091.0, 0.0, 1798.0, 1)
+    assert fx["bonificaciones_vistas"] == {"899": 2}
+    cd = t["IT"]["cross_docking / me2"]
+    assert (cd["ventas"], cd["suma_costo_real_vendedor_ml"], cd["sheet_cobra_y_ml_no"], cd["sheet_mayor_que_lo_real"]) == (1, 9590.0, 0, 0)
+    assert t["MT"]["self_service / me2"]["ventas"] == 1 and res["por_tipo_logistico"]["llamadas_ml"] == 12
+    # población y cambios por cuenta (solo del Sheet): Prioritario con costo > 0 pasaría a 0
+    pe = res["poblacion"]["por_entrega_del_sheet"]["IT"]["Prioritario a domicilio"]
+    assert (pe["filas"], pe["con_costo_envio"], pe["con_costo_cero"], pe["en_la_escalera"]) == (2, 1, 1, 1)
+    cam = res["propuesta"]["filas_que_cambiarian_por_cuenta"]
+    assert cam["IT"]["flex_por_etiqueta_pasan_a_cero"] == {"filas": 1, "suma_que_se_quita": 8091.0, "de_las_cuales_en_la_escalera": 1} and cam["IT"]["otros_con_costo_a_verificar_contra_el_costo_real"]["filas"] == 1
+    assert cam["MT"]["flex_por_etiqueta_pasan_a_cero"]["filas"] == 1 and res["propuesta"]["regla_propuesta"][0].startswith("1. Envío Flex")
+
+
+def test_cruce_sin_ml_get_no_consulta_ml():
+    h = FakeHoja([fila_e("1", "Prioritario a domicilio", ids="900")], COLS_E)
+    res = C.cruce(C.leer_ventas(h), Ecom2({"1": {"list": 1, "cost": 0, "pagos": [("900", 1)]}}), cliente(mp_de({("900", "IT"): (200, mp_pago(1))})), 5, 5, date(2026, 12, 1), hoy=HOY)
+    assert "por_tipo_logistico" not in res
+
+
+def test_el_detalle_muestra_el_tipo_logistico_y_avisa_si_el_sheet_tiene_el_listcost_con_cost_mayor_a_cero():
+    h = FakeHoja([fila_e("1460157", "Prioritario a domicilio", usuario=IT, costo=8091, ids="900")], COLS_E)
+    ecom = Ecom2({"1460157": {"list": 8091, "cost": 2000, "pagos": [("900", 1)]}})
+    get = mp_de({("900", "IT"): (200, mp_pago(1000, order_id=111))})
+    r = C.detalle_orden(C.leer_ventas(h), ["1460157"], ecom, cliente(get), ml_flex_y_cargo)["ordenes"][0]["regla"]
+    assert r["tipo_logistico_ml"] == "self_service / me2" and r["es_flex"] is True and r["propuesta_costo_envio"] == 0.0 and r["entrega_en_el_sheet"] == "Prioritario a domicilio"
+    assert r["regla_vigente_listCost_menos_cost_con_datos_de_hoy"] == 6091 and r["el_sheet_coincide_con_la_regla_vigente"] is False and "listCost completo" in r["aviso"]
