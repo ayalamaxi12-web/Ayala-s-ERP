@@ -378,7 +378,7 @@ def cruce(hoja_filas: list[dict], ecom, mp: MA.ClienteMP, muestra: int = 60, cer
 
 
 REGLA_PROPUESTA = [
-    "1. Envío Flex (logistic_type = self_service, «Prioritario a domicilio»): Costo Envio = 0. ML no cobra el envío (da una bonificación) y el flete lo paga la empresa a su cadete por fuera de ML: no es costo de la orden.",
+    "1. Envío Flex = `logistic_type` = self_service (NO la etiqueta «Prioritario a domicilio» del Sheet, que no equivale a Flex): Costo Envio = 0. ML no cobra el envío (la pantalla de ML muestra cargo 0 y una bonificación de $899) y el flete lo paga la empresa a su cadete por fuera de ML: no es costo de la orden. Para Flex NO se usa `/shipments/{id}/costs`: la API devuelve el listCost (p. ej. 8.091) y bonificación 0, que no refleja lo cobrado.",
     "2. Envío a cargo del vendedor (ML lo descuenta del pago de la venta): Costo Envio = costo real de ML (`senders[].cost` de `/shipments/{id}/costs`) o el cargo `shipping` de MP menos lo que pagó el comprador.",
     "3. Full (fulfillment) sin cargo de envío en MP: 0 (igual que hoy).",
     "4. Solo si no se puede saber el tipo logístico ni el costo real: `listCost − cost` de Ecom, rotulado «estimado» (columna aparte), nunca mezclado con los reales.",
