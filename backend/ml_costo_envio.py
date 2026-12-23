@@ -6,6 +6,7 @@ si no cobró y NO es Full → `Shipping.listCost − Shipping.cost` de Ecom (EST
 `GET /ml-costo-envio/orden?numeros=` (hasta 5): por orden, Costo Envio del Sheet, `listCost`/`cost` de Ecom, pagos de MP (cuál es de envío, pagos chicos) y el costo real al vendedor según ML
   (`GET /shipments/{id}/costs`), todo comparado. `POST /ml-costo-envio/cruce`: corrida en segundo plano sobre una MUESTRA de ventas ya acreditadas: por cuenta (IT/MT) y por valor de Costo Envio,
   cuántas tienen un pago de envío en MP, cuántas coinciden en monto, cuántas tienen Costo Envio pero MP no cobró envío y cuántas al revés. `GET /ml-costo-envio/estado`: avance y resultado.
+El cruce (con `con_ml=true`, por defecto desde el endpoint) agrega `por_tipo_logistico`: por cuenta y `logistic_type / mode` del envío (GET /shipments/{id}), cuántas ventas tienen Costo Envio > 0, la suma, el costo real a cargo del vendedor y la bonificación (GET /shipments/{id}/costs); y la propuesta de regla con las filas que cambiarían por cuenta (solo propuesta, no escribe).
 Con tope de consultas por corrida (`MP_CENVIO_TOPE`, 800 por defecto). No devuelve tokens ni claves (ni datos del pagador).
 """
 from __future__ import annotations
@@ -32,7 +33,8 @@ _AR = timezone(timedelta(hours=-3))
 _lock = threading.Lock()
 _estado: dict = {"corriendo": False, "inicio": None, "log": [], "resultado": None, "error": None}
 
-C_COSTO, C_PRECIO = "Costo Envio", "Precio Final"
+C_COSTO, C_PRECIO, C_ENTREGA = "Costo Envio", "Precio Final", "Entrega/Envio"
+TOPE_ML_CRUCE = int(os.getenv("MP_CENVIO_TOPE_ML", "450"))          # consultas a ML del cruce (3 por venta: orden, envío, costos)
 _Q_ENVIO = ("query($page:Int,$start:Int!,$end:Int!,$tab:ID){ orders { find(page:$page, tab:$tab, dateRange:{field:\"MtOrder.created\", byDate:{start:$start,end:$end}}) "
             "{ pageInfo { page pageCount count } data { id customOrderId shipping { listCost cost shippingTag } payments { ownerId transactionAmount } } } } }")
 
@@ -81,7 +83,7 @@ def fecha_de_celda(v) -> date | None:
 def leer_ventas(hoja) -> list[dict]:
     """Una fila por venta de ML (cuenta IT/MT exacta o no): n.º de fila, orden, usuario, fecha, Costo Envio, Precio Final, ids de pago y estado de acreditación ya escritos."""
     cab = hoja.encabezados
-    pedidas = (MA.COL_CLAVE, MA.COL_CANAL, MA.COL_USUARIO, MA.COL_FECHA_VENTA, C_COSTO, C_PRECIO, MA.C_ID, MA.C_ESTADO)
+    pedidas = (MA.COL_CLAVE, MA.COL_CANAL, MA.COL_USUARIO, MA.COL_FECHA_VENTA, C_COSTO, C_PRECIO, MA.C_ID, MA.C_ESTADO, C_ENTREGA)
     if MA.COL_CLAVE not in cab or C_COSTO not in cab:
         raise ValueError("La hoja no tiene «Numero Orden» o «Costo Envio».")
     numericas = (C_COSTO, C_PRECIO)
@@ -94,7 +96,7 @@ def leer_ventas(hoja) -> list[dict]:
         if not orden or not MA.es_ml(str(g(MA.COL_CANAL, i))):
             continue
         out.append({"fila": i + 1, "orden": orden, "usuario": str(g(MA.COL_USUARIO, i)).strip(), "cuenta": MA.cuenta_de(str(g(MA.COL_USUARIO, i))), "fecha": fecha_de_celda(g(MA.COL_FECHA_VENTA, i)), "fecha_texto": str(g(MA.COL_FECHA_VENTA, i)).strip()[:25],
-                    "costo": num_es(g(C_COSTO, i)) or 0.0, "precio": num_es(g(C_PRECIO, i)), "ids": [x.strip() for x in str(g(MA.C_ID, i)).split(",") if x.strip()], "estado": str(g(MA.C_ESTADO, i)).strip()})
+                    "costo": num_es(g(C_COSTO, i)) or 0.0, "precio": num_es(g(C_PRECIO, i)), "ids": [x.strip() for x in str(g(MA.C_ID, i)).split(",") if x.strip()], "estado": str(g(MA.C_ESTADO, i)).strip(), "entrega": str(g(C_ENTREGA, i)).strip()})
     return out
 
 
@@ -114,11 +116,23 @@ def poblacion(filas: list[dict]) -> dict:
             v = d["valores"].setdefault(_valor(f["costo"]), {"filas": 0, "con_acreditacion": 0, "sin_acreditacion": 0})
             v["filas"] += 1
             v["con_acreditacion" if f["estado"] else "sin_acreditacion"] += 1
+    por_entrega: dict = {}
+    for f in filas:
+        d = por_entrega.setdefault(f["cuenta"] or "otra/no vinculada", {}).setdefault(f.get("entrega") or "(sin dato)", {"filas": 0, "con_costo_envio": 0, "suma_costo_envio": 0.0, "con_costo_cero": 0, "en_la_escalera": 0})
+        d["filas"] += 1
+        if f["costo"] > 0:
+            d["con_costo_envio"] += 1
+            d["suma_costo_envio"] = round(d["suma_costo_envio"] + f["costo"], 2)
+            d["en_la_escalera"] += 1 if any(abs(f["costo"] - e) < 0.01 for e in ESCALERA) else 0
+        else:
+            d["con_costo_cero"] += 1
+    for cu, tipos in por_entrega.items():
+        por_entrega[cu] = dict(sorted(tipos.items(), key=lambda x: -x[1]["filas"])[:12])
     for d in por.values():
         d["valores"] = dict(sorted(d["valores"].items(), key=lambda x: -x[1]["filas"])[:15])
     esc = [f for f in filas if f["costo"] > 0 and any(abs(f["costo"] - e) < 0.01 for e in ESCALERA)]
     tot = round(sum(f["costo"] for f in esc), 2)
-    return {"por_cuenta": por, "escalera_4491_6291_8091": {"filas": len(esc), "con_acreditacion": sum(1 for f in esc if f["estado"]), "sin_acreditacion": sum(1 for f in esc if not f["estado"]),
+    return {"por_cuenta": por, "por_entrega_del_sheet": por_entrega, "escalera_4491_6291_8091": {"filas": len(esc), "con_acreditacion": sum(1 for f in esc if f["estado"]), "sin_acreditacion": sum(1 for f in esc if not f["estado"]),
                                                            "suma_costo_envio_con_iva": tot,
                                                            "por_valor": {_valor(e): sum(1 for f in esc if abs(f["costo"] - e) < 0.01) for e in ESCALERA}}}
 
@@ -209,8 +223,44 @@ def _celda() -> dict:
     return {"examinadas": 0, "con_pago_de_envio": 0, "coincide_monto": 0, "pago_de_envio_de_otro_monto": 0, "sin_pago_de_envio": 0, "sin_dato": 0, "ejemplos": {}}
 
 
+def etiqueta_logistica(ml: dict) -> str:
+    """«logistic_type / mode» del envío según ML (`GET /shipments/{id}`); Flex = self_service."""
+    env = ml.get("envio") or {}
+    return f"{env.get('logistic_type') or 'sin_dato'} / {env.get('mode') or 'sin_dato'}"
+
+
+def _acumular_logistica(acc: dict, f: dict, venta: dict, ml: dict) -> None:
+    """Suma una venta al cuadro «por cuenta y tipo logístico»: cuántas tienen Costo Envio > 0, cuánto suman, y lo que ML le cobra de verdad al vendedor (`senders[].cost`) y le bonifica."""
+    if ml.get("error") or not (ml.get("envio") or ml.get("costs")):
+        acc.setdefault("_errores", []).append({"orden": f["orden"], "motivo": ml.get("error") or ml.get("aviso") or "ML no devolvió envío ni costos"})
+        return
+    c = acc.setdefault(f["cuenta"], {}).setdefault(etiqueta_logistica(ml), {"ventas": 0, "con_costo_envio_sheet": 0, "suma_costo_envio_sheet": 0.0, "con_costo_real_a_cargo_del_vendedor": 0,
+                                                                          "suma_costo_real_vendedor_ml": 0.0, "suma_bonificacion_ml": 0.0, "sheet_mayor_que_lo_real": 0, "sheet_cobra_y_ml_no": 0,
+                                                                          "bonificaciones_vistas": {}, "ejemplos": []})
+    costs = ml.get("costs") or {}
+    real, bono = costs.get("vendedor_cost"), costs.get("vendedor_compensation")
+    c["ventas"] += 1
+    if f["costo"] > 0:
+        c["con_costo_envio_sheet"] += 1
+        c["suma_costo_envio_sheet"] = round(c["suma_costo_envio_sheet"] + f["costo"], 2)
+    if real is not None:
+        c["suma_costo_real_vendedor_ml"] = round(c["suma_costo_real_vendedor_ml"] + real, 2)
+        if real > 0:
+            c["con_costo_real_a_cargo_del_vendedor"] += 1
+        if f["costo"] - real > 1.0:
+            c["sheet_mayor_que_lo_real"] += 1
+        if f["costo"] > 0 and real <= 0:
+            c["sheet_cobra_y_ml_no"] += 1
+    if bono:
+        c["suma_bonificacion_ml"] = round(c["suma_bonificacion_ml"] + bono, 2)
+        c["bonificaciones_vistas"][_valor(bono)] = c["bonificaciones_vistas"].get(_valor(bono), 0) + 1
+    if len(c["ejemplos"]) < 4:
+        c["ejemplos"].append({"orden": f["orden"], "costo_envio_sheet": f["costo"], "entrega": f.get("entrega"), "costo_real_vendedor_ml": real, "bonificacion_ml": bono, "gross_amount_ml": costs.get("gross_amount"),
+                              "pago_venta_bruto": venta.get("bruto"), "pago_venta_neto_mp": venta.get("neto"), "estado_envio": (ml.get("envio") or {}).get("status")})
+
+
 def cruce(hoja_filas: list[dict], ecom, mp: MA.ClienteMP, muestra: int = 60, ceros: int = 20, desde: date | None = None, hoy: date | None = None,
-          progreso: Callable[[str], None] = lambda t: None) -> dict:
+          progreso: Callable[[str], None] = lambda t: None, ml_get=None, tope_ml: int = TOPE_ML_CRUCE) -> dict:
     hoy = hoy or datetime.now(_AR).date()
     desde = desde or (hoy - timedelta(days=DIAS_POR_DEFECTO))
     muestra, ceros = max(1, min(int(muestra), MAX_MUESTRA)), max(0, min(int(ceros), MAX_CEROS))
@@ -241,6 +291,8 @@ def cruce(hoja_filas: list[dict], ecom, mp: MA.ClienteMP, muestra: int = 60, cer
     descripciones: dict = {}
     chicos: list = []
     corte = None
+    logistica: dict = {}
+    llamadas_ml, sin_orden_ml = 0, 0
     for k, f in enumerate(sel):
         if mp.agotado():
             corte = f"tope de {mp.tope} consultas a MP: quedaron {len(sel) - k} ventas sin examinar"
@@ -264,6 +316,13 @@ def cruce(hoja_filas: list[dict], ecom, mp: MA.ClienteMP, muestra: int = 60, cer
             descripciones[d] = descripciones.get(d, 0) + 1
             if not p["es_envio"] and (p["bruto"] or 0) <= 1000 and len(chicos) < 25:
                 chicos.append({"orden": f["orden"], "cuenta": f["cuenta"], **{x: p[x] for x in ("id", "bruto", "neto", "description", "operation_type", "order_id", "status")}})
+        if ml_get is not None:
+            venta = next((p for p in pagos if not p["es_envio"] and p.get("order_id")), None)
+            if not venta:
+                sin_orden_ml += 1
+            elif llamadas_ml < tope_ml:
+                _acumular_logistica(logistica, f, venta, _costos_ml(ml_get, f["cuenta"], venta["order_id"]))
+                llamadas_ml += 3
         envios = [p for p in pagos if p["es_envio"]]
         if f["costo"] <= 0:
             ceros_res["examinadas"] += 1
@@ -302,6 +361,11 @@ def cruce(hoja_filas: list[dict], ecom, mp: MA.ClienteMP, muestra: int = 60, cer
     res["listcost_y_cost_de_ecom_por_valor"] = escala
     res["descripciones_de_los_pagos_vistos"] = dict(sorted(descripciones.items(), key=lambda x: -x[1])[:15])
     res["pagos_chicos_que_no_son_envio"] = chicos
+    if ml_get is not None:
+        errores = logistica.pop("_errores", [])
+        res["por_tipo_logistico"] = {"por_cuenta": logistica, "llamadas_ml": llamadas_ml, "tope_ml": tope_ml, "ventas_sin_pago_de_venta_con_orden_de_ml": sin_orden_ml,
+                                     "errores_de_ml": {"cantidad": len(errores), "ejemplos": errores[:5]},
+                                     "aviso": ("Se llegó al tope de consultas a ML: el resto de la muestra no tiene tipo logístico (subí MP_CENVIO_TOPE_ML)." if llamadas_ml >= tope_ml else None)}
     res["llamadas_mp"] = mp.llamadas
     res["corte"] = corte
     tot = {k: sum(c[k] for d in por_cuenta.values() for c in d.values()) for k in ("examinadas", "con_pago_de_envio", "coincide_monto", "pago_de_envio_de_otro_monto", "sin_pago_de_envio", "sin_dato")}
@@ -311,6 +375,33 @@ def cruce(hoja_filas: list[dict], ecom, mp: MA.ClienteMP, muestra: int = 60, cer
         res["aviso_muestra_vacia"] = "No hay ventas para examinar: ver `muestra.descartes` (cuántas se descartan y por qué)."
     res["propuesta"] = propuesta(res)
     return res
+
+
+REGLA_PROPUESTA = [
+    "1. Envío Flex (logistic_type = self_service, «Prioritario a domicilio»): Costo Envio = 0. ML no cobra el envío (da una bonificación) y el flete lo paga la empresa a su cadete por fuera de ML: no es costo de la orden.",
+    "2. Envío a cargo del vendedor (ML lo descuenta del pago de la venta): Costo Envio = costo real de ML (`senders[].cost` de `/shipments/{id}/costs`) o el cargo `shipping` de MP menos lo que pagó el comprador.",
+    "3. Full (fulfillment) sin cargo de envío en MP: 0 (igual que hoy).",
+    "4. Solo si no se puede saber el tipo logístico ni el costo real: `listCost − cost` de Ecom, rotulado «estimado» (columna aparte), nunca mezclado con los reales.",
+]
+
+
+def _es_prioritario(entrega: str) -> bool:
+    return "prioritario" in (entrega or "").lower()
+
+
+def cambios_por_cuenta(por_entrega: dict) -> dict:
+    """Cuántas filas de la hoja cambiarían con la regla: las «Prioritario a domicilio» (Flex, por etiqueta del Sheet: una APROXIMACIÓN, el tipo exacto sale de ML) con Costo Envio > 0 pasarían a 0;
+    el resto con Costo Envio > 0 hay que verificarlo contra el costo real (muestra del cruce o consulta a ML)."""
+    out: dict = {}
+    for cu, tipos in por_entrega.items():
+        fx = [d for t, d in tipos.items() if _es_prioritario(t)]
+        otros = [d for t, d in tipos.items() if not _es_prioritario(t)]
+        out[cu] = {"flex_por_etiqueta_pasan_a_cero": {"filas": sum(d["con_costo_envio"] for d in fx), "suma_que_se_quita": round(sum(d["suma_costo_envio"] for d in fx), 2),
+                                                      "de_las_cuales_en_la_escalera": sum(d["en_la_escalera"] for d in fx)},
+                   "prioritario_que_ya_tiene_cero": sum(d["con_costo_cero"] for d in fx),
+                   "otros_con_costo_a_verificar_contra_el_costo_real": {"filas": sum(d["con_costo_envio"] for d in otros), "suma": round(sum(d["suma_costo_envio"] for d in otros), 2)},
+                   "nota": "Los números por etiqueta salen solo del Sheet (sin consultar nada). Las etiquetas están en `poblacion.por_entrega_del_sheet`."}
+    return out
 
 
 def propuesta(res: dict) -> dict:
@@ -323,6 +414,8 @@ def propuesta(res: dict) -> dict:
                                       if ex else "sin ventas examinadas"),
             "propuesta": ("Costo Envio = lo que ML le cobra realmente al vendedor (`GET /shipments/{id}/costs`, senders[].cost) o, si MP cobró envío, ese pago (marketplace_shipment); 0 si ML no cobró envío. "
                           "La estimación `listCost − cost` solo como último recurso y rotulada «estimado»."),
+            "regla_propuesta": REGLA_PROPUESTA,
+            "filas_que_cambiarian_por_cuenta": cambios_por_cuenta(res["poblacion"]["por_entrega_del_sheet"]),
             "filas_que_cambiarian": {"seguro_a_revisar": p["filas"], "sin_acreditacion_todavia": p["sin_acreditacion"],
                                      "nota": "El número exacto sale de aplicar la regla elegida: la muestra (`sin_pago_de_envio`) dice qué proporción de la escalera pasaría a 0."}}
 
@@ -414,6 +507,19 @@ def detalle_orden(filas_hoja: list[dict], numeros: list[str], ecom, mp: MA.Clien
             r["ml"] = {"aviso": "no hay un pago de venta con orden de ML para seguir la cadena",
                        "motivo": motivo_ecom or ("MP no devolvió un pago de venta con orden de ML: " + ("; ".join(f"{x['id']}: {x['motivo']}" for x in r.get("pagos_mp_sin_resolver", [])) or "los pagos de la orden son solo de envío o no tienen orden de ML"))}
         costs = (r.get("ml") or {}).get("costs") or {}
+        tipo = etiqueta_logistica(r.get("ml") or {}) if (r.get("ml") or {}).get("envio") else None
+        flex = bool(tipo and tipo.startswith("self_service"))
+        lc, ct = e.get("listCost"), e.get("cost")
+        regla_hoy = round(max(lc - (ct or 0), 0), 2) if lc is not None else None
+        real = costs.get("vendedor_cost")
+        r["regla"] = {"tipo_logistico_ml": tipo, "es_flex": flex if tipo else None, "entrega_en_el_sheet": f.get("entrega") or None,
+                      "regla_vigente_listCost_menos_cost_con_datos_de_hoy": regla_hoy,
+                      "el_sheet_coincide_con_la_regla_vigente": (abs(f["costo"] - regla_hoy) <= 1.0 if regla_hoy is not None else None),
+                      "propuesta_costo_envio": (0.0 if flex else (real if real is not None else None)) if tipo else None,
+                      "motivo": (None if tipo else "sin tipo logístico: ML no devolvió el envío (ver ml.aviso/ml.envio_error)")}
+        if regla_hoy is not None and (ct or 0) > 0 and abs(f["costo"] - lc) <= 1.0 and abs(f["costo"] - regla_hoy) > 1.0:
+            r["regla"]["aviso"] = ("El Sheet tiene el listCost completo pero Ecom HOY trae cost > 0 (listCost − cost daría otro valor): el valor se guardó cuando `Shipping.cost` valía 0 (o la fila viene de otro camino); "
+                                   "la fila de la base no se actualiza sola cuando Ecom cambia el cost.")
         r["comparacion"] = {"costo_envio_sheet": f["costo"], "listCost_ecom": e.get("listCost"), "gross_amount_ml": costs.get("gross_amount"), "costo_real_al_vendedor_ml": costs.get("vendedor_cost"),
                             "bonificacion_ml": costs.get("vendedor_compensation"), "pago_de_envio_en_mp": (r["pagos_de_envio"][0]["bruto"] if r["pagos_de_envio"] else None),
                             "el_sheet_coincide_con_el_costo_real_de_ml": (abs(f["costo"] - costs["vendedor_cost"]) <= 1.0 if costs.get("vendedor_cost") is not None else None)}
@@ -422,7 +528,7 @@ def detalle_orden(filas_hoja: list[dict], numeros: list[str], ecom, mp: MA.Clien
 
 
 # ───────────────────────── corrida en segundo plano y endpoints ─────────────────────────
-def lanzar(muestra: int = 60, ceros: int = 20, desde: date | None = None, hoja_fn=None, ecom_fn=None, mp_get=None, sincrono: bool = False) -> dict:
+def lanzar(muestra: int = 60, ceros: int = 20, desde: date | None = None, hoja_fn=None, ecom_fn=None, mp_get=None, sincrono: bool = False, con_ml: bool = False, ml_fn=None) -> dict:
     with _lock:
         if _estado["corriendo"]:
             return {"status": "ya_corriendo", **estado()}
@@ -432,7 +538,8 @@ def lanzar(muestra: int = 60, ceros: int = 20, desde: date | None = None, hoja_f
         try:
             filas = leer_ventas((hoja_fn or MA._hoja_real)())
             _estado["log"].append(f"{len(filas)} ventas de ML leídas del Sheet (solo lectura).")
-            _estado["resultado"] = cruce(filas, (ecom_fn or MA._ecom_real)(), MA.ClienteMP(mp_get or MA.mp_real(), tope=TOPE_MP), muestra, ceros, desde, progreso=lambda t: _estado["log"].append(t))
+            _estado["resultado"] = cruce(filas, (ecom_fn or MA._ecom_real)(), MA.ClienteMP(mp_get or MA.mp_real(), tope=TOPE_MP), muestra, ceros, desde, progreso=lambda t: _estado["log"].append(t),
+                                       ml_get=(ml_fn or _ml_real)() if (con_ml or ml_fn) else None)
             _estado["log"].append("Listo.")
         except Exception as e:  # noqa: BLE001 -- el motivo, sin secretos
             _estado["error"] = f"{type(e).__name__}: {str(e)[:200]}"
@@ -446,18 +553,23 @@ def lanzar(muestra: int = 60, ceros: int = 20, desde: date | None = None, hoja_f
     return {"status": "started", **estado()}
 
 
+def _ml_real():
+    from ecom_sonda import _ml_get_real
+    return _ml_get_real()
+
+
 def estado() -> dict:
     return {"corriendo": _estado["corriendo"], "inicio": _estado["inicio"], "log": _estado["log"][-30:], "resultado": _estado["resultado"], "error": _estado["error"]}
 
 
 @router.post("/cruce")
-async def ep_cruce(request: Request, muestra: int = 60, ceros: int = 20, dias: int = DIAS_POR_DEFECTO):
+async def ep_cruce(request: Request, muestra: int = 60, ceros: int = 20, dias: int = DIAS_POR_DEFECTO, con_ml: bool = True):
     """Lanza el cruce Costo Envio ↔ pagos de envío de MP sobre una muestra (segundo plano; el avance está en /estado). Solo lectura, solo administrador."""
     import ml_consulta
     ml_consulta._admin(request)
     if not (1 <= dias <= 120):
         raise HTTPException(status_code=422, detail="dias: entre 1 y 120.")
-    return await run_in_threadpool(lanzar, muestra, ceros, datetime.now(_AR).date() - timedelta(days=dias))
+    return await run_in_threadpool(lambda: lanzar(muestra, ceros, datetime.now(_AR).date() - timedelta(days=dias), con_ml=con_ml))
 
 
 @router.get("/estado")
