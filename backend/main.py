@@ -62,6 +62,8 @@ import ml_costo_envio
 app.include_router(ml_costo_envio.router)
 import ml_censo_envio
 app.include_router(ml_censo_envio.router)
+from rentabilidad import comparar_erp_sheet
+app.include_router(comparar_erp_sheet.router)
 from reestructura_ml.api import router as reestructura_ml_router  # noqa: E402
 app.include_router(reestructura_ml_router)
 from limpieza_ml.api import router as limpieza_ml_router  # noqa: E402
