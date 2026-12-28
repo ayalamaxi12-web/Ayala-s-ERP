@@ -791,7 +791,7 @@ def _fecha_creacion(created: str | None) -> date | None:
 
 
 def _fila_desde_orden(
-    orden: dict, tc: Decimal, canales: dict[str, str], estados_pago: dict[str, str], ids_full: set[str] = frozenset()
+    orden: dict, tc: Decimal, canales: dict[str, str], estados_pago: dict[str, str], ids_full: set[str] = frozenset(), respaldo_costo: dict | None = None
 ) -> FilaEcom:
     """Traduce un `Order` de la API a `FilaEcom` — mismas reglas que
     `ingesta_ecom._fila_desde_row` (Postventa fuerza precios a 0, costo <=0
@@ -827,10 +827,18 @@ def _fila_desde_orden(
       comisión base estimada o, si ya se cargó, la liquidación real."""
     lineas = orden.get("orderLists") or []
 
-    costo = sum(
-        (_decimal(l["variant"]["cost"]) * _decimal(l["quantity"]) for l in lineas if l.get("variant")),
-        Decimal(0),
-    )
+    # Costo: `Variant.cost × cantidad` de cada línea. Si la línea NO trae costo (publicación sin variante vinculada en Ecom, o SKU madre/vacío) y la publicación de ML tiene un SKU cargado a mano en
+    # `publicacion_sku` con costo > 0 (`respaldo_costo` = {item_ml: (sku, costo unitario USD)}), se usa ese: así la orden nueva no entra con costo 0.
+    costo = Decimal(0)
+    sku_respaldo: dict[int, str] = {}
+    for n, l in enumerate(lineas):
+        c = _decimal(l["variant"]["cost"]) * _decimal(l["quantity"]) if l.get("variant") else Decimal(0)
+        if c <= 0 and respaldo_costo:
+            listing = l.get("listing") or {}
+            m = respaldo_costo.get(listing.get("ownerId")) if listing.get("owner") == "MlItem" else None
+            if m:
+                c, sku_respaldo[n] = m[1] * _decimal(l["quantity"]), m[0]
+        costo += c
 
     owner_code = orden.get("owner") or ""
     integracion = (orden.get("ownerData") or {}).get("owner") or ""
@@ -865,8 +873,8 @@ def _fila_desde_orden(
         precio_sin_iva = sum((_decimal(l.get("subtotalSinImpuestos")) for l in lineas), Decimal(0))
         precio_final = sum((_decimal(l.get("subtotal")) for l in lineas), Decimal(0))
 
-    skus = ", ".join(sku for sku in (_sku_de_linea(l) for l in lineas) if sku)
-    unidades = sum(int(_decimal(l.get("quantity"))) for l in lineas if _sku_de_linea(l)) or None
+    skus = ", ".join(sku for sku in (_sku_de_linea(l) or sku_respaldo.get(n) for n, l in enumerate(lineas)) if sku)
+    unidades = sum(int(_decimal(l.get("quantity"))) for n, l in enumerate(lineas) if _sku_de_linea(l) or n in sku_respaldo) or None
 
     return FilaEcom(
         numero_orden=str(orden.get("customOrderId") or orden["id"]),
@@ -901,9 +909,20 @@ class EcomApiAdapter:
     de persistencia (`persistencia.py`) no necesita saber si el origen fue
     la API o el Excel."""
 
-    def __init__(self, cliente: EcomApiClient | None = None, log: Callable[[str], None] | None = None):
+    def __init__(self, cliente: EcomApiClient | None = None, log: Callable[[str], None] | None = None, respaldo_fn: Callable[[], dict | None] | None = None):
+        self._respaldo_fn = respaldo_fn
         self._cliente = cliente or EcomApiClient()
         self._log = log or (lambda _msg: None)
+
+    def _respaldo_costo(self) -> dict | None:
+        """{item_ml: (sku, costo USD)} del mapeo manual publicación → SKU (tabla `publicacion_sku`) con la última foto del catálogo de costos. Sin red; si la base no responde, sin respaldo."""
+        if self._respaldo_fn is not None:
+            return self._respaldo_fn()
+        try:
+            from .costo_cero_publicaciones import fallback_para_ingesta
+            return fallback_para_ingesta()
+        except Exception:  # noqa: BLE001
+            return None
 
     def periodo(self, desde: date, hasta: date, tc: Decimal) -> ResultadoIngestaEcom:
         self._log("API Ecom: login y tablas de canal / estado de pago")
@@ -914,6 +933,9 @@ class EcomApiAdapter:
         limite_dias = _limite_dias_de_rango(self._cliente)
         fulfillment = ids_fulfillment(self._cliente, desde, hasta, limite_dias)
         self._log(f"API Ecom: {len(ordenes)} órdenes, {len(fulfillment)} de ellas Full")
+        respaldo = self._respaldo_costo()
+        if respaldo:
+            self._log(f"API Ecom: respaldo de costo por publicación (mapeo manual): {len(respaldo)} publicaciones")
 
         lineas: list[FilaEcom] = []
         excluidas: list[FilaEcom] = []
@@ -921,7 +943,7 @@ class EcomApiAdapter:
         ilegibles: list[tuple[str, str]] = []
         for orden in ordenes:
             try:
-                fila = _fila_desde_orden(orden, tc, canales, estados_pago, fulfillment)
+                fila = _fila_desde_orden(orden, tc, canales, estados_pago, fulfillment, respaldo)
             except Exception as e:  # una orden rara no frena la corrida entera
                 numero = str(orden.get("customOrderId") or orden.get("id") or "?")
                 ilegibles.append((numero, f"{type(e).__name__}: {e}"))
