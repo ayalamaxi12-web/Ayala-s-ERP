@@ -2,7 +2,8 @@
 
 Por qué: la etiqueta «Entrega/Envio» del Sheet («Prioritario a domicilio») NO equivale a Flex (en la muestra de 150, solo 10 eran `self_service`). El tipo real sale de `GET /shipments/{id}` (`logistic_type`, `logistic.mode`).
 Cadena por fila: «Id Pago MP» del Sheet → pago de MP (`order.id`) → `GET /orders/{id}` (`shipping.id`) → `GET /shipments/{id}`. Un envío se consulta UNA sola vez (varias filas del mismo envío lo comparten).
-Se corre en tandas (`POST /ml-costo-envio/censo?tanda=200`): cada una retoma donde quedó la anterior (lo ya resuelto no se vuelve a pedir, aunque se reinicie el servidor), con topes propios de consultas a MP y a ML
+Se corre SOLO, en segundo plano: `POST /ml-costo-envio/censo?tanda=200` encadena tandas (con pausa de `MP_CENSO_PAUSA_SEG` entre una y otra) hasta «Censo completo»; `POST /ml-costo-envio/censo/frenar` lo detiene
+(termina la fila en curso y guarda). No arranca si hay una acreditación corriendo y la acreditación no arranca mientras corre el censo. Cada tanda retoma donde quedó la anterior (lo ya resuelto no se vuelve a pedir, aunque se reinicie el servidor), con topes propios de consultas a MP y a ML
 (`MP_CENSO_TOPE_MP`, `MP_CENSO_TOPE_ML`) y el ritmo de `ml_full._get_real` / `ClienteMP`. `GET /ml-costo-envio/censo`: avance y resultado por cuenta y `logistic_type / mode`. Solo administrador.
 """
 from __future__ import annotations
@@ -24,8 +25,12 @@ MODULO_FOTO, CUENTA_FOTO = "cenvio_censo", "todas"
 TOPE_MP = int(os.getenv("MP_CENSO_TOPE_MP", "400"))
 TOPE_ML = int(os.getenv("MP_CENSO_TOPE_ML", "800"))
 TANDA_DEFECTO, TANDA_MAX = 200, 1000
+PAUSA_ENTRE_TANDAS_SEG = float(os.getenv("MP_CENSO_PAUSA_SEG", "20"))
+MAX_TANDAS_SEGUIDAS_CON_429 = 3          # si ML o MP siguen respondiendo 429 tras varias tandas seguidas, se frena en vez de insistir
+MAX_TANDAS_SIN_PROGRESO = 2
 _lock = threading.Lock()
-_estado: dict = {"corriendo": False, "inicio": None, "log": [], "resultado": None, "error": None}
+_estado: dict = {"corriendo": False, "inicio": None, "log": [], "resultado": None, "error": None, "progreso": None, "frenando": False, "termino": None}
+_parar = threading.Event()
 _mem: dict = {}        # copia en memoria de lo ya consultado (si la base no responde, la corrida igual sigue y no repite en este proceso)
 
 
@@ -121,13 +126,16 @@ def resumen(cands: list[dict], c: dict) -> dict:
 
 
 def tanda(filas: list[dict], c: dict, mp: MA.ClienteMP, ml_get, n: int = TANDA_DEFECTO, tope_ml: int = TOPE_ML, guardar_fn: Callable[[dict], object] = lambda c: None,
-          progreso: Callable[[str], None] = lambda t: None) -> dict:
+          progreso: Callable[[str], None] = lambda t: None, parar: Callable[[], bool] = lambda: False, avance: Callable[[int, int, int], None] = lambda a, b, c_: None) -> dict:
     """Procesa hasta `n` filas pendientes. Lo resuelto queda en `c` (se guarda cada 25 filas y al final). Devuelve el resumen y por qué cortó."""
     cands = candidatas(filas)
     pend = [f for f in cands if f["orden"] not in c["res"] and f["orden"] not in c["sin"]]
     llamadas_ml, hechas, corte, errores = 0, 0, None, {}
     pagos: dict = {}
     for f in pend:
+        if parar():
+            corte = "frenado por el usuario"
+            break
         if hechas >= n:
             corte = f"tanda de {n} filas completa"
             break
@@ -170,6 +178,7 @@ def tanda(filas: list[dict], c: dict, mp: MA.ClienteMP, ml_get, n: int = TANDA_D
                 break
             continue
         hechas += 1
+        avance(len(c["res"]), len(c["sin"]), len(cands))
         if hechas % 25 == 0:
             guardar_fn(c)
             progreso(f"{hechas} filas de esta tanda, {llamadas_ml} consultas a ML, {mp.llamadas} a MP")
@@ -178,25 +187,78 @@ def tanda(filas: list[dict], c: dict, mp: MA.ClienteMP, ml_get, n: int = TANDA_D
                                           "errores_transitorios": errores}}
 
 
-def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincrono: bool = False, reiniciar: bool = False) -> dict:
+def acreditacion_corriendo() -> bool:
+    return bool(MA._estado.get("corriendo"))
+
+
+def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincrono: bool = False, reiniciar: bool = False, pausa: float | None = None, encadenar: bool = True) -> dict:
+    """Arranca el censo en segundo plano y encadena tandas hasta «Censo completo» (o hasta que se frene). No arranca si hay una acreditación corriendo."""
+    pausa = PAUSA_ENTRE_TANDAS_SEG if pausa is None else pausa
     with _lock:
         if _estado["corriendo"]:
             return {"status": "ya_corriendo", **estado()}
-        _estado["corriendo"], _estado["inicio"], _estado["log"], _estado["error"] = True, datetime.now(timezone.utc).isoformat(), ["Inicio de la tanda."], None
+        if acreditacion_corriendo():
+            return {"status": "bloqueada_por_acreditacion", "motivo": "Hay una acreditación de MP corriendo: el censo no arranca mientras tanto (comparten el Sheet y las consultas a MP). Esperá a que termine.", **estado()}
+        _parar.clear()
+        _estado["corriendo"], _estado["inicio"], _estado["log"], _estado["error"] = True, datetime.now(timezone.utc).isoformat(), ["Inicio del censo."], None
+        _estado["progreso"], _estado["frenando"], _estado["termino"] = None, False, None
+
+    def avance(res, sin, total):
+        _estado["progreso"] = {"resueltas": res, "sin_resolver": sin, "total": total}
+
+    def esperar(seg: float) -> None:
+        _parar.wait(seg)          # se corta al instante si se frena
 
     def hilo():
+        sin_progreso = seguidas_429 = 0
         try:
             filas = CE.leer_ventas((hoja_fn or MA._hoja_real)())
             c = _vacio() if reiniciar else cargar()
+            mp = MA.ClienteMP(mp_get or MA.mp_real(), tope=TOPE_MP)
+            ml = (ml_fn or CE._ml_real)()
             _estado["log"].append(f"{len(filas)} ventas de ML leídas del Sheet (solo lectura); ya resueltas: {len(c['res'])}.")
-            r = tanda(filas, c, MA.ClienteMP(mp_get or MA.mp_real(), tope=TOPE_MP), (ml_fn or CE._ml_real)(), max(1, min(int(n), TANDA_MAX)), guardar_fn=guardar, progreso=lambda t: _estado["log"].append(t))
-            _estado["resultado"] = r
-            _estado["log"].append("Listo." + (" Censo completo." if r["completo"] else " Quedan filas: volvé a correr la tanda."))
+            k = 0
+            while True:
+                k += 1
+                mp.llamadas = 0
+                r = tanda(filas, c, mp, ml, max(1, min(int(n), TANDA_MAX)), guardar_fn=guardar, progreso=lambda t: _estado["log"].append(t), parar=_parar.is_set, avance=avance)
+                _estado["resultado"] = r
+                avance(len(c["res"]), len(c["sin"]), r["candidatas"])
+                t = r["tanda"]
+                _estado["log"].append(f"Tanda {k}: {t['filas_procesadas']} filas, {t['consultas_ml']} consultas a ML, {t['consultas_mp']} a MP" + (f" · {t['corte']}" if t["corte"] else ""))
+                if r["completo"]:
+                    _estado["termino"] = "completo"
+                    _estado["log"].append("Censo completo.")
+                    break
+                if _parar.is_set():
+                    _estado["termino"] = "frenado"
+                    _estado["log"].append("Frenado por el usuario: lo resuelto quedó guardado; al volver a arrancar sigue desde acá.")
+                    break
+                if not encadenar:
+                    _estado["termino"] = "una_tanda"
+                    break
+                sin_progreso = sin_progreso + 1 if t["filas_procesadas"] == 0 else 0
+                seguidas_429 = seguidas_429 + 1 if "429" in (t["corte"] or "") else 0
+                if seguidas_429 >= MAX_TANDAS_SEGUIDAS_CON_429 or sin_progreso >= MAX_TANDAS_SIN_PROGRESO:
+                    _estado["termino"] = "cortado"
+                    _estado["error"] = ("ML o MP siguen respondiendo 429 tras varias tandas seguidas: se frenó para no insistir. " if seguidas_429 >= MAX_TANDAS_SEGUIDAS_CON_429
+                                        else "Dos tandas seguidas sin resolver ninguna fila (ver errores de la tanda): se frenó. ") + "Lo resuelto quedó guardado; volvé a arrancarlo más tarde."
+                    _estado["log"].append(_estado["error"])
+                    break
+                esperar(pausa * (5 if seguidas_429 else 1))
+                if _parar.is_set():
+                    _estado["termino"] = "frenado"
+                    _estado["log"].append("Frenado por el usuario.")
+                    break
+                if acreditacion_corriendo():          # no debería pasar (la acreditación no arranca con el censo corriendo), pero si pasa se cede el lugar
+                    _estado["termino"] = "cedido"
+                    _estado["log"].append("Arrancó una acreditación: el censo se detiene y retoma al volver a arrancarlo.")
+                    break
         except Exception as e:  # noqa: BLE001
             _estado["error"] = f"{type(e).__name__}: {str(e)[:200]}"
             _estado["log"].append("Error: " + _estado["error"])
         finally:
-            _estado["corriendo"] = False
+            _estado["corriendo"], _estado["frenando"] = False, False
     if sincrono:
         hilo()
     else:
@@ -204,18 +266,42 @@ def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincro
     return {"status": "started", **estado()}
 
 
+def frenar() -> dict:
+    if not _estado["corriendo"]:
+        return {"status": "no_corre", **estado()}
+    _parar.set()
+    _estado["frenando"] = True
+    return {"status": "frenando", **estado()}
+
+
+def corriendo() -> bool:
+    return bool(_estado["corriendo"])
+
+
 def estado() -> dict:
-    return {"corriendo": _estado["corriendo"], "inicio": _estado["inicio"], "log": _estado["log"][-20:], "resultado": _estado["resultado"], "error": _estado["error"]}
+    return {"corriendo": _estado["corriendo"], "frenando": _estado["frenando"], "termino": _estado["termino"], "inicio": _estado["inicio"], "log": _estado["log"][-20:],
+            "progreso": _estado["progreso"], "resultado": _estado["resultado"], "error": _estado["error"]}
 
 
 @router.post("/censo")
 async def ep_censo(request: Request, tanda: int = TANDA_DEFECTO, reiniciar: bool = False):
-    """Una tanda del censo por tipo logístico (segundo plano; avance y resultado en GET /censo). Solo lectura, solo administrador."""
+    """Arranca el censo por tipo logístico y encadena tandas hasta «Censo completo» (segundo plano; avance y resultado en GET /censo). Solo lectura, solo administrador."""
     import ml_consulta
     ml_consulta._admin(request)
     if not (1 <= tanda <= TANDA_MAX):
         raise HTTPException(status_code=422, detail=f"tanda: entre 1 y {TANDA_MAX}.")
-    return await run_in_threadpool(lambda: lanzar(tanda, reiniciar=reiniciar))
+    r = await run_in_threadpool(lambda: lanzar(tanda, reiniciar=reiniciar))
+    if r.get("status") == "bloqueada_por_acreditacion":
+        raise HTTPException(status_code=409, detail=r["motivo"])
+    return r
+
+
+@router.post("/censo/frenar")
+async def ep_censo_frenar(request: Request):
+    """Frena el censo (termina la fila en curso y guarda). Solo administrador."""
+    import ml_consulta
+    ml_consulta._admin(request)
+    return frenar()
 
 
 @router.get("/censo")

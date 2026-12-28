@@ -1284,12 +1284,23 @@ def _ecom_real():
     return EcomApiClient()
 
 
+def censo_corriendo() -> bool:
+    """El censo del costo de envío (`ml_censo_envio`) y la acreditación no corren a la vez: comparten el Sheet y las consultas a MP."""
+    try:
+        import ml_censo_envio
+        return ml_censo_envio.corriendo()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def lanzar(prueba: bool, origen: str = "manual", hoja_fn=None, ecom_fn=None, mp_get=None, sincrono: bool = False) -> dict:
     """Una sola corrida a la vez. `prueba=True` no escribe nada. Devuelve el estado inicial; el resultado se lee con `estado()`."""
     escribir = (not prueba) and escritura_habilitada()
     with _lock:
         if _estado["corriendo"]:
             return {"status": "ya_corriendo", **estado()}
+        if censo_corriendo():
+            return {"status": "bloqueada_por_censo", "motivo": "Está corriendo el censo por tipo logístico del costo de envío: la acreditación no arranca mientras tanto (comparten el Sheet y las consultas a MP). Frená el censo o esperá a que termine.", **estado()}
         _estado.update(corriendo=True, modo="PRUEBA" if prueba else ("ESCRITURA" if escribir else "SIN ESCRIBIR"), inicio=datetime.now(timezone.utc).isoformat(), log=[f"Inicio ({origen})."],
                        resultado=None, error=None, progreso=None, restaurado_de=None)
 
@@ -1389,7 +1400,7 @@ def iniciar_programador(espera_inicial: float = 120.0, hora: str | None = None) 
         while True:
             try:
                 ahora = datetime.now(_AR)
-                if ahora.date() != ultimo["dia"] and (ahora.hour, ahora.minute) >= (int(hh), int(mm)) and not _estado["corriendo"]:
+                if ahora.date() != ultimo["dia"] and (ahora.hour, ahora.minute) >= (int(hh), int(mm)) and not _estado["corriendo"] and not censo_corriendo():          # con el censo corriendo se espera: el día no se marca como hecho
                     ultimo["dia"] = ahora.date()
                     lanzar(False, "automática", sincrono=True)
             except Exception as e:  # noqa: BLE001
@@ -1407,12 +1418,19 @@ async def ep_estado(request: Request):
     return estado()
 
 
+def _o_409(r: dict) -> dict:
+    """Si no arrancó porque corre el censo del costo de envío, el motivo llega a la pantalla (la pantalla muestra `detail`)."""
+    if r.get("status") == "bloqueada_por_censo":
+        raise HTTPException(status_code=409, detail=r["motivo"])
+    return r
+
+
 @router.post("/prueba")
 async def ep_prueba(request: Request):
     """PRUEBA: 20 filas de ejemplo con lo que se escribiría; no escribe nada."""
     import ml_consulta
     ml_consulta._admin(request)
-    return await run_in_threadpool(lanzar, True)
+    return _o_409(await run_in_threadpool(lanzar, True))
 
 
 @router.post("/ejecutar")
@@ -1422,7 +1440,7 @@ async def ep_ejecutar(request: Request):
     ml_consulta._admin(request)
     if not escritura_habilitada():
         raise HTTPException(status_code=403, detail="La escritura está apagada: definí MP_ACRED_ESCRITURA=1 en Railway después de validar la PRUEBA.")
-    return await run_in_threadpool(lanzar, False)
+    return _o_409(await run_in_threadpool(lanzar, False))
 
 
 @router.get("/auditoria")
