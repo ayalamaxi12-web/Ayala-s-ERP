@@ -953,3 +953,20 @@ class CorreccionCostoCero(Base):
     error: Mapped[str | None] = mapped_column(String(300), nullable=True)
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class PublicacionSku(Base):
+    """Mapeo MANUAL «publicación de ML (+ variante) → SKU» (lo carga Maxx en la tarjeta «Corregir órdenes con costo 0»). Sirve para decidir el SKU de una publicación cuyas órdenes llegan con SKU vacío:
+    la corrección del costo 0 lo usa con prioridad sobre las demás reglas y la ingesta lo usa como respaldo del costo (así las órdenes nuevas no entran con costo 0).
+    `variacion_id` vacío = toda la publicación."""
+
+    __tablename__ = "publicacion_sku"
+    __table_args__ = (UniqueConstraint("item_ml", "variacion_id", name="uq_publicacion_sku_item_variacion"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    item_ml: Mapped[str] = mapped_column(String(32), index=True)
+    variacion_id: Mapped[str] = mapped_column(String(32), default="")
+    sku: Mapped[str] = mapped_column(String(100))
+    nota: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
