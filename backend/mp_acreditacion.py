@@ -1293,6 +1293,15 @@ def censo_corriendo() -> bool:
         return False
 
 
+def correccion_costo_cero_corriendo() -> bool:
+    """La corrección de órdenes con costo 0 (`rentabilidad.correccion_costo_cero`) escribe en el mismo Sheet: no corre a la vez que la acreditación."""
+    try:
+        from rentabilidad import correccion_costo_cero
+        return correccion_costo_cero.corriendo()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def lanzar(prueba: bool, origen: str = "manual", hoja_fn=None, ecom_fn=None, mp_get=None, sincrono: bool = False) -> dict:
     """Una sola corrida a la vez. `prueba=True` no escribe nada. Devuelve el estado inicial; el resultado se lee con `estado()`."""
     escribir = (not prueba) and escritura_habilitada()
@@ -1301,6 +1310,8 @@ def lanzar(prueba: bool, origen: str = "manual", hoja_fn=None, ecom_fn=None, mp_
             return {"status": "ya_corriendo", **estado()}
         if censo_corriendo():
             return {"status": "bloqueada_por_censo", "motivo": "Está corriendo el censo por tipo logístico del costo de envío: la acreditación no arranca mientras tanto (comparten el Sheet y las consultas a MP). Frená el censo o esperá a que termine.", **estado()}
+        if correccion_costo_cero_corriendo():
+            return {"status": "bloqueada_por_censo", "motivo": "Está corriendo la corrección de órdenes con costo 0: la acreditación no arranca mientras tanto (comparten las escrituras al Sheet). Frenala o esperá a que termine.", **estado()}
         _estado.update(corriendo=True, modo="PRUEBA" if prueba else ("ESCRITURA" if escribir else "SIN ESCRIBIR"), inicio=datetime.now(timezone.utc).isoformat(), log=[f"Inicio ({origen})."],
                        resultado=None, error=None, progreso=None, restaurado_de=None)
 
@@ -1400,7 +1411,7 @@ def iniciar_programador(espera_inicial: float = 120.0, hora: str | None = None) 
         while True:
             try:
                 ahora = datetime.now(_AR)
-                if ahora.date() != ultimo["dia"] and (ahora.hour, ahora.minute) >= (int(hh), int(mm)) and not _estado["corriendo"] and not censo_corriendo():          # con el censo corriendo se espera: el día no se marca como hecho
+                if ahora.date() != ultimo["dia"] and (ahora.hour, ahora.minute) >= (int(hh), int(mm)) and not _estado["corriendo"] and not censo_corriendo() and not correccion_costo_cero_corriendo():          # con el censo corriendo se espera: el día no se marca como hecho
                     ultimo["dia"] = ahora.date()
                     lanzar(False, "automática", sincrono=True)
             except Exception as e:  # noqa: BLE001

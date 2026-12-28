@@ -927,3 +927,29 @@ class MlEnvioCorrida(Base):
     descartadas: Mapped[int] = mapped_column(Integer, default=0)
     fallos: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str] = mapped_column(Text, default="")
+
+
+class CorreccionCostoCero(Base):
+    """Una corrección de costo 0 (probable SKU madre) de una orden de `venta_ecom`: sirve a la vez de AUDITORÍA (valores anteriores, para poder revertir) y de ESTADO de la corrida
+    (sobrevive a reinicios; `estado`: pendiente → erp_ok → completa · omitida · error). Ver `correccion_costo_cero.py`. Una orden `completa` no se vuelve a tocar."""
+
+    __tablename__ = "correccion_costo_cero"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    lote: Mapped[str] = mapped_column(String(32), index=True)
+    numero_orden: Mapped[str] = mapped_column(String(64), index=True)
+    estado: Mapped[str] = mapped_column(String(16), default="pendiente", index=True)
+    regla: Mapped[str] = mapped_column(String(48), default="")
+    costo_viejo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    costo_nuevo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    neto_viejo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    neto_nuevo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    rentabilidad_vieja: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    rentabilidad_nueva: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    valores_erp_viejos: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)   # todas las columnas del ERP que cambia el recálculo
+    sheet_estado: Mapped[str | None] = mapped_column(String(24), nullable=True)      # escrita · no_esta_en_el_sheet · fila_corrida · sin_columnas · error
+    valores_sheet_viejos: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)   # {fila: {columna: valor anterior}}
+    detalle: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)                 # SKU, variantes y costos de donde salió el costo nuevo
+    error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -1528,6 +1528,9 @@ def _job_confirmar_rechequeo(job_id: str, revision_id: str) -> None:
 def rechequeo_ecom(payload: RechequeoIn) -> dict:
     """`ejecutar=False` (por defecto): revisa y cuenta lo que falta, sin escribir nada. `ejecutar=True` + `revision_id`: agrega lo que esa revisión encontró (vale 60 min)."""
     if payload.ejecutar:
+        from . import correccion_costo_cero
+        if correccion_costo_cero.corriendo():
+            raise HTTPException(409, "Está corriendo la corrección de órdenes con costo 0: el «Agregar» no arranca mientras tanto (comparten las escrituras al Sheet). Esperá a que termine.")
         p = _rechequeo_pendiente.get(payload.revision_id or "")
         if p is None or time.time() - p["en"] > _VIGENCIA_REVISION_SEG:
             raise HTTPException(409, "Primero hay que revisar (esa revisión no existe, ya se usó o pasó más de una hora): volvé a apretar «Revisar».")
