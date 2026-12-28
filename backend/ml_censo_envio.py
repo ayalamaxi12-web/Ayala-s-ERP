@@ -187,6 +187,10 @@ def tanda(filas: list[dict], c: dict, mp: MA.ClienteMP, ml_get, n: int = TANDA_D
                                           "errores_transitorios": errores}}
 
 
+def _correccion_corriendo() -> bool:
+    return MA.correccion_costo_cero_corriendo()
+
+
 def acreditacion_corriendo() -> bool:
     return bool(MA._estado.get("corriendo"))
 
@@ -199,6 +203,8 @@ def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincro
             return {"status": "ya_corriendo", **estado()}
         if acreditacion_corriendo():
             return {"status": "bloqueada_por_acreditacion", "motivo": "Hay una acreditación de MP corriendo: el censo no arranca mientras tanto (comparten el Sheet y las consultas a MP). Esperá a que termine.", **estado()}
+        if _correccion_corriendo():
+            return {"status": "bloqueada_por_acreditacion", "motivo": "Está corriendo la corrección de órdenes con costo 0 (escribe en el Sheet): el censo no arranca mientras tanto. Esperá a que termine.", **estado()}
         _parar.clear()
         _estado["corriendo"], _estado["inicio"], _estado["log"], _estado["error"] = True, datetime.now(timezone.utc).isoformat(), ["Inicio del censo."], None
         _estado["progreso"], _estado["frenando"], _estado["termino"] = None, False, None
