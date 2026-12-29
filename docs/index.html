@@ -1303,6 +1303,7 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
     <button type="button" class="btn" id="ces-csv" onclick="cesCsv()" style="display:none">⬇ Descargar CSV</button></div>
   <div id="ces-estado" role="status" aria-live="polite" class="ofx-nota"></div>
   <div id="ces-res"></div>
+</div></details>
 <details class="ofm-sec" id="ccc-sec" style="margin:0 0 12px" ontoggle="if(this.open&&!CCC.res)cccProgreso()"><summary>🧮 Corregir órdenes con costo 0 (probable SKU madre)</summary><div class="ofm-sec-c">
   <p class="ofx-nota">Las órdenes que entraron con costo 0 inflan la rentabilidad. <b>Simular</b> no escribe nada: muestra cuáles se corrigen (SKU madre cuyas variantes tienen <b>todas el mismo costo</b>) y cuáles quedan «a mano» (costos distintos, SKU vacío sin certeza, SKU inexistente). Recién con <b>Aplicar</b> se actualiza el ERP (mismo recálculo que las demás ventas) y, en el Sheet, solo las columnas que dependen del costo, buscando por «Numero Orden». Guarda el valor anterior de cada cambio. No escribe en Ecom, Mercado Libre ni Mercado Pago, y no corre si hay una acreditación, un «Agregar» o el censo de envíos.</p>
   <div class="ofx-fila"><button type="button" class="btn primary" id="ccc-sim" onclick="cccSimular()">Simular (no escribe nada)</button>
