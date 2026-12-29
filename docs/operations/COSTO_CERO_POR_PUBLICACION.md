@@ -19,3 +19,6 @@ El botón «Diagnosticar» de cada grupo lo confirma con datos reales (una orden
 ## Limitaciones conocidas
 - El mapeo es por publicación: `variacion_id` está en la tabla pero hoy no se usa (la variante de cada orden no está guardada).
 - Las órdenes corregidas por mapeo siguen con `skus_vendidos` vacío en el ERP (solo cambia costo y lo que depende de él).
+
+## Adenda 29/12/2026 — cantidad de unidades leída de Ecom
+Las órdenes con costo 0 que quedaban «a mano» por «no está guardada la cantidad de unidades de la orden» (la ingesta solo suma las líneas que traen SKU) ahora se resuelven en el Simular leyendo de Ecom, SOLO LECTURA, las líneas de la orden (`unidades_ecom.lineas_de_ordenes`: cantidad, SKU y publicación por línea; agrupado por día, ±1 día por el huso). Una línea / un producto: costo del SKU (de la línea o del mapeo de la publicación) × cantidad. **Carrito con varios productos:** solo se corrige si cada línea se resuelve con certeza (SKU de la línea o mapeo de su publicación, costo único en el catálogo): costo = Σ costo × cantidad por línea (regla `carrito_por_linea`); si alguna línea no se resuelve queda «a mano» con las líneas listadas para mapear la que falta. Aplicar guarda `unidades` en el ERP (valor anterior en `valores_erp_viejos`). Sin Ecom el plan queda como antes.
