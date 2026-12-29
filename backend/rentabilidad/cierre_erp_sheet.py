@@ -40,6 +40,7 @@ COLS_RENTABILIDAD = ("Rentabilidad", "Rentabilidad USD", "% Rentabilidad")
 MOTIVO_EXTERNO = "Canal externo (mp_external_reference): no es una venta"
 MOTIVO_NO_EXISTE = "No existe en Ecom, probable cancelada"
 ACCION_FECHA = "fecha_a_fecha_real"          # `fechas_sheet`: texto ISO → fecha real en las columnas de fecha (usa este mismo lote / auditoría)
+ESTADO_CANCELADA_CIERRE = "Cancelada (cierre)"           # lo que se escribe en EstadoPago (columna F) de las filas marcadas con MOTIVO_NO_EXISTE
 TOPE_VERIFICACIONES_ECOM = 300
 DIAS_DE_GRACIA_ECOM = 2          # una orden del Sheet de los últimos días puede estar por entrar al ERP: no se la da por inexistente
 ESTADOS_VALIDOS = ("Cobrado", "Cobro Parcial")
@@ -226,6 +227,34 @@ def simular(db: Session, filas_sheet: list[dict], desde: date | None = None, has
         res["listas"] = {"desde": desde.isoformat(), "hasta": hasta.isoformat(), "solo_en_erp": c["solo_en_erp"]["detalle"], "solo_en_erp_por_motivo": c["solo_en_erp"]["por_motivo"],
                          "importes_distintos": c["importes_distintos"]["todas"], "no_contadas_por_motivo": c["resumen_por_motivo"]}
     res["informe"] = informe(res)
+    return res
+
+
+def simular_canceladas(db: Session, filas_sheet: list[dict]) -> dict:
+    """PASO APARTE, SOLO LECTURA: filas del Sheet ya marcadas «No existe en Ecom, probable cancelada» en «Excluida en ERP» cuyo EstadoPago (columna F) todavía no dice «Cancelada (cierre)» (el Aplicar del cierre solo escribe la
+    marca, no el estado). Si la orden apareció en el ERP no se toca (el cierre normal la vuelve a contar con el estado del ERP). Plan: EstadoPago ← «Cancelada (cierre)»; no cambia lo que cuenta (ya estaban fuera)."""
+    en_erp = {norm_orden(n) for (n,) in db.query(VentaEcom.numero_orden).all()}
+    plan, ya, ahora_en_erp = [], 0, []
+    for f in filas_sheet:
+        if f["excluida_actual"] != MOTIVO_NO_EXISTE:
+            continue
+        base = {"numero_orden": f["orden"], "fila_sheet": f["fila"], "fecha": f["fecha"].isoformat() if f["fecha"] else None, "cuenta": _cuenta_de(f["usuario"]), "canal": f["canal"], "facturacion": round(f["precio"], 2),
+                "estado_pago_sheet": f["estado_pago"], "estado_venta_sheet": f["estado_venta"], "excluida_actual": f["excluida_actual"]}
+        if f["orden"] in en_erp:
+            ahora_en_erp.append({**base, "motivo": "ya está en el ERP: no se toca (correr el cierre normal)"})
+        elif str(f["estado_pago"]).strip() == ESTADO_CANCELADA_CIERRE:
+            ya += 1
+        else:
+            plan.append({**base, "accion": "marcar_cancelada", "motivo": f"EstadoPago «{f['estado_pago']}» → «{ESTADO_CANCELADA_CIERRE}»", "valores": {COL_ESTADO_PAGO: ESTADO_CANCELADA_CIERRE},
+                         "rentabilidad": round(f["rentabilidad"], 2), "cambia_estado": True, "estado_pago_erp": None, "excluida_nueva": f["excluida_actual"]})
+    por: dict = {}
+    for p in plan:
+        d = por.setdefault(p["estado_pago_sheet"] or "(vacío)", {"filas": 0, "facturacion": 0.0})
+        d["filas"] += 1
+        d["facturacion"] = round(d["facturacion"] + p["facturacion"], 2)
+    res = {"plan": plan, "ahora_en_erp": ahora_en_erp, "resumen": {"filas_que_cambian": len(plan), "ya_con_el_estado": ya, "ahora_en_el_erp_no_se_tocan": len(ahora_en_erp), "por_estado_actual": por}}
+    res["informe"] = (f"Canceladas del cierre: {len(plan)} filas pasan a EstadoPago «{ESTADO_CANCELADA_CIERRE}» (hoy: "
+                      + ", ".join(f"{k} × {v['filas']}" for k, v in por.items()) + f"); {ya} ya lo tienen; {len(ahora_en_erp)} están ahora en el ERP y no se tocan. No cambia lo que cuenta: ya estaban excluidas.")
     return res
 
 
@@ -503,6 +532,44 @@ def _job_simular(job_id: str, desde: date | None, hasta: date | None) -> None:
         _simulando["job"] = None
 
 
+def _job_simular_canceladas(job_id: str) -> None:
+    j = _simulaciones[job_id]
+    try:
+        j["log"].append("Leyendo el Sheet (solo lectura)...")
+        filas = leer_sheet(CC._hoja())
+        with sesion() as db:
+            res = simular_canceladas(db, filas)
+            db.rollback()
+        j.update(status="done", result=res, en=time.time(), tipo="canceladas")
+        j["log"].append(f"Listo: {res['resumen']['filas_que_cambian']} filas pasan a «{ESTADO_CANCELADA_CIERRE}».")
+    except Exception as e:  # noqa: BLE001
+        j["status"] = "error"
+        j["log"].append(f"Error: {type(e).__name__}: {str(e)[:200]}")
+    finally:
+        _simulando["job"] = None
+
+
+@router.post("/canceladas/simular")
+def ep_simular_canceladas() -> dict:
+    """Paso aparte: simula escribir «Cancelada (cierre)» en EstadoPago de las filas marcadas «No existe en Ecom, probable cancelada». No escribe nada."""
+    if _simulando["job"]:
+        return {"job_id": _simulando["job"]}
+    job_id = f"ccie_{int(time.time() * 1000)}"
+    _simulaciones[job_id] = {"status": "running", "log": [], "result": None, "en": time.time(), "tipo": "canceladas"}
+    _simulando["job"] = job_id
+    threading.Thread(target=_job_simular_canceladas, args=(job_id,), daemon=True).start()
+    return {"job_id": job_id}
+
+
+@router.post("/canceladas/aplicar")
+def ep_aplicar_canceladas(payload: dict) -> dict:
+    """Aplica la simulación de `/canceladas/simular` (misma auditoría por celda que el cierre; «Reanudar» y «Frenar» sirven igual)."""
+    j = _simulaciones.get(str(payload.get("revision_id") or ""))
+    if j is None or j.get("status") != "done" or j.get("tipo") != "canceladas" or time.time() - j.get("en", 0) > VIGENCIA_SIMULACION_SEG:
+        raise HTTPException(409, "Primero hay que simular las canceladas (esa simulación no existe, no es de este paso, ya se usó o pasó más de una hora).")
+    return ep_aplicar({**payload, "_canceladas": True})
+
+
 @router.post("/simular")
 def ep_simular(payload: dict | None = None) -> dict:
     """Simulación: no escribe nada. `desde`/`hasta` (opcionales) agregan las listas «solo en el ERP» e «importe distinto» de ese período."""
@@ -529,7 +596,7 @@ def ep_simular_estado(job_id: str) -> dict:
 @router.post("/aplicar")
 def ep_aplicar(payload: dict) -> dict:
     j = _simulaciones.get(str(payload.get("revision_id") or ""))
-    if j is None or j.get("status") != "done" or time.time() - j.get("en", 0) > VIGENCIA_SIMULACION_SEG:
+    if j is None or j.get("status") != "done" or j.get("tipo") == "canceladas" and not payload.get("_canceladas") or time.time() - j.get("en", 0) > VIGENCIA_SIMULACION_SEG:
         raise HTTPException(409, "Primero hay que simular (esa simulación no existe, ya se usó o pasó más de una hora): apretá «Simular».")
     b = bloqueos(CC._agregar_corriendo)
     if b or _estado["corriendo"]:

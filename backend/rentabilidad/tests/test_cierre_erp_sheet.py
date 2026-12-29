@@ -293,3 +293,24 @@ def test_el_erp_escribe_las_fechas_como_fecha_real_al_agregar():
     ws = W()
     HojaSheet(ws).agregar([{"Numero Orden": "2", "FechaCreacionVenta": "2026-12-28", "FechaPago": "2026-12-28", "Canal De Venta": "Web"}])
     assert ws.escrito[0][1] == [["2", 46384, 46384, "Web"]] and ("B3:B3", "d/m/yyyy") in ws.formatos and ("C3:C3", "d/m/yyyy") in ws.formatos
+
+
+def test_canceladas_del_cierre_paso_aparte_simula_sin_escribir_y_aplica_con_auditoria(datos):
+    """Las filas marcadas «No existe en Ecom, probable cancelada» que siguen con EstadoPago «Cobrado» pasan a «Cancelada (cierre)» (columna F); la orden que ya está en el ERP no se toca."""
+    hoja, i = _hoja(SHEET + [("78", "Mercadolibre", "Cobrado", "Entregada", 700, 10)], con_columna=True)
+    ws = hoja.ws
+    for fila in ws.filas:
+        if fila[i["Numero Orden"]] in ("77", "78", "3"):
+            fila[i["Excluida en ERP"]] = C.MOTIVO_NO_EXISTE                 # la «3» sí está en el ERP; la «77» y la «78» no
+    ws.filas[-1][i["EstadoPago"]] = C.ESTADO_CANCELADA_CIERRE                # la «78» ya tiene el estado
+    antes = [list(f) for f in ws.filas]
+    r = C.simular_canceladas(datos, C.leer_sheet(hoja))
+    assert [p["numero_orden"] for p in r["plan"]] == ["77"] and r["plan"][0]["valores"] == {"EstadoPago": "Cancelada (cierre)"}
+    assert r["resumen"]["ya_con_el_estado"] == 1 and [x["numero_orden"] for x in r["ahora_en_erp"]] == ["3"] and ws.filas == antes
+    lote = C.preparar_lote(datos, r["plan"])
+    C.aplicar_tanda(_factory(datos), hoja, lote, 100)
+    fila77 = next(f for f in ws.filas if f[i["Numero Orden"]] == "77")
+    assert fila77[i["EstadoPago"]] == "Cancelada (cierre)" and fila77[i["Excluida en ERP"]] == C.MOTIVO_NO_EXISTE
+    c = datos.query(CierreErpSheet).filter_by(lote=lote).one()
+    assert c.estado == "completa" and c.valores_sheet_viejos == {"EstadoPago": "Cobrado"}
+    assert C.simular_canceladas(datos, C.leer_sheet(hoja))["plan"] == []
