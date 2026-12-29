@@ -726,3 +726,5 @@ Maxx verificó contra el Sheet que la comisión web es el cargo real de Mercado 
 
 ## Adenda 2026-12-29 — Devoluciones de Frávega
 Las órdenes de Frávega devueltas (ids de las liquidaciones y de Seller Central) se excluyen con el motivo «Devolución Frávega»; Simular lista también las que no cruzan por id. Ver `docs/operations/DEVOLUCIONES_FRAVEGA.md`.
+## Adenda 2026-12-29 — Frávega: estimación con el promedio ponderado real
+Una orden de Frávega sin liquidación se estima con (en orden): el historial de comisión del SKU; si no hay, el promedio PONDERADO de las órdenes ya liquidadas (Σ comisión ÷ Σ Precio Final; antes la mediana); y sin historia alguna, el parámetro `fravega_comision_promedio` = 28,7 % (quincena 1-15/12: 122 ventas al 25,6 %, 30 al 31,6 % y 30 al 15 %) en lugar del 25,6 % fijo (15 % + 10,6 % de 6 cuotas). La liquidación real siempre reemplaza la estimación. No se recalculan filas ya guardadas.

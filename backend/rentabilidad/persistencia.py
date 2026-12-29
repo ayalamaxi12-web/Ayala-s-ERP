@@ -377,7 +377,7 @@ class ComisionFravega:
 
 def _historico_fravega(db: Session) -> dict:
     """Lo que Frávega realmente cobró en las órdenes ya liquidadas: por SKU la tasa efectiva de comisión (comisión ÷ Precio Final, que incluye el plan de
-    cuotas del SKU: 15 % de base + 6,8 / 10,6 / 13,7 / 16,6 %) y el fee logístico; más las medianas generales para los SKU sin historia. Se calcula una vez
+    cuotas del SKU: 15 % de base + 6,8 / 10,6 / 13,7 / 16,6 %) y el fee logístico; más el promedio ponderado de la comisión (Σ comisión ÷ Σ Precio Final) y la mediana del fee para los SKU sin historia. Se calcula una vez
     por sesión (`db.info`)."""
     cache = db.info.get("_historico_fravega")
     if cache is not None:
@@ -394,26 +394,28 @@ def _historico_fravega(db: Session) -> dict:
         acum[1] += f.fee_logistico
     tasas: dict[str, list[Decimal]] = {}
     fees: dict[str, list[Decimal]] = {}
+    suma_comision, suma_precio = Decimal(0), Decimal(0)           # promedio PONDERADO por Precio Final (cada orden pesa lo que vendió): mezcla real de planes de cuotas
     for orden, (comision, fee) in por_orden.items():
         if orden not in de_orden:
             continue
         sku, pf = de_orden[orden]
         if comision > 0 and pf and pf > 0:
             tasas.setdefault(sku, []).append(comision / pf)
+            suma_comision += comision
+            suma_precio += pf
         if fee > 0:
             fees.setdefault(sku, []).append(fee)
     media = lambda xs: sum(xs, Decimal(0)) / len(xs)
     todas_tasas, todos_fees = [t for xs in tasas.values() for t in xs], [x for xs in fees.values() for x in xs]
     cache = {"tasa_sku": {k: media(v) for k, v in tasas.items()}, "fee_sku": {k: media(v) for k, v in fees.items()},
-             "tasa_general": Decimal(str(median(todas_tasas))) if todas_tasas else None, "fee_general": Decimal(str(median(todos_fees))) if todos_fees else None}
+             "tasa_general": (suma_comision / suma_precio) if suma_precio > 0 else None, "fee_general": Decimal(str(median(todos_fees))) if todos_fees else None}
     db.info["_historico_fravega"] = cache
     return cache
 
 
 def estimar_fravega(db: Session, sku: str | None, precio_final: Decimal) -> tuple[Decimal, Decimal, str]:
     """Comisión y fee logístico ESTIMADOS (sin IVA extra) de una orden de Frávega que todavía no tiene la liquidación real, con el plan y el envío de ese SKU
-    (aprobado por Maxx, 2026-10-30). Orden de preferencia: historia del SKU → mediana de todas las órdenes liquidadas → 15 % de base + plan de 6 cuotas
-    (`fravega_plan_default`) y el fee logístico por defecto del motor. Devuelve (comisión, fee, de dónde salió)."""
+    (aprobado por Maxx, 2026-10-30). Orden de preferencia: historia del SKU → promedio PONDERADO de todas las órdenes liquidadas → `fravega_comision_promedio` (28,7 %, quincena 1-15/12: 122 ventas al 25,6 %, 30 al 31,6 % y 30 al 15 %; Maxx, 29/12/2026) y el fee logístico por defecto del motor. Devuelve (comisión, fee, de dónde salió)."""
     from .pricing_pm import norm_sku
 
     h = _historico_fravega(db)
@@ -421,9 +423,9 @@ def estimar_fravega(db: Session, sku: str | None, precio_final: Decimal) -> tupl
     if clave in h["tasa_sku"]:
         tasa, origen = h["tasa_sku"][clave], "historial del SKU"
     elif h["tasa_general"] is not None:
-        tasa, origen = h["tasa_general"], "mediana de las órdenes liquidadas"
+        tasa, origen = h["tasa_general"], "promedio ponderado de las órdenes liquidadas"
     else:
-        tasa, origen = _tasa(db, "fravega_comision_base") + _tasa(db, "fravega_plan_default"), "base + plan de 6 cuotas"
+        tasa, origen = (db.get(ParametroTasa, "fravega_comision_promedio").valor if db.get(ParametroTasa, "fravega_comision_promedio") else Decimal("0.287")), "promedio ponderado de la quincena 1-15/12 (28,7 %)"
     if clave in h["fee_sku"]:
         fee = h["fee_sku"][clave]
     elif h["fee_general"] is not None:
