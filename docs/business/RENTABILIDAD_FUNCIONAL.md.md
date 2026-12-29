@@ -708,3 +708,6 @@ La columna `O` (Costo Envío) de una venta de ML sigue la regla de `ingesta_ecom
 - **Sheet:** pestaña nueva «Leyenda de columnas» y notas en los encabezados de la pestaña de ventas (`leyenda_sheet.py`); no se renombra ni mueve ningún encabezado ni se escribe ningún valor. «IVA A Favor» queda vacía a propósito (regla P-02).
 
 *Fin de la especificación funcional. El diseño técnico está en `RENTABILIDAD_IMPLEMENTACION.md`, subordinado a este documento.*
+
+## Adenda 2026-12-29 — Comparar ERP vs Sheet: monto sin IVA
+«Comparar ERP vs Sheet» muestra el importe SIN IVA junto al con IVA (totales, no contadas, por motivo, por canal, orden por orden y CSV). ERP: `precio_sin_iva`; Sheet: columna «Precio SIN IVA» (si una fila no la trae cuenta 0 y se avisa; no se divide por 1,21). La facturación sin IVA del dashboard y del reporte diario ya existía.
