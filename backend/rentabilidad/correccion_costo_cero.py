@@ -97,7 +97,7 @@ def sku_por_publicacion(ventas: list) -> dict:
     return out
 
 
-def planear_orden(v, cat: CatalogoCostos, por_pub: dict, mapeo: dict | None = None) -> dict:
+def planear_orden(v, cat: CatalogoCostos, por_pub: dict, mapeo: dict | None = None, lineas: list | None = None) -> dict:
     """Plan de UNA venta con costo 0. `accion`: «corregir» (regla segura) o «a_mano» (con el motivo). `mapeo` = {item_ml: sku} cargado a mano: tiene PRIORIDAD sobre las demás reglas."""
     skus = [x.strip() for x in (v.skus_vendidos or "").split(",") if x.strip()]
     distintos = list(dict.fromkeys(skus))
@@ -106,16 +106,25 @@ def planear_orden(v, cat: CatalogoCostos, por_pub: dict, mapeo: dict | None = No
             "facturacion": float(v.precio_final or 0), "rentabilidad_vieja": float(v.rentabilidad) if v.rentabilidad is not None else None,
             "excluido": bool(v.excluido), "permalink": v.permalink_ml, "usuario": v.usuario_integracion}
     fuente = None
-    sku_mapeado = (mapeo or {}).get(v.item_ml or "")
+    unidades = v.unidades
+    item_ml = v.item_ml
+    if lineas and (not unidades or unidades < 1):                     # cantidad leída de Ecom (solo lectura): la ingesta no la guardó
+        claves = {(l["item_ml"], l["sku"]) for l in lineas}
+        if len(claves) > 1:
+            return _planear_carrito(v, base, cat, mapeo or {}, lineas)
+        unidades = sum(l["cantidad"] for l in lineas) or None
+        item_ml = item_ml or lineas[0]["item_ml"]
+        base = {**base, "unidades": unidades, "unidades_de_ecom": bool(unidades), "item_ml": item_ml}
+    sku_mapeado = (mapeo or {}).get(item_ml or "")
     if sku_mapeado and len(distintos) <= 1:
         distintos, fuente = [sku_mapeado], f"mapeo manual: publicación {v.item_ml} → {sku_mapeado}"
     if not distintos:
-        info = por_pub.get(v.item_ml or "", {}) if v.item_ml else {}
+        info = por_pub.get(item_ml or "", {}) if item_ml else {}
         if len(info) == 1 and sum(info.values()) >= MIN_VENTAS_PARA_RESOLVER_POR_PUBLICACION:
             sku, n = next(iter(info.items()))
-            distintos, fuente = [sku], f"publicación {v.item_ml}: {n} ventas guardadas, todas con el SKU {sku}"
+            distintos, fuente = [sku], f"publicación {item_ml}: {n} ventas guardadas, todas con el SKU {sku}"
         else:
-            motivo = ("SKU vacío y la publicación no tiene ventas guardadas con SKU" if not v.item_ml or not info else
+            motivo = ("SKU vacío y la publicación no tiene ventas guardadas con SKU" if not item_ml or not info else
                       "SKU vacío y la publicación ya se vendió con SKU distintos o con muy pocas ventas (" + ", ".join(f"{s}×{n}" for s, n in info.items()) + ")")
             return {**base, "categoria": "b_sku_vacio", "accion": "a_mano", "motivo": motivo + ": no se resolvió con certeza", "variantes": []}
     if len(distintos) > 1:
@@ -126,13 +135,38 @@ def planear_orden(v, cat: CatalogoCostos, por_pub: dict, mapeo: dict | None = No
     if fuente:
         cat_letra = "b_sku_vacio"
     if sku_mapeado and c["costo"] is None:
-        c = {**c, "motivo": f"mapeo manual {v.item_ml} → {sku}: {c['motivo']} (no se corrige nada)"}
+        c = {**c, "motivo": f"mapeo manual {item_ml} → {sku}: {c['motivo']} (no se corrige nada)"}
     if c["costo"] is None:
         return {**base, "categoria": cat_letra, "accion": "a_mano", "motivo": c["motivo"], "sku_resuelto": sku, "fuente_sku": fuente, "variantes": c["variantes"]}
-    if not v.unidades or v.unidades < 1:
+    if not unidades or unidades < 1:
         return {**base, "categoria": cat_letra, "accion": "a_mano", "motivo": "no está guardada la cantidad de unidades de la orden", "sku_resuelto": sku, "fuente_sku": fuente, "variantes": c["variantes"]}
     return {**base, "categoria": cat_letra, "accion": "corregir", "motivo": ("mapeo manual de la publicación: " + c["motivo"]) if sku_mapeado else c["motivo"], "regla": "mapeo_publicacion" if sku_mapeado else c["caso"], "sku_resuelto": sku, "fuente_sku": fuente, "variantes": c["variantes"],
-            "costo_unitario_usd": float(c["costo"]), "costo_nuevo": float(c["costo"] * v.unidades)}
+            "costo_unitario_usd": float(c["costo"]), "costo_nuevo": float(c["costo"] * unidades)}
+
+
+def _planear_carrito(v, base: dict, cat: CatalogoCostos, mapeo: dict, lineas: list) -> dict:
+    """Orden con VARIOS productos (líneas de Ecom con distinta publicación / SKU): solo se corrige si CADA línea se resuelve con certeza (SKU de la línea o mapeo de su publicación) y tiene costo único en el
+    catálogo; el costo es la suma de costo × cantidad de cada línea. Si alguna no se resuelve queda «a mano» y se listan las líneas (publicación, SKU, cantidad) para mapear la que falta."""
+    detalle, total, falta = [], Decimal(0), []
+    for l in lineas:
+        sku = l["sku"] or mapeo.get(l["item_ml"] or "")
+        d = {"item_ml": l["item_ml"], "sku": sku, "cantidad": l["cantidad"], "fuente": "SKU de la línea en Ecom" if l["sku"] else ("mapeo manual de la publicación" if sku else None)}
+        if not sku:
+            falta.append(f"{l['item_ml'] or 'sin publicación'} ×{l['cantidad']}: sin SKU ni mapeo")
+        else:
+            c = clasificar_sku(sku, cat)
+            if c["costo"] is None or l["cantidad"] < 1:
+                falta.append(f"{sku} ×{l['cantidad']}: {c['motivo'] if c['costo'] is None else 'sin cantidad'}")
+            else:
+                d["costo_unitario_usd"] = float(c["costo"])
+                total += c["costo"] * l["cantidad"]
+        detalle.append(d)
+    unidades = sum(l["cantidad"] for l in lineas)
+    base = {**base, "unidades": unidades, "unidades_de_ecom": True, "lineas": detalle, "categoria": "c_otro"}
+    if falta:
+        return {**base, "accion": "a_mano", "motivo": "carrito con varios productos, no se resuelve con certeza: " + "; ".join(falta), "variantes": []}
+    return {**base, "accion": "corregir", "motivo": f"carrito de {len(lineas)} líneas: costo de cada línea × su cantidad", "regla": "carrito_por_linea", "sku_resuelto": ", ".join(d["sku"] for d in detalle),
+            "fuente_sku": "; ".join(f"{d['item_ml']}→{d['sku']}" for d in detalle), "variantes": [], "costo_unitario_usd": None, "costo_nuevo": float(total)}
 
 
 def calcular_nuevo(db: Session, v, costo_nuevo: Decimal, costo_operacion: Decimal | None = None) -> dict:
@@ -173,7 +207,7 @@ def leer_sheet(hoja) -> dict:
 
 
 # ───────────────────────── simulación ─────────────────────────
-def simular(db: Session, cat: CatalogoCostos, filas_sheet: dict | None, costo_operacion: Decimal | None = None) -> dict:
+def simular(db: Session, cat: CatalogoCostos, filas_sheet: dict | None, costo_operacion: Decimal | None = None, lineas_ecom: dict | None = None) -> dict:
     """Arma el plan completo (ERP + Sheet) SIN escribir nada. `filas_sheet=None` = no se pudo leer el Sheet (se informa)."""
     todas = db.query(VentaEcom).all()
     por_orden: dict = {}
@@ -185,7 +219,7 @@ def simular(db: Session, cat: CatalogoCostos, filas_sheet: dict | None, costo_op
     ya = {r.numero_orden for r in db.query(CorreccionCostoCero).filter(CorreccionCostoCero.estado == "completa").all()}
     cero = [v for v in todas if (v.costo_sin_iva or 0) == 0 and not v.excluido and v.numero_orden not in ya]
     excluidas = sum(1 for v in todas if (v.costo_sin_iva or 0) == 0 and v.excluido)
-    plan = [planear_orden(v, cat, por_pub, mapeo) for v in sorted(cero, key=lambda x: (x.fecha_creacion_venta or date.min, x.numero_orden))]
+    plan = [planear_orden(v, cat, por_pub, mapeo, (lineas_ecom or {}).get(v.numero_orden)) for v in sorted(cero, key=lambda x: (x.fecha_creacion_venta or date.min, x.numero_orden))]
     vistas = {p["numero_orden"] for p in plan}
     en_sheet = filas_sheet or {}
     for p in plan:
@@ -336,7 +370,7 @@ def preparar_lote(db: Session, plan: list[dict]) -> str:
             continue
         db.add(CorreccionCostoCero(lote=lote, numero_orden=p["numero_orden"], estado="pendiente", regla=p.get("regla") or "", costo_viejo=Decimal(str(p.get("costo_viejo") or 0)),
                                    costo_nuevo=Decimal(str(p["costo_nuevo"])), rentabilidad_vieja=_num(p.get("rentabilidad_vieja_usada") or p.get("rentabilidad_vieja")),
-                                   rentabilidad_nueva=_num(p.get("rentabilidad_nueva")), detalle={k: p.get(k) for k in ("venta_id", "sku_original", "sku_resuelto", "fuente_sku", "variantes", "unidades", "costo_unitario_usd", "accion", "sheet_filas")},
+                                   rentabilidad_nueva=_num(p.get("rentabilidad_nueva")), detalle={k: p.get(k) for k in ("venta_id", "sku_original", "sku_resuelto", "fuente_sku", "variantes", "unidades", "unidades_de_ecom", "lineas", "costo_unitario_usd", "accion", "sheet_filas")},
                                    creado=_ahora(), actualizado=_ahora()))
     db.flush()
     return lote
@@ -422,6 +456,9 @@ def aplicar_tanda(db_factory, hoja, lote: str, n: int, costo_operacion_fn, parar
                     c.valores_erp_viejos = {k: (str(getattr(v, k)) if getattr(v, k) is not None else None) for k in CAMPOS_ERP}
                     c.neto_viejo = v.neto
                     v.costo_sin_iva = c.costo_nuevo
+                    if det.get("unidades_de_ecom") and not v.unidades and det.get("unidades"):         # cantidad leída de Ecom: se guarda en el ERP (valor anterior en la auditoría)
+                        c.valores_erp_viejos["unidades"] = None
+                        v.unidades = int(det["unidades"])
                     recalcular_venta_ecom(db, v)
                     c.neto_nuevo, c.rentabilidad_nueva = v.neto, v.rentabilidad
                 c.estado, c.actualizado = "erp_ok", _ahora()
@@ -570,9 +607,21 @@ def _job_simular(job_id: str) -> None:
             filas_sheet = leer_sheet(_hoja())
         except Exception as e:  # noqa: BLE001
             j["log"].append(f"No se pudo leer el Sheet ({type(e).__name__}): la simulación es solo del ERP.")
+        lineas = None
+        try:
+            with sesion() as db:
+                pedidas = {v.numero_orden: v.fecha_creacion_venta for v in db.query(VentaEcom).all() if (v.costo_sin_iva or 0) == 0 and not v.excluido and not v.unidades and v.fecha_creacion_venta}
+            if pedidas:
+                from .ingesta_ecom_api import EcomApiClient
+                from .unidades_ecom import lineas_de_ordenes
+                j["log"].append(f"Leyendo de Ecom (solo lectura) la cantidad de unidades de {len(pedidas)} órdenes...")
+                lineas = lineas_de_ordenes(EcomApiClient(), pedidas, log=j["log"].append)
+                j["log"].append(f"Ecom devolvió las líneas de {len(lineas)} de {len(pedidas)} órdenes.")
+        except Exception as e:  # noqa: BLE001 -- sin Ecom el plan queda como antes (a mano por falta de unidades)
+            j["log"].append(f"No se pudieron leer las unidades de Ecom ({type(e).__name__}): esas órdenes quedan a mano.")
         j["log"].append("Armando el plan...")
         with sesion() as db:
-            res = simular(db, cat, filas_sheet, costo_operacion_vigente(db))
+            res = simular(db, cat, filas_sheet, costo_operacion_vigente(db), lineas)
             db.rollback()
         j.update(status="done", result=res, en=time.time())
         j["log"].append(f"Listo: {res['resumen']['se_corrigen']} se corrigen, {res['resumen']['quedan_a_mano']} quedan a mano.")

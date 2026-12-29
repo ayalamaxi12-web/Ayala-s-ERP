@@ -200,3 +200,58 @@ def test_diagnostico_de_una_orden_de_la_publicacion(datos, monkeypatch):
     assert r["orden_muestra"] == "1" and r["ecom"]["lineas"][0]["variant"] is None and r["campos_que_ecom_ofrece_en_la_linea"] == ["quantity", "subtotal"]
     assert any("NO está vinculada" in x for x in r["conclusion"]) and any("SÍ tiene el SKU" in x for x in r["conclusion"])
     assert CP.diagnosticar_publicacion(datos, "MLA0000000", object(), None)["error"]
+
+
+# ── unidades leídas de Ecom (solo lectura) ──
+def _datos_sin_unidades(db):
+    db.add_all([_v("3", unidades=None), _v("C1", unidades=None, item="MLA1"), _v("C2", unidades=None, item="MLA3")])
+    db.add_all([PublicacionSku(item_ml="MLA111222333", variacion_id="", sku="SIMPLE"), PublicacionSku(item_ml="MLA1", variacion_id="", sku="SIMPLE"), PublicacionSku(item_ml="MLA2", variacion_id="", sku="OTRO")])
+    db.commit()
+
+
+LINEAS = {"3": [{"cantidad": 3, "sku": None, "item_ml": "MLA111222333"}],
+          "C1": [{"cantidad": 2, "sku": None, "item_ml": "MLA1"}, {"cantidad": 1, "sku": None, "item_ml": "MLA2"}],          # carrito con las dos publicaciones mapeadas
+          "C2": [{"cantidad": 1, "sku": None, "item_ml": "MLA3"}, {"cantidad": 1, "sku": "OTRO", "item_ml": "MLA4"}]}         # carrito con una línea sin SKU ni mapeo
+
+
+def test_unidades_de_ecom_corrigen_la_unitaria_y_el_carrito_resuelto_y_dejan_a_mano_el_dudoso(db_session):
+    _datos_sin_unidades(db_session)
+    r = C.simular(db_session, _cat(), None, D(0), LINEAS)
+    p = {x["numero_orden"]: x for x in r["corregir"]}
+    assert p["3"]["unidades"] == 3 and p["3"]["costo_nuevo"] == 21.0 and p["3"]["unidades_de_ecom"] and p["3"]["regla"] == "mapeo_publicacion"
+    assert p["C1"]["costo_nuevo"] == 2 * 7 + 1 * 9 and p["C1"]["regla"] == "carrito_por_linea" and len(p["C1"]["lineas"]) == 2
+    m = {x["numero_orden"]: x for x in r["a_mano"]}
+    assert "C2" in m and "MLA3" in m["C2"]["motivo"] and "sin SKU ni mapeo" in m["C2"]["motivo"]
+    sin = C.simular(db_session, _cat(), None, D(0))                                  # sin leer Ecom: queda como antes
+    assert not [x for x in sin["corregir"] if x["numero_orden"] == "3"] and "3" in {x["numero_orden"] for x in sin["sin_cantidad_guardada"]}
+
+
+def test_aplicar_guarda_las_unidades_en_el_erp_con_auditoria(db_session):
+    _datos_sin_unidades(db_session)
+    plan = C.simular(db_session, _cat(), None, D(0), LINEAS)
+    lote = C.preparar_lote(db_session, plan["corregir"])
+    db_session.commit()
+
+    @contextmanager
+    def f():
+        yield db_session
+    C.aplicar_tanda(f, None, lote, 10, lambda db: D(0))
+    v = db_session.query(VentaEcom).filter_by(numero_orden="3").one()
+    assert v.unidades == 3 and v.costo_sin_iva == D(21) and db_session.query(VentaEcom).filter_by(numero_orden="C1").one().unidades == 3
+    a = db_session.query(CorreccionCostoCero).filter_by(numero_orden="3").one()
+    assert a.estado == "completa" and a.valores_erp_viejos["unidades"] is None and a.valores_erp_viejos["costo_sin_iva"] is not None
+
+
+def test_lineas_de_ordenes_pagina_por_dia_y_reintenta_con_el_huso():
+    from rentabilidad.unidades_ecom import lineas_de_ordenes
+    llamadas = []
+
+    def pagina(cliente, tab, dia, pg, sel):
+        llamadas.append((tab, str(dia), pg))
+        if tab == "closed" and pg == 1 and str(dia) == "2026-12-10":
+            return [{"customOrderId": "A", "orderLists": [{"quantity": 2, "variant": {"sku": "S"}, "listing": {"ownerId": "MLA1"}}]}]
+        if tab == "closed" and pg == 1 and str(dia) == "2026-12-11":
+            return [{"customOrderId": "B", "orderLists": [{"quantity": "4", "variant": None, "listing": {"ownerId": "MLA2"}}]}]
+        return []
+    r = lineas_de_ordenes(None, {"A": date(2026, 12, 10), "B": date(2026, 12, 10), "Z": date(2026, 12, 10)}, pagina)
+    assert r["A"] == [{"cantidad": 2, "sku": "S", "item_ml": "MLA1"}] and r["B"][0]["cantidad"] == 4 and "Z" not in r
