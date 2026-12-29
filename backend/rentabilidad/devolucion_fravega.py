@@ -51,10 +51,17 @@ def extraer_ids_xlsx(contenido: bytes) -> list[str]:
     return extraer_ids("\n".join(partes))
 
 
-def es_devolucion(db: Session, orden_externa: str | None) -> bool:
-    """¿La orden de Frávega (por `orden_externa`) está cargada como devuelta? La usa la ingesta para no reincorporarla."""
+def motivo_de(db: Session, orden_externa: str | None) -> MotivoExclusion | None:
+    """Motivo con el que la orden de Frávega (por `orden_externa`) está cargada como excluida (devuelta / cancelada), o None. La usa la ingesta para no reincorporarla."""
     b = base_de(orden_externa)
-    return bool(b) and db.query(DevolucionFravega.id).filter(DevolucionFravega.orden_base == b).first() is not None
+    if not b:
+        return None
+    d = db.query(DevolucionFravega).filter(DevolucionFravega.orden_base == b).first()
+    return None if d is None else MotivoExclusion(d.motivo or "DEVOLUCION_FRAVEGA")
+
+
+def es_devolucion(db: Session, orden_externa: str | None) -> bool:
+    return motivo_de(db, orden_externa) is not None
 
 
 def _cuenta(v) -> str:
@@ -117,7 +124,7 @@ def simular(db: Session, ids: list[str]) -> dict:
                         "avisos_parciales": sum(1 for p in a_excluir if p["aviso"])}}
 
 
-def aplicar(db: Session, ids: list[str], origen: str = "archivo") -> dict:
+def aplicar(db: Session, ids: list[str], origen: str = "archivo", motivo: MotivoExclusion = MotivoExclusion.DEVOLUCION_FRAVEGA) -> dict:
     """Guarda los ids y excluye las ventas que cruzan. Vuelve a calcular el plan en el momento (no confía en una simulación vieja)."""
     plan = simular(db, ids)
     lote = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
@@ -136,14 +143,14 @@ def aplicar(db: Session, ids: list[str], origen: str = "archivo") -> dict:
             continue
         previos.setdefault(p["id"], []).append({"numero_orden": v.numero_orden, "excluido": v.excluido, "motivo_exclusion": getattr(v.motivo_exclusion, "value", v.motivo_exclusion)})
         v.excluido = True
-        v.motivo_exclusion = MotivoExclusion.DEVOLUCION_FRAVEGA
+        v.motivo_exclusion = motivo
     existentes = {d.orden_base: d for d in db.query(DevolucionFravega).all()}
     nuevas = 0
     for b in OrderedDict.fromkeys(i for i in (base_de(x) for x in ids) if i):
         estado = "aplicada" if b in previos else ("ya_excluida" if b in ya_por_id else "pendiente")
         d = existentes.get(b)
         if d is None:
-            db.add(DevolucionFravega(orden_base=b, id_original=b, origen=origen, lote=lote, estado=estado, ventas_afectadas=previos.get(b), creado=ahora))
+            db.add(DevolucionFravega(orden_base=b, id_original=b, origen=origen, lote=lote, motivo=motivo.value, estado=estado, ventas_afectadas=previos.get(b), creado=ahora))
             nuevas += 1
         else:
             d.estado = estado if estado != "pendiente" or d.estado == "pendiente" else d.estado
@@ -224,3 +231,100 @@ def ep_reporte(payload: dict) -> Response:
         plan = simular(db, ids)
         db.rollback()
     return Response(content="\ufeff" + csv_no_cruzan(plan), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="devoluciones_fravega_no_cruzan.csv"'})
+
+
+# ── Cruce con la liquidación quincenal: canceladas antes de facturar vs. sin facturar ──
+ESTADOS_VALIDOS = ("Cobrado", "Cobro Parcial")
+
+
+def _estado_cancelado(estado_pago: str | None, estado_venta: str | None) -> bool:
+    t = f"{estado_pago or ''} {estado_venta or ''}".lower()
+    return any(x in t for x in ("cancel", "reembols", "anulad", "devuel"))
+
+
+def cruce_liquidacion(db: Session, desde, hasta, filas_sheet: list[dict] | None = None) -> dict:
+    """SOLO LECTURA. Compara, para las ventas de Frávega del rango [desde, hasta] (fecha de la venta), el ERP y el Sheet contra la liquidación quincenal cargada (`liquidacion_fravega`, filas cuyo rango
+    se superpone con el pedido). Una orden que la liquidación no trae NI como Facturación NI como Devolución es una de dos: cancelada antes de facturar o sin facturar todavía. Se separan por evidencia:
+    - `canceladas_a_excluir`: el ERP o el Sheet ya la muestran con estado cancelado / reembolsado / anulado (lo que Ecom sabe de la orden) → candidatas a excluir con motivo CANCELADA_FRAVEGA.
+    - `sin_facturar_no_se_toca`: cobrada y entregada/abierta en Ecom pero sin liquidar: puede ser solo que aún no se facturó. NO se excluye nunca desde acá.
+    Si la plata de una de las listas no coincide con tu información de Seller Central, `aplicar_canceladas` recibe SOLO los ids que confirmes."""
+    liq = db.query(LiquidacionFravega).filter(LiquidacionFravega.liquidacion_hasta >= desde, LiquidacionFravega.liquidacion_desde <= hasta).all()
+    en_liq: dict[str, float] = {}
+    for f in liq:
+        b = base_de(f.orden)
+        if b:
+            en_liq[b] = en_liq.get(b, 0.0) + float(f.valor_sku or 0)
+    ventas = [v for v in db.query(VentaEcom).filter(VentaEcom.orden_externa.isnot(None)).all()
+              if v.fecha_creacion_venta and desde <= v.fecha_creacion_venta <= hasta and "fravega" in (v.canal_de_venta or "").lower().replace("á", "a")]
+    por_orden_sheet = {str(f["orden"]): f for f in (filas_sheet or [])}
+    canceladas, sin_facturar, liquidadas = [], [], []
+    for v in sorted(ventas, key=lambda x: (x.fecha_creacion_venta, x.numero_orden)):
+        b = base_de(v.orden_externa)
+        sh = por_orden_sheet.get(str(v.numero_orden))
+        fila = {"id": b, "numero_orden": v.numero_orden, "fecha": v.fecha_creacion_venta.isoformat(), "precio_final": float(v.precio_final or 0), "estado_pago": v.estado_pago, "estado_venta": v.estado_venta,
+                "en_sheet": sh is not None, "estado_pago_sheet": sh["estado_pago"] if sh else None, "estado_venta_sheet": sh["estado_venta"] if sh else None,
+                "excluida_en_erp": v.excluido, "motivo_actual": getattr(v.motivo_exclusion, "value", v.motivo_exclusion)}
+        if b in en_liq:
+            liquidadas.append({**fila, "liquidacion_neta": round(en_liq[b], 2)})
+            continue
+        if v.excluido:
+            continue                                                            # ya no cuenta (reembolsada, devolución cargada…): nada que hacer
+        cancelada = _estado_cancelado(v.estado_pago, v.estado_venta) or (sh is not None and _estado_cancelado(sh["estado_pago"], sh["estado_venta"]))
+        (canceladas if cancelada else sin_facturar).append(fila)
+    erp_ids = {base_de(v.orden_externa) for v in ventas}
+    solo_liq = [{"id": b, "liquidacion_neta": round(n, 2)} for b, n in sorted(en_liq.items()) if b not in erp_ids]
+    sheet_fr = [f for f in (filas_sheet or []) if "fravega" in str(f.get("canal") or "").lower().replace("á", "a") and f.get("fecha") and desde <= f["fecha"] <= hasta]
+    erp_ordenes = {str(v.numero_orden) for v in ventas}
+    suma = lambda xs, k: round(sum(x[k] for x in xs), 2)
+    return {"rango": [desde.isoformat(), hasta.isoformat()], "sheet_leido": filas_sheet is not None,
+            "totales": {"erp_ordenes": len(ventas), "erp_importe": round(sum(float(v.precio_final or 0) for v in ventas), 2), "sheet_ordenes": len(sheet_fr), "sheet_importe": round(sum(float(f.get("precio") or 0) for f in sheet_fr), 2),
+                        "liquidacion_operaciones": len(en_liq), "liquidacion_valor_neto": round(sum(en_liq.values()), 2), "liquidadas_en_erp": len(liquidadas),
+                        "en_sheet_y_no_en_erp": [str(f["orden"]) for f in sheet_fr if str(f["orden"]) not in erp_ordenes][:200],
+                        "canceladas_a_excluir": len(canceladas), "canceladas_importe": suma(canceladas, "precio_final"), "sin_facturar": len(sin_facturar), "sin_facturar_importe": suma(sin_facturar, "precio_final"),
+                        "en_liquidacion_y_no_en_erp": len(solo_liq)},
+            "canceladas_a_excluir": canceladas, "sin_facturar_no_se_toca": sin_facturar, "en_liquidacion_y_no_en_erp": solo_liq[:300]}
+
+
+def aplicar_canceladas(db: Session, ids: list[str], desde, hasta) -> dict:
+    """Excluye (motivo CANCELADA_FRAVEGA) SOLO los ids confirmados que el cruce clasifica como cancelados; los «sin facturar» se rechazan y se informan."""
+    plan = cruce_liquidacion(db, desde, hasta)
+    ok = {p["id"] for p in plan["canceladas_a_excluir"]}
+    pedidas = [i for i in (base_de(x) for x in ids) if i]
+    rechazadas = [{"id": i, "motivo": "sin facturar (no se toca)" if i in {p["id"] for p in plan["sin_facturar_no_se_toca"]} else "no figura como cancelada en el cruce"} for i in pedidas if i not in ok]
+    r = aplicar(db, [i for i in pedidas if i in ok], origen="cruce liquidación", motivo=MotivoExclusion.CANCELADA_FRAVEGA) if any(i in ok for i in pedidas) else {"ordenes_excluidas": 0}
+    return {"excluidas": r.get("ordenes_excluidas", 0), "rechazadas": rechazadas}
+
+
+@router.post("/cruce-liquidacion")
+def ep_cruce(payload: dict) -> dict:
+    """Solo lectura. Body: `{"desde": "2026-12-01", "hasta": "2026-12-15"}`. Lee el Sheet si se puede."""
+    from datetime import date as _d
+    try:
+        desde, hasta = _d.fromisoformat(payload["desde"]), _d.fromisoformat(payload["hasta"])
+    except Exception:  # noqa: BLE001
+        raise HTTPException(status_code=422, detail="desde y hasta: fechas YYYY-MM-DD.")
+    filas = None
+    try:
+        from . import cierre_erp_sheet as C, correccion_costo_cero as CC
+        filas = C.leer_sheet(CC._hoja())
+    except Exception:  # noqa: BLE001
+        filas = None
+    with sesion() as db:
+        res = cruce_liquidacion(db, desde, hasta, filas)
+        db.rollback()
+    return res
+
+
+@router.post("/aplicar-canceladas")
+def ep_aplicar_canceladas(payload: dict) -> dict:
+    """Excluye las canceladas CONFIRMADAS: `{"ids": [...], "desde": ..., "hasta": ..., "confirmar": true}`. Las «sin facturar» se rechazan siempre."""
+    from datetime import date as _d
+    if payload.get("confirmar") is not True:
+        raise HTTPException(status_code=422, detail="Falta confirmar: true (simulá primero con /cruce-liquidacion).")
+    try:
+        desde, hasta = _d.fromisoformat(payload["desde"]), _d.fromisoformat(payload["hasta"])
+    except Exception:  # noqa: BLE001
+        raise HTTPException(status_code=422, detail="desde y hasta: fechas YYYY-MM-DD.")
+    _bloqueo()
+    with sesion() as db:
+        return aplicar_canceladas(db, _ids_de(payload), desde, hasta)

@@ -48,6 +48,7 @@ class MotivoExclusion(str, enum.Enum):
     SKU_AUXILIAR = "SKU_AUXILIAR"
     MANUAL = "MANUAL"                # exclusión puesta a mano (ya no se usa para el estado de pago)
     ESTADO_PAGO = "ESTADO_PAGO"      # el estado de pago no es Cobrado / Cobro Parcial (Reembolsado, En Mediación, Sin Cobro…): el motivo real está en `estado_pago`
+    CANCELADA_FRAVEGA = "CANCELADA_FRAVEGA"      # orden de Frávega que la liquidación no trae ni como Facturación ni como Devolución y que se canceló antes de facturar
     DEVOLUCION_FRAVEGA = "DEVOLUCION_FRAVEGA"  # orden de Frávega devuelta (cargada en `devolucion_fravega`): no cuenta en facturación ni rentabilidad
     CANAL_EXTERNO = "CANAL_EXTERNO"  # canal mp_external_reference: no es una venta del ERP, no cuenta nunca (`canal_externo_facturacion` = 0 por defecto)
 
@@ -1066,6 +1067,7 @@ class DevolucionFravega(Base):
     id_original: Mapped[str | None] = mapped_column(String(64), nullable=True)
     origen: Mapped[str | None] = mapped_column(String(40), nullable=True)
     lote: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    motivo: Mapped[str] = mapped_column(String(24), default="DEVOLUCION_FRAVEGA")      # DEVOLUCION_FRAVEGA | CANCELADA_FRAVEGA
     estado: Mapped[str] = mapped_column(String(16), default="pendiente", index=True)
     ventas_afectadas: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

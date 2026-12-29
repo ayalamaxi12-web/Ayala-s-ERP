@@ -10,3 +10,6 @@
 - La columna «Excluida en ERP» del Sheet la completa el cierre ERP vs Sheet con el texto «Devolución Frávega».
 
 Migración `x8m9n0o1p2q3` (valor de enum + tabla `devolucion_fravega`), cuelga de `w7l8m9n0o1p2`. El número de factura de Frávega no lo guarda Ecom en lo que consulta el ERP: el cruce es solo por id.
+
+## Cruce con la liquidación quincenal: canceladas vs sin facturar
+`POST /devolucion-fravega/cruce-liquidacion` (`{"desde","hasta"}`, solo lectura; tarjeta «Frávega: cruce con la liquidación»). Compara ERP y Sheet con la liquidación cargada (`liquidacion_fravega`). Lo que la liquidación no trae ni como Facturación ni como Devolución se separa por evidencia: **canceladas** (el ERP o el Sheet ya las muestran canceladas/reembolsadas/anuladas; candidatas a excluir con motivo `CANCELADA_FRAVEGA`) y **sin facturar** (cobradas y abiertas/entregadas, solo sin liquidar: NO se tocan nunca). `POST /devolucion-fravega/aplicar-canceladas` excluye únicamente los ids confirmados que el cruce clasifica como canceladas y rechaza los «sin facturar». La liquidación debe estar cargada antes de simular.

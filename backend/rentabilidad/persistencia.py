@@ -588,12 +588,12 @@ def _clasificar_fila_ecom(
     excluido_sku, motivo_sku = _exclusion_por_sku(db, primer_sku)
 
     excluido_canal = externo and not facturacion_canal_externo_cuenta(db)
-    devuelta = False
+    devuelta = None
     if fila.orden_externa:
-        from .devolucion_fravega import es_devolucion
-        devuelta = _opcional(lambda: es_devolucion(db, fila.orden_externa), False)       # devolución de Frávega cargada por Maxx: no se reincorpora al volver a guardar el cierre
-    excluido = excluido_por_estado or excluido_sku or excluido_canal or devuelta
-    motivo = MotivoExclusion.ESTADO_PAGO if excluido_por_estado else (motivo_sku if excluido_sku else (MotivoExclusion.CANAL_EXTERNO if excluido_canal else (MotivoExclusion.DEVOLUCION_FRAVEGA if devuelta else None)))
+        from .devolucion_fravega import motivo_de
+        devuelta = _opcional(lambda: motivo_de(db, fila.orden_externa), None)       # devolución / cancelada de Frávega cargada por Maxx: no se reincorpora al volver a guardar el cierre
+    excluido = excluido_por_estado or excluido_sku or excluido_canal or devuelta is not None
+    motivo = MotivoExclusion.ESTADO_PAGO if excluido_por_estado else (motivo_sku if excluido_sku else (MotivoExclusion.CANAL_EXTERNO if excluido_canal else (devuelta if devuelta is not None else None)))
 
     return construir_venta_ecom(
         fila, resultado, "", pm, subcategoria, vinculacion, ao, facturacion_iva,

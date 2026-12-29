@@ -43,7 +43,7 @@ TOPE_VERIFICACIONES_ECOM = 300
 DIAS_DE_GRACIA_ECOM = 2          # una orden del Sheet de los últimos días puede estar por entrar al ERP: no se la da por inexistente
 ESTADOS_VALIDOS = ("Cobrado", "Cobro Parcial")
 TEXTO_MOTIVO = {"NOTA_DEBITO": "Nota de débito", "FIXTURE": "SKU de uso interno (fixture)", "ENVIO": "SKU de envío", "SKU_AUXILIAR": "SKU auxiliar", "MANUAL": "Excluida manualmente",
-                "CANAL_EXTERNO": MOTIVO_EXTERNO, "DEVOLUCION_FRAVEGA": "Devolución Frávega"}
+                "CANAL_EXTERNO": MOTIVO_EXTERNO, "DEVOLUCION_FRAVEGA": "Devolución Frávega", "CANCELADA_FRAVEGA": "Cancelada en Frávega (no facturada)"}
 TANDA_DEFECTO, PAUSA_ENTRE_TANDAS_SEG = 100, 2.0
 VIGENCIA_SIMULACION_SEG = 3600
 MAX_FILAS_TABLA = 400

@@ -53,3 +53,29 @@ def test_aplicar_excluye_guarda_el_anterior_y_no_se_reincorpora(db_session):
 def test_el_cierre_erp_sheet_escribe_el_texto_devolucion_fravega():
     from rentabilidad.cierre_erp_sheet import TEXTO_MOTIVO
     assert TEXTO_MOTIVO["DEVOLUCION_FRAVEGA"] == "Devolución Frávega"
+
+
+def _liquidar(db, orden, valor="100000"):
+    from rentabilidad.models import LiquidacionFravega
+    db.add(LiquidacionFravega(orden=orden, valor_sku=Decimal(valor), comision=Decimal("25000"), fee_logistico=Decimal("6000"), liquidacion_desde=date(2026, 12, 1), liquidacion_hasta=date(2026, 12, 15), archivo="x"))
+    db.flush()
+
+
+def test_cruce_separa_canceladas_de_sin_facturar_y_solo_excluye_las_confirmadas(db_session):
+    dia = date(2026, 12, 5)
+    f = lambda n, ext, **kw: _fila_ecom(numero_orden=n, canal_de_venta="Fravega", orden_externa=ext, fecha_creacion=dia, **kw)
+    _guardar(db_session, f("2001", "v10000001frvg-01"), f("2002", "v10000002frvg-01"), f("2003", "v96207736frvg-01"), f("2004", "v10000004frvg-01"))
+    _liquidar(db_session, "v10000001frvg-01")
+    for v in db_session.query(VentaEcom).filter_by(numero_orden="2002"):
+        v.estado_venta = "Cancelada"
+    db_session.commit()
+    r = D.cruce_liquidacion(db_session, date(2026, 12, 1), date(2026, 12, 15))
+    db_session.rollback()
+    assert [p["id"] for p in r["canceladas_a_excluir"]] == ["v10000002"]
+    assert {p["id"] for p in r["sin_facturar_no_se_toca"]} == {"v96207736", "v10000004"} and r["totales"]["liquidadas_en_erp"] == 1
+    out = D.aplicar_canceladas(db_session, ["v10000002", "v96207736frvg-01"], date(2026, 12, 1), date(2026, 12, 15))
+    db_session.commit()
+    assert out["excluidas"] == 1 and out["rechazadas"] == [{"id": "v96207736", "motivo": "sin facturar (no se toca)"}]
+    v = db_session.query(VentaEcom).filter_by(numero_orden="2002").one()
+    assert v.excluido and v.motivo_exclusion == MotivoExclusion.CANCELADA_FRAVEGA
+    assert not db_session.query(VentaEcom).filter_by(numero_orden="2003").one().excluido
