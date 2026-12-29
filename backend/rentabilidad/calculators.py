@@ -158,6 +158,11 @@ def cargos_sin_iva_desde(fecha: date | None) -> bool:
     return fecha is not None and fecha >= CORTE_CARGOS_SIN_IVA
 
 
+def criterio_sin_iva(fecha: date | None, marca: bool | None) -> bool:
+    """Criterio de comisión y envío de UNA venta: la marca (`venta_ecom.cargos_sin_iva`, histórico reexpresado) manda; sin marca, la fecha de la venta."""
+    return marca if marca is not None else cargos_sin_iva_desde(fecha)
+
+
 @dataclass
 class LineaEcomInput:
     numero_orden: str  # A
@@ -173,6 +178,8 @@ class LineaEcomInput:
     costo_operacion: Decimal | None = None
     # Fecha de la venta: define si rige el criterio «cargos sin IVA» (ver `CORTE_CARGOS_SIN_IVA`). None = como siempre.
     fecha: date | None = None
+    # Marca por venta (`venta_ecom.cargos_sin_iva`): True = comisión y envío SIN IVA (÷ 1,21) sin mirar la fecha (histórico reexpresado); None = decide la fecha.
+    cargos_sin_iva: bool | None = None
 
 
 @dataclass
@@ -207,7 +214,7 @@ class RentabilidadEcomCalculator:
         S = U * imp_cheque_tasa
         T = Q * iibb_tasa
         # Paso 4. Desde el corte, comisión y envío (que traen el IVA) entran sin IVA.
-        sin_iva = cargos_sin_iva_desde(linea.fecha)
+        sin_iva = linea.cargos_sin_iva if linea.cargos_sin_iva is not None else cargos_sin_iva_desde(linea.fecha)
         Mn, On = (M / IVA_CARGOS, O / IVA_CARGOS) if sin_iva else (M, O)
         Z = Q - Mn - On - S - T - OP
         # Paso 5

@@ -285,6 +285,8 @@ class VentaEcom(Base):
     # en Ecom — posible desync, no se fuerza).
     orden_externa: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     origen_comision: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Criterio de comisión y envío de ESTA venta: True = sin IVA (÷ 1,21) aunque sea anterior al 18/11/2026 (histórico reexpresado, ver `correccion_iva_cargos`); None = decide la fecha.
+    cargos_sin_iva: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     observacion: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # Orden despachada por ML Full — para el reporte diario (2026-09-29).
     # None en filas importadas de la planilla o del Excel (no traen el dato).
@@ -986,6 +988,32 @@ class CorreccionCostoEnvio(Base):
     estado: Mapped[str] = mapped_column(String(16), default="pendiente", index=True)
     costo_envio_viejo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
     costo_envio_nuevo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    neto_viejo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    neto_nuevo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    rentabilidad_vieja: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    rentabilidad_nueva: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    valores_erp_viejos: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    sheet_estado: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    valores_sheet_viejos: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    detalle: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class CorreccionIvaCargos(Base):
+    """Reexpresión de una venta con el criterio «comisión y envío SIN IVA (÷ 1,21)» (`correccion_iva_cargos`). `categoria`: anterior_al_corte | desde_el_corte_no_coincide.
+    `estado`: pendiente → erp_ok → completa · omitida · error. Guarda el valor anterior de cada campo del ERP y de cada celda del Sheet."""
+
+    __tablename__ = "correccion_iva_cargos"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    lote: Mapped[str] = mapped_column(String(32), index=True)
+    numero_orden: Mapped[str] = mapped_column(String(64), index=True)
+    venta_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    cuenta: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    categoria: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    estado: Mapped[str] = mapped_column(String(16), default="pendiente", index=True)
     neto_viejo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
     neto_nuevo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
     rentabilidad_vieja: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
