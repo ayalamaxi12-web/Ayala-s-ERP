@@ -250,6 +250,11 @@ def test_erp_en_0_y_sheet_pendiente_se_separa_se_aplica_solo_al_sheet_y_lista_ca
     r = F.simular(datos, CENSO, set(hoja.numeros), None, F.leer_celdas(hoja))
     assert {p["numero_orden"] for p in r["sheet_pendiente"]} == {"5", "8"} and hoja.ws.filas == ws_antes
     assert r["resumen"]["ya_en_0_en_erp_pendiente_en_el_sheet"] == 2 and r["resumen"]["sheet_pendiente_fuera_del_censo"] == 1 and "9" not in {p["numero_orden"] for p in r["sheet_pendiente"]}
+    sp, cp = r["resumen"]["sheet_pendiente_por"], r["resumen"]["candidatas_por_monto_por"]           # tablas por cuenta y por mes también para lo pendiente y lo que está fuera del censo (solo informe)
+    assert sum(v["filas"] for v in sp["por_cuenta"].values()) == 2 and sum(v["filas"] for v in sp["por_mes"].values()) == 2 and sum(v["filas"] for v in sp["por_cuenta_y_mes"].values()) == 2
+    assert round(sum(v["costo_envio"] for v in sp["por_cuenta"].values()), 2) == r["resumen"]["sheet_pendiente_envio"]
+    assert sum(v["filas"] for v in cp["por_cuenta"].values()) == r["resumen"]["candidatas_por_monto_fuera_del_censo"] == 2
+    assert "PENDIENTES EN EL SHEET" in r["informe"] and "FUERA DEL CENSO CON MONTO DE FLEX" in r["informe"]
     assert {p["numero_orden"] for p in r["candidatas_por_monto_fuera_del_censo"]} == {"6", "10"} and "10" not in {p["numero_orden"] for p in r["corregir"]}
     lote = F.preparar_lote(datos, r["corregir"] + r["sheet_pendiente"])
     erp_antes = {v.numero_orden: (v.costo_envio, v.neto, v.rentabilidad) for v in datos.query(VentaEcom).all()}
