@@ -23,7 +23,7 @@ from fastapi import APIRouter, HTTPException
 from sqlalchemy.orm import Session
 
 from . import correccion_costo_cero as CC
-from .calculators import LineaEcomInput, RentabilidadEcomCalculator
+from .calculators import IVA_CARGOS, LineaEcomInput, RentabilidadEcomCalculator, criterio_sin_iva
 from .db import sesion
 from .export_ventas_ecom import _fila
 from .models import CorreccionCostoEnvio, VentaEcom
@@ -72,6 +72,7 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None) -> dict:
     todas = db.query(VentaEcom).all()
     calc = RentabilidadEcomCalculator(db)
     corregir, a_mano, recalcular = [], [], []
+    descartadas: dict = {}
     for v in sorted(todas, key=lambda x: (x.fecha_creacion_venta or date.min, x.numero_orden)):
         n = norm_orden(v.numero_orden)
         base = {"numero_orden": v.numero_orden, "venta_id": v.id, "fecha": v.fecha_creacion_venta.isoformat() if v.fecha_creacion_venta else None, "cuenta": _cuenta(v), "canal": v.canal_de_venta,
@@ -79,28 +80,42 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None) -> dict:
         if n in RECALCULAR_DESDE_ECOM:
             recalcular.append({**base, "motivo": "valor viejo guardado: recalcular desde Ecom; no se aplica hasta que lo confirmes", "en_censo_self_service": n in ss})
             continue
-        if n not in ss or (v.costo_envio or 0) <= 0 or v.excluido or n in ya:
+        if n not in ss:
+            continue
+        # Las self_service del censo que NO se corrigen: cada una cae en un motivo (antes se descartaban en silencio).
+        motivo = ("excluida" if v.excluido else "ya_en_0" if (v.costo_envio or 0) <= 0 else "ya_aplicada" if n in ya else None)
+        if motivo:
+            d = descartadas.setdefault(motivo + (f": {v.estado_pago or 'sin estado de pago'}" if motivo == "excluida" else ""), {"ordenes": 0, "costo_envio": 0.0})
+            d["ordenes"] += 1
+            d["costo_envio"] = round(d["costo_envio"] + float(v.costo_envio or 0), 2)
             continue
         if v.neto is None:
             a_mano.append({**base, "motivo": "la orden entró sin calcular (costo 0): corregí primero el costo y después el envío"})
             continue
         nuevo = calcular_nuevo(calc, v)
+        impacto = round(float(nuevo["rentabilidad"]) - float(v.rentabilidad or 0), 2)
+        env = v.costo_envio or Decimal(0)
+        por_envio = round(float(env / IVA_CARGOS if criterio_sin_iva(v.fecha_creacion_venta, v.cargos_sin_iva) else env), 2)       # lo que sale por quitar el envío (sin IVA si la fila ya tiene ese criterio)
         corregir.append({**base, "costo_envio_nuevo": 0.0, "neto_viejo": float(v.neto), "neto_nuevo": float(nuevo["neto"]), "rentabilidad_nueva": float(nuevo["rentabilidad"]),
-                         "impacto_rentabilidad": round(float(nuevo["rentabilidad"]) - float(v.rentabilidad or 0), 2)})
+                         "impacto_rentabilidad": impacto, "impacto_por_envio": por_envio, "impacto_otros_efectos": round(impacto - por_envio, 2)})
     por_cuenta: dict = {}
     por_mes: dict = {}
     por_cuenta_mes: dict = {}
     for p in corregir:
         mes = (p["fecha"] or "sin fecha")[:7]
         for dic, k in ((por_cuenta, p["cuenta"]), (por_mes, mes), (por_cuenta_mes, f"{p['cuenta']} · {mes}")):
-            d = dic.setdefault(k, {"filas": 0, "costo_envio_que_se_quita": 0.0, "impacto_rentabilidad": 0.0})
+            d = dic.setdefault(k, {"filas": 0, "costo_envio_que_se_quita": 0.0, "impacto_rentabilidad": 0.0, "impacto_por_envio": 0.0, "impacto_otros_efectos": 0.0})
+            d["impacto_por_envio"] = round(d["impacto_por_envio"] + p["impacto_por_envio"], 2)
+            d["impacto_otros_efectos"] = round(d["impacto_otros_efectos"] + p["impacto_otros_efectos"], 2)
             d["filas"] += 1
             d["costo_envio_que_se_quita"] = round(d["costo_envio_que_se_quita"] + p["costo_envio_viejo"], 2)
             d["impacto_rentabilidad"] = round(d["impacto_rentabilidad"] + p["impacto_rentabilidad"], 2)
     en_erp = {norm_orden(p["numero_orden"]) for p in corregir + a_mano}
     res = {"sheet_leido": hoja_numeros is not None,
            "censo": {"ordenes_consultadas": len(censo.get("res") or {}), "self_service": len(ss), "sin_resolver": len(censo.get("sin") or {}), "self_service_sin_fila_con_envio_en_el_erp": len(ss - en_erp)},
-           "resumen": {"se_corrigen": len(corregir), "a_mano": len(a_mano), "recalcular_desde_ecom": len(recalcular), "costo_envio_que_se_quita": round(sum(p["costo_envio_viejo"] for p in corregir), 2),
+           "resumen": {"impacto_por_envio": round(sum(p["impacto_por_envio"] for p in corregir), 2), "impacto_otros_efectos": round(sum(p["impacto_otros_efectos"] for p in corregir), 2),
+                       "no_estan_en_el_sheet": sum(1 for p in corregir if p["en_sheet"] is False), "self_service_sin_fila_en_el_erp": len(ss - {norm_orden(x.numero_orden) for x in todas}), "descartadas": dict(sorted(descartadas.items())),
+                       "se_corrigen": len(corregir), "a_mano": len(a_mano), "recalcular_desde_ecom": len(recalcular), "costo_envio_que_se_quita": round(sum(p["costo_envio_viejo"] for p in corregir), 2),
                        "impacto_total_rentabilidad": round(sum(p["impacto_rentabilidad"] for p in corregir), 2), "por_cuenta": dict(sorted(por_cuenta.items())), "por_mes": dict(sorted(por_mes.items())),
                        "por_cuenta_y_mes": dict(sorted(por_cuenta_mes.items()))},
            "corregir": corregir, "a_mano": a_mano, "recalcular_desde_ecom": recalcular}
@@ -117,7 +132,12 @@ def informe(res: dict) -> str:
     L = ["CORRECCIÓN DE COSTO ENVIO FLEX (self_service) — SIMULACIÓN, no se escribió nada",
          f"Censo: {c['ordenes_consultadas']} órdenes consultadas, {c['self_service']} self_service ({c['sin_resolver']} sin resolver).",
          f"Se corrigen: {r['se_corrigen']} · a mano: {r['a_mano']} · recalcular desde Ecom (no se aplican): {r['recalcular_desde_ecom']}",
-         f"Costo de envío que se quita: $ {_p(r['costo_envio_que_se_quita'])} · impacto total en la rentabilidad: $ {_p(r['impacto_total_rentabilidad'])}", "", "Por cuenta:"]
+         f"Costo de envío que se quita: $ {_p(r['costo_envio_que_se_quita'])} · impacto total en la rentabilidad: $ {_p(r['impacto_total_rentabilidad'])}",
+         f"  de ese impacto, por quitar el envío: $ {_p(r['impacto_por_envio'])} · por OTROS efectos del recálculo: $ {_p(r['impacto_otros_efectos'])}",
+         "  (los «otros efectos» salen de que «Aplicar» recalcula toda la fila con el motor de hoy: comisión sin IVA si la fila se cargó con el criterio viejo, costo por operación, tasas. Si es distinto de 0, reexpresá antes con «Reexpresar IVA de cargos».)",
+         "", f"De las {c['self_service']} self_service del censo no se corrigen {r['self_service_sin_fila_en_el_erp'] + sum(v['ordenes'] for v in r['descartadas'].values())} (más las {r['a_mano']} «a mano» y las recalcular desde Ecom):",
+         f"  sin fila en el ERP: {r['self_service_sin_fila_en_el_erp']}"] + [f"  {k}: {v['ordenes']} órdenes · envío $ {_p(v['costo_envio'])}" for k, v in r["descartadas"].items()] + [
+         f"Entre las que se corrigen, {r['no_estan_en_el_sheet']} no están en el Sheet (se corrigen solo en el ERP).", "", "Por cuenta:"]
     L += [f"  {k}: {v['filas']} filas · envío −{_p(v['costo_envio_que_se_quita'])} · rentabilidad {_p(v['impacto_rentabilidad'])}" for k, v in r["por_cuenta"].items()]
     L += ["", "Por mes:"] + [f"  {k}: {v['filas']} filas · envío −{_p(v['costo_envio_que_se_quita'])} · rentabilidad {_p(v['impacto_rentabilidad'])}" for k, v in r["por_mes"].items()]
     L += ["", "Por cuenta y mes:"] + [f"  {k}: {v['filas']} · {_p(v['impacto_rentabilidad'])}" for k, v in r["por_cuenta_y_mes"].items()]

@@ -685,4 +685,26 @@ La columna `O` (Costo Envío) de una venta de ML sigue la regla de `ingesta_ecom
 
 ---
 
+
+## Adenda 2026-12-29 — criterio de IVA de la rentabilidad (documentado, verificado y visible)
+
+**Regla vigente** (decisión de Maxx, con lo pendiente marcado):
+
+| Concepto | Con o sin IVA | Cómo entra al Neto |
+|---|---|---|
+| Precio | **Sin IVA** (el que trae Ecom, `Precio SIN IVA`) | Es la base: `Neto = Q − …` |
+| Comisión de ML (y de las demás plataformas) | Ecom la trae **con IVA** | `÷ 1,21` → «Comision Venta SIN IVA» |
+| Envío cuando lo cobra ML (colecta) | Ecom lo trae **con IVA** | `÷ 1,21` → «Costo Envio SIN IVA». Full y Flex = 0 |
+| Impuesto al cheque | Sobre el precio **con IVA** (1,2 % de `Precio Final`) | Tal cual, sin sacarle IVA. **Decisión de Maxx; pendiente la confirmación de Leandro sobre la base** |
+| IIBB / percepciones (5 %) | Sobre el precio **sin IVA** | Tal cual, sin IVA |
+| «Impuestos (retenciones)» que informa Ecom | Como viene | **No se descuenta** (solo se muestra) |
+| Costo por operación de Ecom ($149,12) | Tal cual | Se resta sin dividir. **Decisión de Maxx; pendiente confirmar si lleva IVA** |
+| Costo del producto | Sin IVA | `Costo Total = Costo Sin Iva × TC` |
+
+- **Supuesto pendiente (Maxx):** que Ecom trae comisión y envío con IVA incluido. Todo el criterio descansa en eso; está marcado en la leyenda del Sheet.
+- **Corte:** desde el 18/11/2026 (`CORTE_CARGOS_SIN_IVA`, por fecha de la venta) el motor aplica el criterio. Ahora cada venta puede llevar una **marca** (`venta_ecom.cargos_sin_iva`): con marca `True` el criterio sin IVA rige sin mirar la fecha (histórico reexpresado); sin marca decide la fecha. El export al Sheet («Criterio de cargos», «Comision Venta SIN IVA», «Costo Envio SIN IVA», «IVA de cargos recuperable») usa la misma marca.
+- **Reexpresión de todo el histórico** (`correccion_iva_cargos.py`, tarjeta «Reexpresar comisión y envío SIN IVA»): *Simular* no escribe nada y muestra cuántas ventas cambian, el impacto separado en comisión / envío / otros efectos, por cuenta y por mes, y lista las ventas desde el corte cuyo Neto guardado no coincide con el recalculado; *Aplicar* marca, recalcula con `recalcular_venta_ecom` y actualiza en el Sheet solo Neto, Rentabilidad, Rentabilidad USD, % Rentabilidad y las 4 columnas de cargos, por «Numero Orden». Auditoría del valor anterior en `correccion_iva_cargos` (ERP y celdas del Sheet), tandas, frenar/reanudar y exclusión mutua con acreditación, «Agregar», censo, costo 0 y Flex. Conviene aplicarla ANTES de «Aplicar» de Flex (si no, el recálculo de Flex arrastra este efecto; el Simular de Flex ahora lo separa como «otros efectos»).
+- **Vista «Desglose de neto por orden»** (`desglose_neto.py`, solo lectura, con CSV): precio con y sin IVA y alícuota, comisión y envío con y sin IVA con su tipo logístico (del censo), cheque, IIBB, retenciones informadas, costo del producto (costo 0 marcado), Neto recalculado vs guardado, Rentabilidad y %, y comparación contra el Sheet.
+- **Sheet:** pestaña nueva «Leyenda de columnas» y notas en los encabezados de la pestaña de ventas (`leyenda_sheet.py`); no se renombra ni mueve ningún encabezado ni se escribe ningún valor. «IVA A Favor» queda vacía a propósito (regla P-02).
+
 *Fin de la especificación funcional. El diseño técnico está en `RENTABILIDAD_IMPLEMENTACION.md`, subordinado a este documento.*

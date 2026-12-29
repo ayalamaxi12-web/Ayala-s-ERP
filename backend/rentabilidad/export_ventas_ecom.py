@@ -17,7 +17,7 @@ from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
-from .calculators import IVA_CARGOS, cargos_sin_iva_desde
+from .calculators import IVA_CARGOS, cargos_sin_iva_desde, criterio_sin_iva
 from .models import ParametroTasa, VentaEcom
 
 # (título de la columna en el reporte, campo de venta_ecom | función)
@@ -112,10 +112,10 @@ def _cargos(v: VentaEcom, campo: str):
     """Comisión y envío tal como entran en la cuenta: sin IVA (÷ 1,21) en las ventas desde el 18/11/2026; antes, como se calculaban (con el monto que trae Ecom)."""
     if v.neto is None:
         return None
-    sin_iva = cargos_sin_iva_desde(v.fecha_creacion_venta)
+    sin_iva = criterio_sin_iva(v.fecha_creacion_venta, v.cargos_sin_iva)
     com, env = v.comision_venta or Decimal(0), v.costo_envio or Decimal(0)
     if campo == _CRITERIO:
-        return "sin IVA (÷ 1,21)" if sin_iva else "como trae Ecom (anterior al 18/11/2026)"
+        return ("sin IVA (÷ 1,21), reexpresada" if v.cargos_sin_iva and not cargos_sin_iva_desde(v.fecha_creacion_venta) else "sin IVA (÷ 1,21)") if sin_iva else "como trae Ecom (anterior al 18/11/2026)"
     if campo == _COMISION_NETA:
         return (com / IVA_CARGOS if sin_iva else com).quantize(Decimal("0.01"))
     if campo == _ENVIO_NETO:

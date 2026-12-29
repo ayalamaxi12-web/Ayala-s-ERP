@@ -703,6 +703,7 @@ def recalcular_venta_ecom(db: Session, venta: VentaEcom) -> None:
         numero_orden=venta.numero_orden, costo_sin_iva=venta.costo_sin_iva,
         comision_venta=venta.comision_venta, costo_envio=venta.costo_envio,
         precio_sin_iva=venta.precio_sin_iva, precio_final=venta.precio_final, tc=venta.tc, fecha=venta.fecha_creacion_venta,
+        cargos_sin_iva=venta.cargos_sin_iva,
     ))
     venta.imp_cheque, venta.iibb, venta.neto = r.imp_cheque, r.iibb, r.neto
     venta.costo_total, venta.rentabilidad = r.costo_total, r.rentabilidad
