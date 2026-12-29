@@ -79,6 +79,8 @@ app.include_router(desglose_neto.router)
 app.include_router(leyenda_sheet.router)
 from rentabilidad import cierre_erp_sheet
 app.include_router(cierre_erp_sheet.router)
+from rentabilidad import fechas_sheet
+app.include_router(fechas_sheet.router)
 from rentabilidad import devolucion_fravega
 app.include_router(devolucion_fravega.router)
 from rentabilidad import fravega_planes, fravega_sync_sheet
