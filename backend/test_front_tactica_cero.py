@@ -80,3 +80,12 @@ def test_l1_l2_derivadas_de_un_web_en_cero_tambien_son_cero():
 def test_filtro_por_estado():
     assert correr({'l4': 0}, {'l4': 5}, {'tactica-filter-estado': 'cero'})['filas']
     assert not correr({'l4': 10}, {'l4': 5}, {'tactica-filter-estado': 'cero'})['filas']
+
+
+def test_la_tarjeta_precios_a_corregir_cuenta_las_cinco_listas():
+    conteo = next(l for l in SRC.split('\n') if l.startswith('  data.forEach(r=>{if([1,2,3,4,5]'))
+    filas = [{'item': {'skuL': f'l{n}', 'costo': 1, **{f'l{m}': 1 for m in range(1, 6)}}, 'dcosto': None, 'pmCosto': 0,
+              **{f'pmL{m}': 0 for m in range(1, 6)}, **{f'dl{m}': (100 if m == n else None) for m in range(1, 6)}} for n in range(1, 6)]
+    js = (f'const TACTICA_TOL=1.5,TACTICA_TOL_USD=0.1;const data={json.dumps(filas)};const preciosCorr=new Set(),costosCorr=new Set();\n{conteo}\n'
+          'console.log(JSON.stringify([preciosCorr.size,costosCorr.size]));')
+    assert json.loads(subprocess.run(['node', '-e', js], capture_output=True, text=True, check=True).stdout) == [5, 0]
