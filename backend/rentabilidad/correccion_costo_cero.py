@@ -277,7 +277,7 @@ def informe(res: dict) -> str:
 
 # ───────────────────────── exclusión con otras tareas pesadas ─────────────────────────
 # Herramientas que escriben el historial (ERP + Sheet): para las demás tareas pesadas son una sola «escritura del historial». (módulo, etiqueta en el mensaje de bloqueo)
-_HERMANAS = (("correccion_costo_envio_flex", "la corrección de Costo Envio Flex"), ("correccion_iva_cargos", "la reexpresión de IVA de cargos"), ("cierre_erp_sheet", "el cierre ERP vs Sheet"), ("correccion_cargos_fravega", "la corrección de cargos de Frávega"))
+_HERMANAS = (("fravega_sync_sheet", "la sincronización de las filas de Frávega con el Sheet"), ("correccion_costo_envio_flex", "la corrección de Costo Envio Flex"), ("correccion_iva_cargos", "la reexpresión de IVA de cargos"), ("cierre_erp_sheet", "el cierre ERP vs Sheet"), ("correccion_cargos_fravega", "la corrección de cargos de Frávega"))
 
 
 def _hermanas_corriendo() -> list[str]:

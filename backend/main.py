@@ -81,6 +81,9 @@ from rentabilidad import cierre_erp_sheet
 app.include_router(cierre_erp_sheet.router)
 from rentabilidad import devolucion_fravega
 app.include_router(devolucion_fravega.router)
+from rentabilidad import fravega_planes, fravega_sync_sheet
+app.include_router(fravega_sync_sheet.router)
+app.include_router(fravega_planes.router)
 from reestructura_ml.api import router as reestructura_ml_router  # noqa: E402
 app.include_router(reestructura_ml_router)
 from limpieza_ml.api import router as limpieza_ml_router  # noqa: E402

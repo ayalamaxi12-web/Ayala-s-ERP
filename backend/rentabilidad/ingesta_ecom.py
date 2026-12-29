@@ -110,6 +110,7 @@ class FilaEcom:
     # mano que no frena el cálculo (ej. posible desync Ecom↔Frávega).
     orden_externa: str | None = None
     origen_comision: str | None = None
+    fuente_cargos: str | None = None      # Frávega: de dónde salen comisión y fee («liquidación real (quincena …)», «estimado por …»)
     observacion: str | None = None
     fecha_creacion: date | None = None
     # Factor de IVA (1,21 / 1,105) del primer SKU de la orden, desde el

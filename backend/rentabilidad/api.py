@@ -720,6 +720,7 @@ async def cargar_liquidacion_fravega(archivo: UploadFile = File(...)) -> Liquida
         resultado = aplicar_liquidacion_fravega(db, liquidacion, archivo=archivo.filename)
         db.flush()
         pendientes = len(ventas_fravega_estimadas(db))
+    _sync_fravega_sheet()      # con FRAVEGA_SYNC_AUTO=1 lleva al Sheet lo recalculado (apagado por defecto)
     return LiquidacionFravegaOut(
         desde=liquidacion.desde, hasta=liquidacion.hasta,
         ordenes_en_liquidacion=resultado.ordenes_en_liquidacion,
@@ -756,9 +757,15 @@ def sincronizar_proxima_liquidacion_fravega() -> ProximaLiquidacionFravegaOut:
         resultado = sincronizar_proxima_liquidacion(db, ordenes)
         db.flush()
         pendientes = len(ventas_fravega_estimadas(db))
+    _sync_fravega_sheet()
     return ProximaLiquidacionFravegaOut(
         ordenes_con_comision_real=resultado.ordenes_en_liquidacion, ventas_actualizadas=len(resultado.ventas_actualizadas),
         canceladas_observadas=resultado.canceladas_observadas, sin_venta_en_ecom=resultado.sin_venta_en_ecom, fravega_pendientes=pendientes)
+
+
+def _sync_fravega_sheet() -> None:
+    from .fravega_sync_sheet import mantener_al_dia_en_segundo_plano
+    mantener_al_dia_en_segundo_plano()
 
 
 @router.get("/fravega/pendientes", response_model=list[ResultadoEcomOut])

@@ -114,6 +114,8 @@ def _cargos(v: VentaEcom, campo: str):
         return None
     sin_iva = criterio_sin_iva(v.fecha_creacion_venta, v.cargos_sin_iva, v.canal_de_venta, v.usuario_integracion)
     com, env = v.comision_venta or Decimal(0), v.costo_envio or Decimal(0)
+    if campo == _CRITERIO and v.fuente_cargos and "fravega" in (v.canal_de_venta or "").lower().replace("á", "a"):
+        return v.fuente_cargos + (" · ÷ 1,21" if sin_iva else "")                # Frávega: la fuente de la comisión y el fee (liquidación real / estimado por …)
     if campo == _CRITERIO:
         return ("sin IVA (÷ 1,21), reexpresada" if v.cargos_sin_iva and not cargos_sin_iva_desde(v.fecha_creacion_venta) else "sin IVA (÷ 1,21)") if sin_iva else ("como trae Ecom (anterior al 18/11/2026)" if not cargos_sin_iva_desde(v.fecha_creacion_venta) else "como trae Ecom (sin dividir: ÷ 1,21 en Mercado Libre IT y MT, Web y MERCADOECOMSA)")
     if campo == _COMISION_NETA:
