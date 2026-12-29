@@ -3,7 +3,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 INDEX = Path(__file__).resolve().parent.parent / "docs" / "index.html"
-TARJETAS = ("rq-sec", "ces-sec", "ccc-sec", "cef-sec", "civ-sec", "dn-sec", "ley-sec", "cie-sec", "cfv-sec")
+TARJETAS = ("rq-sec", "ces-sec", "ccc-sec", "cef-sec", "civ-sec", "dn-sec", "ley-sec", "cie-sec", "cfv-sec", "dfv-sec", "cfq-sec")
 SIGUIENTES = ("dash-filters-bar", "page-dashboard")
 
 
