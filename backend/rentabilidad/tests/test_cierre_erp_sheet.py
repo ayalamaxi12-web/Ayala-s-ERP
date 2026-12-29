@@ -1,4 +1,4 @@
-"""Cierre ERP vs Sheet: motivos de exclusión dedicados, «Sin costo» del canal externo, simulación (no escribe), aplicación con auditoría y exclusión mutua."""
+"""Cierre ERP vs Sheet: motivos de exclusión dedicados, canal externo (no es una venta), simulación (no escribe), aplicación con auditoría y exclusión mutua."""
 from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
@@ -96,13 +96,14 @@ def test_motivo_real_no_es_manual(datos):
     assert [x["numero_orden"] for x in r["no_esta_en_erp"]] == ["77"]
 
 
-def test_canal_externo_sin_costo_no_borra_ni_toca_facturacion(datos):
+def test_canal_externo_no_cuenta_nunca_y_no_se_borra_nada(datos):
     hoja, i = _hoja(SHEET)
     r = C.simular(datos, C.leer_sheet(hoja))
     p = next(x for x in r["plan"] if x["numero_orden"] == "5")
-    assert p["accion"] == "sin_costo" and p["valores"]["Excluida en ERP"] == C.SIN_COSTO_TEXTO
-    assert p["valores"]["Rentabilidad"] == "" and "Precio Final" not in p["valores"]
-    assert r["resumen"]["por_accion"]["sin_costo"]["facturacion"] == 0            # la facturación no se mueve (parámetro de Maxx)
+    assert p["accion"] == "excluir" and p["motivo"] == C.MOTIVO_EXTERNO and p["valores"] == {"Excluida en ERP": C.MOTIVO_EXTERNO}
+    assert r["resumen"]["por_motivo"][C.MOTIVO_EXTERNO]["facturacion"] == -1000                   # sale de la facturación (no cuenta nunca)
+    C.aplicar_tanda(_factory(datos), hoja, C.preparar_lote(datos, r["plan"]), 100)
+    assert hoja.ws.filas[4][i["Precio Final"]] == 1000 and hoja.ws.filas[4][i["Rentabilidad"]] == 999        # la fila no se borra ni se toca: la borra Maxx a mano
 
 
 def test_simular_no_escribe_y_resume(datos):
@@ -127,10 +128,10 @@ def test_aplicar_toca_solo_lo_planeado_con_auditoria_y_sin_repetir(datos):
     f1 = ws.filas[0]
     assert f1[k] == "Reembolsado" and f1[i["EstadoPago"]] == "Reembolsado" and f1[i["EstadoVenta"]] == "Cancelada"
     assert f1[i["Acreditacion MP"]] == "NO TOCAR" and f1[i["imp ch"]] == 777 and f1[i["Precio Final"]] == 1000 and f1[i["Rentabilidad"]] == 100
-    assert ws.filas[4][i["Rentabilidad"]] == "" and ws.filas[4][i["Precio Final"]] == 1000                     # sin costo: sin rentabilidad, no se borra
+    assert ws.filas[4][i["Rentabilidad"]] == 999 and ws.filas[4][i["Precio Final"]] == 1000 and ws.filas[4][k] == C.MOTIVO_EXTERNO   # canal externo: solo se marca, no se borra ni se toca nada más
     assert ws.filas[2][k] == "" and ws.filas[3][k] == ""                                                       # las que cuentan, intactas
     a = {x.numero_orden: x for x in datos.query(CierreErpSheet).all()}
-    assert a["1"].estado == "completa" and a["1"].valores_sheet_viejos["EstadoPago"] == "Cobrado" and a["5"].valores_sheet_viejos["Rentabilidad"] == 999
+    assert a["1"].estado == "completa" and a["1"].valores_sheet_viejos["EstadoPago"] == "Cobrado" and a["5"].valores_sheet_viejos["Excluida en ERP"] == ""
     n = len(ws.escrituras)
     assert C.aplicar_tanda(_factory(datos), hoja, lote, 100)["procesadas"] == 0 and len(ws.escrituras) == n
     assert C.simular(datos, C.leer_sheet(hoja))["plan"] == []                                                  # ya al día
@@ -186,10 +187,10 @@ def test_exclusion_mutua_y_auto_apagado(monkeypatch, datos):
     assert C.mantener_al_dia(lambda: hoja, _factory(datos), sincrono=True, agregar_corriendo=lambda: False)["status"] == "al_dia"
 
 
-def test_canal_externo_en_la_ingesta_queda_sin_costo(db_session):
+def test_canal_externo_en_la_ingesta_no_cuenta_por_defecto(db_session):
     from rentabilidad.persistencia import es_canal_externo, facturacion_canal_externo_cuenta
     assert es_canal_externo(" MP_External_Reference ") and not es_canal_externo("Mercadolibre")
-    assert facturacion_canal_externo_cuenta(db_session) is True                                  # por defecto cuenta (sin decidir)
+    assert facturacion_canal_externo_cuenta(db_session) is False                                 # por defecto NO cuenta (decisión final de Maxx)
 
 
 def test_orden_que_no_existe_en_ecom_ni_en_el_erp_se_excluye_como_probable_cancelada(datos):

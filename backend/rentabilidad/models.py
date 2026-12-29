@@ -48,7 +48,7 @@ class MotivoExclusion(str, enum.Enum):
     SKU_AUXILIAR = "SKU_AUXILIAR"
     MANUAL = "MANUAL"                # exclusión puesta a mano (ya no se usa para el estado de pago)
     ESTADO_PAGO = "ESTADO_PAGO"      # el estado de pago no es Cobrado / Cobro Parcial (Reembolsado, En Mediación, Sin Cobro…): el motivo real está en `estado_pago`
-    CANAL_EXTERNO = "CANAL_EXTERNO"  # canal mp_external_reference con la facturación configurada como «no cuenta» (`canal_externo_facturacion` = 0)
+    CANAL_EXTERNO = "CANAL_EXTERNO"  # canal mp_external_reference: no es una venta del ERP, no cuenta nunca (`canal_externo_facturacion` = 0 por defecto)
 
 
 # ── Tablas de hechos ──
@@ -1031,7 +1031,7 @@ class CorreccionIvaCargos(Base):
 
 class CierreErpSheet(Base):
     """Auditoría de «Excluida en ERP» (`cierre_erp_sheet`): una fila por fila del Sheet que se actualiza (columna nueva, EstadoPago, EstadoVenta y, en «sin costo», la rentabilidad).
-    `accion`: excluir | volver_a_contar | sin_costo. `estado`: pendiente → completa · omitida · error. Guarda el valor anterior de cada celda."""
+    `accion`: excluir | volver_a_contar. `estado`: pendiente → completa · omitida · error. Guarda el valor anterior de cada celda."""
 
     __tablename__ = "cierre_erp_sheet"
 

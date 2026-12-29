@@ -376,7 +376,7 @@ def auditar(hoja) -> dict:
         if not canal:
             marca("leída, SIN canal (no se marca «No aplica»: queda sin tocar)", fila)
         elif es_mp_externo(canal):
-            marca("leída, canal mp_external_reference: NO es venta de ML (→ «No aplica»)", fila)
+            marca("leída, canal mp_external_reference: se IGNORA (no es venta; no se consulta ni se escribe nada)", fila)
         elif not es_ml(canal):
             marca("leída, canal que no es ML (→ «No aplica»)", fila)
         else:
@@ -529,9 +529,11 @@ def planificar(filas: list[dict], hoy: date) -> dict:
         if not f["canal"]:
             sin_canal.append(f)          # sin canal no se sabe si es de ML: NO se marca «No aplica» (podría ser una venta de ML real)
             continue
+        if es_mp_externo(f["canal"]):                        # pagos de la cuenta nueva para que Future Graphics (mayorista) facture en blanco: NO son ventas del ERP (decisión de Maxx, 29/12/2026): se IGNORAN, no se consulta ni se escribe nada (tampoco «No aplica»)
+            mp_ext += 1
+            continue
         if not es_ml(f["canal"]):
-            mp_ext += es_mp_externo(f["canal"])             # no es una venta de ML (es una referencia de MP): queda «No aplica», no se consulta
-            if f["estado"] != NO_APLICA:
+            if f["estado"] != NO_APLICA:                     # no es una venta de ML: queda «No aplica», no se consulta
                 no_aplica.append(f)
             continue
         if es_no_vinculada(f["usuario"]):                    # ML de una cuenta no conectada: no se consulta ni se cambia su estado

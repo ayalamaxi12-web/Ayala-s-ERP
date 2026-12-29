@@ -11,13 +11,15 @@ El ERP no cuenta las órdenes con estado de pago distinto de Cobrado / Cobro Par
 - Migración `w7l8m9n0o1p2`: reclasifica las filas `MANUAL` cuyo estado de pago no es Cobrado / Cobro Parcial a `ESTADO_PAGO`. Una `MANUAL` con estado válido (puesta a mano) queda como está. Antes de hacerlo se verificó que ningún código compara contra `MANUAL`.
 - El Sheet muestra el motivo real: «Reembolsado», «En Mediación», «Sin Cobro», «Nota de débito», etc.
 
-## Canal `mp_external_reference` (decisión pendiente de Maxx / Natalia)
-No se sabe si son ventas reales a costear (hay tickets de $182k a $813k). Sin cerrar esa puerta:
-- Se marca «Sin costo»: en el ERP sin Neto ni Rentabilidad (nada de 100 % falso) y con la observación; en el Sheet «Excluida en ERP» = «Sin costo (mp_external_reference)» y se vacían Rentabilidad, Rentabilidad USD y % Rentabilidad.
-- No se borra nada. La facturación: parámetro `canal_externo_facturacion` (1 = cuenta, valor por defecto; 0 = no cuenta y la fila queda excluida con `CANAL_EXTERNO`). Cuando se decida, se cambia ese valor.
+## Canal `mp_external_reference` (decisión final de Maxx, 29/12/2026)
+Son pagos de la cuenta nueva de globalelectronicsargentina para que Future Graphics (canal mayorista) facture en blanco. NO son ventas del ERP: no cuentan en facturación ni en rentabilidad, ni ahora ni a futuro.
+- ERP: se guardan EXCLUIDAS con motivo `CANAL_EXTERNO` (sin Neto ni Rentabilidad). No se borra nada. `canal_externo_facturacion` = 0 por defecto (si falta el parámetro, también cuenta como 0).
+- Cierre: «Excluida en ERP» = «Canal externo (mp_external_reference): no es una venta»; dejan de contar. Las filas del Sheet las borra Maxx a mano.
+- Acreditación: las IGNORA (no consulta ni escribe nada, tampoco «No aplica»).
+- Cómo evitar que reentren: el único lugar por donde llegan al Sheet es el export `GET /rentabilidad/reporte/ecom/ventas` (n8n) y «Agregar» del rechequeo, y los dos toman solo ventas no excluidas; el motor de rentabilidad las excluye al guardar (`persistencia`). El predicado único es `persistencia.es_canal_externo`. Propuesta: toda tabla o reporte nuevo que sume ventas debe filtrar `excluido = false` (las excluidas siguen guardadas para auditoría).
 
 ## Qué escribe en el Sheet
-Solo: la columna nueva «Excluida en ERP» (al final; es el único encabezado que se agrega), `EstadoPago` y `EstadoVenta` con el valor actual del ERP, y en «Sin costo» las tres columnas de rentabilidad. Si la orden vuelve a ser válida, vuelve a contar: se limpia la columna y los estados toman el valor del ERP. No renombra ni mueve encabezados, no ordena, no escribe en el ERP, Ecom, ML ni MP. La fila se ubica por «Numero Orden» y se verifica antes de escribir.
+Solo: la columna nueva «Excluida en ERP» (al final; es el único encabezado que se agrega), `EstadoPago` y `EstadoVenta` con el valor actual del ERP. Si la orden vuelve a ser válida, vuelve a contar: se limpia la columna y los estados toman el valor del ERP. No renombra ni mueve encabezados, no ordena, no escribe en el ERP, Ecom, ML ni MP. La fila se ubica por «Numero Orden» y se verifica antes de escribir.
 
 ## Órdenes que no existen en Ecom ni en el ERP
 Una orden del Sheet que no está en el ERP se busca en Ecom (solo lectura, el día de la orden y los vecinos). Si tampoco está en Ecom se excluye igual que una reembolsada, con el motivo «No existe en Ecom, probable cancelada» (columna «Excluida en ERP»; no se tocan EstadoPago ni EstadoVenta porque no hay valor del ERP). Si está en Ecom, queda en «no están en el ERP» (falta cargarla: Rechequeo → Agregar). Si Ecom no responde, o la orden tiene menos de 2 días (puede estar por entrar al ERP), no se decide nada. Tope de 300 consultas por corrida. Si después aparece en el ERP y cuenta, vuelve a contar y se limpia la columna.

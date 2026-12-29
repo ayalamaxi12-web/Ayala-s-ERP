@@ -4,8 +4,8 @@ Qué hace: para cada fila del Sheet «Historial Automatizaciones» (por «Numero
 - ERP la EXCLUYE (estado de pago Reembolsado / En Mediación / Sin Cobro, NOTA_DEBITO, SKU auxiliar, etc.): escribe el motivo REAL en «Excluida en ERP» (columna nueva al final) y actualiza «EstadoPago» y «EstadoVenta»
   con los valores actuales del ERP (criterio de Maxx: una orden reembolsada o cancelada cambia de estado y deja de contar para facturación y rentabilidad).
 - La fila ESTABA excluida y el ERP ya la cuenta (p. ej. una mediación resuelta a favor): vuelve a contar: se limpia la columna y los estados toman el valor actual del ERP.
-- Canal mp_external_reference (no se sabe si son ventas reales a costear; Maxx lo decide): se marca «Sin costo (mp_external_reference)», se vacían Rentabilidad / Rentabilidad USD / % Rentabilidad (nada de 100 % falso)
-  y NO se borra la fila ni se toca la facturación (si cuenta o no lo define `canal_externo_facturacion`).
+- Canal mp_external_reference: pagos de la cuenta nueva para que Future Graphics (mayorista) facture en blanco; NO son ventas del ERP (decisión final de Maxx, 29/12/2026): se marca «Canal externo (mp_external_reference): no es una venta»
+  (motivo CANAL_EXTERNO) y dejan de contar en facturación y rentabilidad, siempre. No se borra nada: las filas las borra Maxx a mano en el Sheet.
 No toca ningún otro valor ni renombra / mueve encabezados; el ÚNICO encabezado que escribe es «Excluida en ERP» (si falta, al final). No escribe en el ERP, Ecom, ML ni MP. No ordena el Sheet.
 
 Simular (no escribe nada) muestra cuántas filas cambian, por motivo, con la facturación y la rentabilidad que salen (o vuelven) del conteo, por cuenta y por mes; lista las órdenes del Sheet que no están en el ERP y, con
@@ -31,19 +31,19 @@ from . import correccion_costo_cero as CC
 from .comparar_erp_sheet import comparar, leer_sheet as _leer_sheet_base
 from .db import sesion
 from .models import CierreErpSheet, VentaEcom
-from .persistencia import es_canal_externo, facturacion_canal_externo_cuenta
+from .persistencia import es_canal_externo
 from .rechequeo_ecom import norm_orden
 
 COL_EXCLUIDA = "Excluida en ERP"
 COL_ESTADO_PAGO, COL_ESTADO_VENTA = "EstadoPago", "EstadoVenta"
 COLS_RENTABILIDAD = ("Rentabilidad", "Rentabilidad USD", "% Rentabilidad")
-SIN_COSTO_TEXTO = "Sin costo (mp_external_reference)"
+MOTIVO_EXTERNO = "Canal externo (mp_external_reference): no es una venta"
 MOTIVO_NO_EXISTE = "No existe en Ecom, probable cancelada"
 TOPE_VERIFICACIONES_ECOM = 300
 DIAS_DE_GRACIA_ECOM = 2          # una orden del Sheet de los últimos días puede estar por entrar al ERP: no se la da por inexistente
 ESTADOS_VALIDOS = ("Cobrado", "Cobro Parcial")
 TEXTO_MOTIVO = {"NOTA_DEBITO": "Nota de débito", "FIXTURE": "SKU de uso interno (fixture)", "ENVIO": "SKU de envío", "SKU_AUXILIAR": "SKU auxiliar", "MANUAL": "Excluida manualmente",
-                "CANAL_EXTERNO": SIN_COSTO_TEXTO + ", no cuenta"}
+                "CANAL_EXTERNO": MOTIVO_EXTERNO}
 TANDA_DEFECTO, PAUSA_ENTRE_TANDAS_SEG = 100, 2.0
 VIGENCIA_SIMULACION_SEG = 3600
 MAX_FILAS_TABLA = 400
@@ -141,12 +141,9 @@ def simular(db: Session, filas_sheet: list[dict], desde: date | None = None, has
         v = _vigente(vs) if vs else None
         estado_erp = v.estado_pago if v is not None else None
         if externo:
-            accion, motivo = "sin_costo", SIN_COSTO_TEXTO
+            accion, motivo = "excluir", MOTIVO_EXTERNO
             if f["excluida_actual"] != motivo:
                 valores[COL_EXCLUIDA] = motivo
-            for t in COLS_RENTABILIDAD:
-                if str(f.get("rent:" + t, "")).strip() != "":
-                    valores[t] = ""
             rent_sale = f["rentabilidad"]
             if v is not None and v.excluido and (v.estado_pago or "") not in ESTADOS_VALIDOS:           # además está excluida por estado de pago: eso manda en los estados
                 for col, nuevo, actual in ((COL_ESTADO_PAGO, v.estado_pago, f["estado_pago"]), (COL_ESTADO_VENTA, v.estado_venta, f["estado_venta"])):
@@ -210,11 +207,8 @@ def _armar(plan: list[dict], no_esta: list[dict], ya_al_dia: int, ignoradas: int
         d = dic.setdefault(k, {"filas": 0, "facturacion": 0.0, "rentabilidad": 0.0})
         d["filas"] += 1
         sig = 1 if p["accion"] == "volver_a_contar" else -1
-        if p["accion"] == "sin_costo":          # la facturación sigue (según el parámetro); solo sale la rentabilidad
-            d["rentabilidad"] = round(d["rentabilidad"] - p["rentabilidad"], 2)
-        else:
-            d["facturacion"] = round(d["facturacion"] + sig * p["facturacion"], 2)
-            d["rentabilidad"] = round(d["rentabilidad"] + sig * p["rentabilidad"], 2)
+        d["facturacion"] = round(d["facturacion"] + sig * p["facturacion"], 2)
+        d["rentabilidad"] = round(d["rentabilidad"] + sig * p["rentabilidad"], 2)
     for p in plan:
         mes = (p["fecha"] or "sin fecha")[:7]
         sumar(por_acc, p["accion"], p)

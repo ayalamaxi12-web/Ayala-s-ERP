@@ -304,16 +304,12 @@ def test_ecom_guarda_categoria_y_subcategoria2_para_el_desglose(db_session):
     assert venta.pm == "Veronica" and venta.subcategoria == "Cartucho De Toner"
 
 
-def test_canal_externo_queda_sin_costo_sin_rentabilidad_y_su_facturacion_es_configurable(db_session):
+def test_canal_externo_no_cuenta_nunca_pero_no_se_borra(db_session):
     from rentabilidad.models import ParametroTasa
+    assert db_session.get(ParametroTasa, "canal_externo_facturacion").valor == 0                          # por defecto: no cuenta
     r = ResultadoIngestaEcom(lineas=[_fila_ecom(numero_orden="X1", canal_de_venta="mp_external_reference")], excluidas_por_estado_pago=[], incidencias_costo=[])
     guardar_cierre_ecom(db_session, "2026-07", r, IvaProvider(), **_sin_clasificar_ecom())
     db_session.commit()
     v = db_session.query(VentaEcom).filter_by(numero_orden="X1").one()
-    assert v.rentabilidad is None and v.neto is None and v.excluido is False and "Sin costo" in (v.observacion or "")     # no se borra y sin 100 % falso
-    db_session.get(ParametroTasa, "canal_externo_facturacion").valor = Decimal(0)
-    db_session.commit()
-    guardar_cierre_ecom(db_session, "2026-07", r, IvaProvider(), **_sin_clasificar_ecom())
-    db_session.commit()
-    v = db_session.query(VentaEcom).filter_by(numero_orden="X1").one()
-    assert v.excluido is True and v.motivo_exclusion == MotivoExclusion.CANAL_EXTERNO
+    assert v.excluido is True and v.motivo_exclusion == MotivoExclusion.CANAL_EXTERNO and v.neto is None and v.rentabilidad is None    # guardada, excluida, sin 100 % falso
+    assert "no es una venta" in (v.observacion or "")

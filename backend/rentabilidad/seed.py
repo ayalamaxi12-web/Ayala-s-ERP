@@ -38,7 +38,7 @@ TASAS = [
     dict(nombre="imp_cheque", valor="0.012", motor="AMBOS", descripcion="Impuesto al cheque — 1,2%"),
     dict(nombre="iibb", valor="0.05", motor="AMBOS", descripcion="Retenciones IIBB — 5%"),
     dict(nombre="costo_operacion_ecom", valor="149.12", motor="ECOM", descripcion="Costo por Operación Ecom — monto fijo en pesos por orden (§7.7, OP), vigente desde 23/08/2026"),
-    dict(nombre="canal_externo_facturacion", valor="1", motor="ECOM", descripcion="Canal mp_external_reference («Sin costo»): 1 = su facturación CUENTA (sin rentabilidad); 0 = no cuenta (se excluye con motivo CANAL_EXTERNO). Sin decidir (29/12/2026)"),
+    dict(nombre="canal_externo_facturacion", valor="0", motor="ECOM", descripcion="Canal mp_external_reference (pagos de la cuenta nueva para que Future Graphics facture en blanco): 0 = NO cuenta nunca (se excluye con motivo CANAL_EXTERNO); decisión final de Maxx, 29/12/2026"),
     dict(nombre="oncity_comision_estimada", valor="0.15", motor="ECOM", descripcion="Comisión estimada OnCity — 15% sobre Precio Final (canal manual en Ecom, sin dato real de comisión; 2026-09-29)"),
     dict(nombre="fravega_comision_base", valor="0.15", motor="ECOM", descripcion="Comisión base Frávega — 15% sobre Precio Final, estimado hasta cargar la liquidación quincenal (2026-09-27)"),
     dict(nombre="fravega_plan_default", valor="0.106", motor="ECOM", descripcion="Costo del plan de cuotas que se estima para un SKU de Frávega sin historia ni liquidaciones: 6 cuotas (10,6 %), el más usado (Maxx, 2026-10-30)"),

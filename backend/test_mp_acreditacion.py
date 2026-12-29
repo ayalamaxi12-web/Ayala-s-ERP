@@ -545,13 +545,13 @@ def test_el_mapeo_de_usuario_a_cuenta_es_por_igualdad_exacta():
     assert M.es_no_vinculada("MERCADOECOMSA") and not M.es_no_vinculada("GLOBALELECTRONICSARGENTINA")
 
 
-def test_mercadoecomsa_de_ml_no_se_consulta_ni_cambia_y_mp_external_reference_queda_no_aplica():
+def test_mercadoecomsa_de_ml_no_se_consulta_ni_cambia_y_mp_external_reference_se_ignora():
     cab = CAB
     h = FakeHoja([fila("1", usuario="MERCADOECOMSA"), fila("2", usuario="MERCADOECOMSA", extra=["", "Acreditado"]), fila("3", canal="mp_external_reference", usuario="GLOBALELECTRONICSARGENTINA"),
                   fila("4", canal="mp_external_reference", usuario="MERCADOECOMSA"), fila("5", usuario="GLOBALELECTRONICSARG")], cab + M.COLUMNAS_MP)
     p = M.planificar(M.leer_filas(h), date(2026, 12, 21))
     assert [f["orden"] for f in p["no_vinculadas"]] == ["1", "2"] and [f["orden"] for f in p["nuevos"]] == ["5"]
-    assert sorted(f["orden"] for f in p["no_aplica"]) == ["3", "4"] and p["mp_externas"] == 2
+    assert p["no_aplica"] == [] and p["mp_externas"] == 2                       # mp_external_reference se IGNORA: ni consulta ni «No aplica»
     ordenes_consultadas = [f["orden"] for f in p["orden"]]
     assert "1" not in ordenes_consultadas and "2" not in ordenes_consultadas
     r = M.correr(FakeHoja([fila("1", usuario="MERCADOECOMSA"), fila("3", canal="mp_external_reference", usuario="GLOBALELECTRONICSARGENTINA")]), FakeEcom({"1": ["5"]}),

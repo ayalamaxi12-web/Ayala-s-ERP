@@ -30,7 +30,7 @@ necesita que se hayan intentado igual.
 
 La exclusión por estado de pago (Reembolsado/Sin cobro/Mediación) usa el motivo dedicado
 `ESTADO_PAGO` (antes se usaba `MANUAL` como placeholder; la migración `w7l8m9n0o1p2` reclasificó las
-filas viejas). El canal `mp_external_reference` queda «Sin costo» (sin Neto ni Rentabilidad)."""
+filas viejas). El canal `mp_external_reference` se guarda excluido con `CANAL_EXTERNO` (no cuenta nunca)."""
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -523,7 +523,7 @@ def _recortar_largos(venta: VentaEcom) -> list[str]:
 
 
 CANAL_EXTERNO = "mp_external_reference"
-OBSERVACION_SIN_COSTO_EXTERNO = "Sin costo: canal mp_external_reference (no se sabe si es una venta real a costear; sin rentabilidad)"
+OBSERVACION_SIN_COSTO_EXTERNO = "Canal mp_external_reference: no es una venta del ERP (pago para que Future Graphics facture en blanco); no cuenta"
 
 
 def es_canal_externo(canal: str | None) -> bool:
@@ -531,9 +531,9 @@ def es_canal_externo(canal: str | None) -> bool:
 
 
 def facturacion_canal_externo_cuenta(db: Session) -> bool:
-    """`parametro_tasa.canal_externo_facturacion`: 1 (por defecto) = la facturación del canal mp_external_reference cuenta; 0 = no cuenta."""
+    """`parametro_tasa.canal_externo_facturacion`: 0 (por defecto, decisión final de Maxx 29/12/2026) = el canal mp_external_reference NO cuenta en facturación ni rentabilidad, nunca; 1 solo si algún día se revierte."""
     t = db.get(ParametroTasa, "canal_externo_facturacion")
-    return True if t is None else t.valor != 0
+    return False if t is None else t.valor != 0
 
 
 def _clasificar_fila_ecom(
@@ -552,8 +552,8 @@ def _clasificar_fila_ecom(
     # Costo/IVA del motor son mandatorios (§7): si no resuelven, se propaga
     # ConfiguracionFaltante y `persistir_ecom` salta la fila entera. Todo lo
     # demás de acá abajo es clasificación/informativo — degrada a `None`.
-    # Canal mp_external_reference (pago de MP sin venta de ML vinculada): NO se sabe si son ventas reales a costear (decisión pendiente, 29/12/2026). Se marca «Sin costo», sin Neto ni Rentabilidad (nada de 100 % falso)
-    # y no se borra; si su facturación cuenta o no lo define `canal_externo_facturacion` (1 = cuenta).
+    # Canal mp_external_reference: pagos de la cuenta nueva de globalelectronicsargentina para que Future Graphics (mayorista) facture en blanco. NO son ventas del ERP (decisión final de Maxx, 29/12/2026):
+    # no cuentan en facturación ni en rentabilidad, nunca. Se guardan EXCLUIDAS (motivo CANAL_EXTERNO, sin Neto: nada de 100 % falso) y no se borran; el export a n8n y «Agregar» solo toman las no excluidas.
     externo = es_canal_externo(fila.canal_de_venta)
     if externo:
         fila = replace(fila, observacion=(((fila.observacion or "") + " | ") if fila.observacion else "") + OBSERVACION_SIN_COSTO_EXTERNO)
