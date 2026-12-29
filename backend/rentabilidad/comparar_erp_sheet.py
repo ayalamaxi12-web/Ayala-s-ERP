@@ -64,6 +64,45 @@ def _si(f: dict) -> float:
     return f.get("precio_sin_iva") or 0.0
 
 
+ESTADOS_VALIDOS = ("Cobrado", "Cobro Parcial")
+
+
+def motivo_solo_erp(v, filas_sheet_de_la_orden: list[dict] | None) -> dict:
+    """Por qué una orden que el ERP cuenta en el período no aparece en el Sheet del período."""
+    if filas_sheet_de_la_orden:
+        f = filas_sheet_de_la_orden[0]
+        motivo, det = "en_el_sheet_con_otra_fecha", f"el Sheet la tiene con fecha {f['fecha'].isoformat() if f['fecha'] else 'sin fecha legible'} (fila {f['fila']}); el ERP con {v.fecha_creacion_venta.isoformat() if v.fecha_creacion_venta else 'sin fecha'}"
+    elif (v.estado_pago or "") in ESTADOS_VALIDOS:
+        motivo, det = "no_esta_en_el_sheet", "cobrada en el ERP y sin fila en el Sheet: falta agregarla (Rechequeo → Agregar)"
+    else:
+        motivo, det = "no_esta_en_el_sheet", f"sin fila en el Sheet (estado de pago en el ERP: {v.estado_pago or 'sin estado'})"
+    return {"orden": v.numero_orden, "fecha": v.fecha_creacion_venta.isoformat() if v.fecha_creacion_venta else "", "canal": v.canal_de_venta or "", "estado_pago": v.estado_pago or "", "periodo": v.periodo or "",
+            "precio_final": round(_f(v.precio_final), 2), "costo_cero": (v.costo_sin_iva or 0) == 0, "motivo": motivo, "detalle": det}
+
+
+def motivo_importe_distinto(d: dict) -> dict:
+    """Pista de por qué el importe del Sheet y el del ERP no coinciden (no es un diagnóstico cerrado: dice qué se observa)."""
+    a, b = d["precio_sheet"], d["precio_erp"]
+    if a and b and abs(b / a - 1.21) < 0.005:
+        m = "el ERP tiene el importe con IVA y el Sheet sin IVA (relación 1,21)"
+    elif a and b and abs(a / b - 1.21) < 0.005:
+        m = "el Sheet tiene el importe con IVA y el ERP sin IVA (relación 1,21)"
+    elif d["fecha_sheet"] != d["fecha_erp"]:
+        m = "la fecha también difiere: puede ser otra versión de la orden"
+    else:
+        m = "importe distinto en Ecom al guardar el ERP que al escribir el Sheet (precio, descuento o cuotas cambiados después)"
+    return {"motivo": m}
+
+
+def _contar(detalle: list[dict]) -> dict:
+    out: dict = {}
+    for d in detalle:
+        r = out.setdefault(d["motivo"], {"ordenes": 0, "importe": 0.0})
+        r["ordenes"] += 1
+        r["importe"] = round(r["importe"] + d["precio_final"], 2)
+    return out
+
+
 def comparar(filas_sheet: list[dict], ventas: list, desde: date, hasta: date, tolerancia: float = 1.0) -> dict:
     """Pura (sin red ni base): `filas_sheet` de `leer_sheet`, `ventas` = todas las `VentaEcom` (o cualquier objeto con los mismos campos)."""
     en_rango = lambda d: d is not None and desde <= d <= hasta  # noqa: E731
@@ -106,8 +145,9 @@ def comparar(filas_sheet: list[dict], ventas: list, desde: date, hasta: date, to
             motivo, det = "fecha_distinta", f"Sheet {f['fecha'].isoformat()} · ERP {e.fecha_creacion_venta.isoformat() if e.fecha_creacion_venta else 'sin fecha'}"
         elif excl:
             e = excl[0]
-            if e.motivo_exclusion is not None:
-                motivo, det = "excluida_regla", getattr(e.motivo_exclusion, "value", str(e.motivo_exclusion))
+            mv = getattr(e.motivo_exclusion, "value", str(e.motivo_exclusion)) if e.motivo_exclusion is not None else None
+            if mv is not None and mv != "ESTADO_PAGO":
+                motivo, det = "excluida_regla", mv
             else:
                 motivo, det = "excluida_estado_pago", e.estado_pago or "(sin estado)"
         else:
@@ -154,6 +194,12 @@ def comparar(filas_sheet: list[dict], ventas: list, desde: date, hasta: date, to
                 "diferencia_ordenes": v["sheet_ordenes"] - v["erp_ordenes"]} for k, v in sorted(canal_sheet.items(), key=lambda x: -(x[1]["sheet_importe"] - x[1]["erp_importe"]))]
     # solo en el ERP / repetidas en el ERP
     solo_erp = [v for o, vs in vistas.items() if o not in sheet for v in vs]
+    sheet_por_orden_todas: dict[str, list] = {}
+    for f in filas_sheet:
+        sheet_por_orden_todas.setdefault(f["orden"], []).append(f)
+    solo_erp_detalle = [motivo_solo_erp(v, sheet_por_orden_todas.get(norm_orden(v.numero_orden))) for v in solo_erp]
+    for d in dif_importes:
+        d.update(motivo_importe_distinto(d))
     rep_erp = [v for vs in vistas.values() for v in vs[1:] if norm_orden(v.numero_orden) in sheet]
     sheet_total = sum((f["precio"] for f in sheet.values()), 0.0)
     sheet_total_si = sum((_si(f) for f in sheet.values()), 0.0)
@@ -170,9 +216,9 @@ def comparar(filas_sheet: list[dict], ventas: list, desde: date, hasta: date, to
            "no_contadas": {"ordenes": len(detalle), "importe": round(falt_imp, 2), "importe_sin_iva": round(sum(d["precio_sin_iva"] for d in detalle), 2)},
            "resumen_por_motivo": sorted(resumen.values(), key=lambda r: -r["importe"]), "por_canal": dict(sorted(por_canal.items(), key=lambda x: -x[1]["importe"])),
            "por_canal_y_motivo": dict(sorted(por_motivo_canal.items(), key=lambda x: -x[1]["importe"])), "canales": canales,
-           "solo_en_erp": {"ordenes": len(solo_erp), "importe": round(solo_imp, 2), "importe_sin_iva": round(sum(_f(v.precio_sin_iva) for v in solo_erp), 2), "muestra": [{"orden": v.numero_orden, "fecha": v.fecha_creacion_venta.isoformat(), "canal": v.canal_de_venta or "", "precio_final": round(_f(v.precio_final), 2)} for v in solo_erp[:200]]},
+           "solo_en_erp": {"detalle": solo_erp_detalle, "por_motivo": _contar(solo_erp_detalle), "ordenes": len(solo_erp), "importe": round(solo_imp, 2), "importe_sin_iva": round(sum(_f(v.precio_sin_iva) for v in solo_erp), 2), "muestra": [{"orden": v.numero_orden, "fecha": v.fecha_creacion_venta.isoformat(), "canal": v.canal_de_venta or "", "precio_final": round(_f(v.precio_final), 2)} for v in solo_erp[:200]]},
            "repetidas_en_erp": {"ordenes": len(rep_erp), "importe": round(rep_imp, 2), "importe_sin_iva": round(sum(_f(v.precio_sin_iva) for v in rep_erp), 2)},
-           "importes_distintos": {"ordenes": len(dif_importes), "diferencia": round(dif_imp, 2), "muestra": dif_importes[:200]},
+           "importes_distintos": {"todas": dif_importes, "ordenes": len(dif_importes), "diferencia": round(dif_imp, 2), "muestra": dif_importes[:200]},
            "cierre": cierre, "detalle": sorted(detalle, key=lambda d: (d["motivo"], d["canal"], d["fecha_sheet"], d["orden"]))[:MAX_DETALLE], "detalle_total": len(detalle)}
     return res
 

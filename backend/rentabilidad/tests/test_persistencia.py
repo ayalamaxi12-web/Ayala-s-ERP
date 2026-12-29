@@ -185,7 +185,7 @@ def test_persistir_ecom_persiste_las_tres_categorias_del_adaptador(db_session):
     assert por_orden["1"].rentabilidad is not None
 
     assert por_orden["2"].excluido is True
-    assert por_orden["2"].motivo_exclusion == MotivoExclusion.MANUAL  # placeholder, ver GAP en persistencia.py
+    assert por_orden["2"].motivo_exclusion == MotivoExclusion.ESTADO_PAGO  # motivo dedicado (antes MANUAL como placeholder)
 
     assert por_orden["3"].excluido is False  # incidencia de costo != exclusión por regla
     assert por_orden["3"].rentabilidad is None  # el motor nunca corrió sobre esta fila
@@ -302,3 +302,18 @@ def test_ecom_guarda_categoria_y_subcategoria2_para_el_desglose(db_session):
     assert venta.categoria == "Insumo De Impresion"
     assert venta.subcategoria2 == "Toner"
     assert venta.pm == "Veronica" and venta.subcategoria == "Cartucho De Toner"
+
+
+def test_canal_externo_queda_sin_costo_sin_rentabilidad_y_su_facturacion_es_configurable(db_session):
+    from rentabilidad.models import ParametroTasa
+    r = ResultadoIngestaEcom(lineas=[_fila_ecom(numero_orden="X1", canal_de_venta="mp_external_reference")], excluidas_por_estado_pago=[], incidencias_costo=[])
+    guardar_cierre_ecom(db_session, "2026-07", r, IvaProvider(), **_sin_clasificar_ecom())
+    db_session.commit()
+    v = db_session.query(VentaEcom).filter_by(numero_orden="X1").one()
+    assert v.rentabilidad is None and v.neto is None and v.excluido is False and "Sin costo" in (v.observacion or "")     # no se borra y sin 100 % falso
+    db_session.get(ParametroTasa, "canal_externo_facturacion").valor = Decimal(0)
+    db_session.commit()
+    guardar_cierre_ecom(db_session, "2026-07", r, IvaProvider(), **_sin_clasificar_ecom())
+    db_session.commit()
+    v = db_session.query(VentaEcom).filter_by(numero_orden="X1").one()
+    assert v.excluido is True and v.motivo_exclusion == MotivoExclusion.CANAL_EXTERNO

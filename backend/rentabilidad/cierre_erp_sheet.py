@@ -1,0 +1,531 @@
+"""Cierre de la diferencia ERP vs Sheet: columna «Excluida en ERP» y estados de las filas que el ERP excluye.
+
+Qué hace: para cada fila del Sheet «Historial Automatizaciones» (por «Numero Orden») compara con lo que el ERP cuenta:
+- ERP la EXCLUYE (estado de pago Reembolsado / En Mediación / Sin Cobro, NOTA_DEBITO, SKU auxiliar, etc.): escribe el motivo REAL en «Excluida en ERP» (columna nueva al final) y actualiza «EstadoPago» y «EstadoVenta»
+  con los valores actuales del ERP (criterio de Maxx: una orden reembolsada o cancelada cambia de estado y deja de contar para facturación y rentabilidad).
+- La fila ESTABA excluida y el ERP ya la cuenta (p. ej. una mediación resuelta a favor): vuelve a contar: se limpia la columna y los estados toman el valor actual del ERP.
+- Canal mp_external_reference (no se sabe si son ventas reales a costear; Maxx lo decide): se marca «Sin costo (mp_external_reference)», se vacían Rentabilidad / Rentabilidad USD / % Rentabilidad (nada de 100 % falso)
+  y NO se borra la fila ni se toca la facturación (si cuenta o no lo define `canal_externo_facturacion`).
+No toca ningún otro valor ni renombra / mueve encabezados; el ÚNICO encabezado que escribe es «Excluida en ERP» (si falta, al final). No escribe en el ERP, Ecom, ML ni MP. No ordena el Sheet.
+
+Simular (no escribe nada) muestra cuántas filas cambian, por motivo, con la facturación y la rentabilidad que salen (o vuelven) del conteo, por cuenta y por mes; lista las órdenes del Sheet que no están en el ERP y, con
+`desde`/`hasta`, las que están solo en el ERP y las de importe distinto, cada una con su motivo y con CSV. Aplicar: solo después de simular, por tandas, con auditoría del valor anterior de cada celda (`cierre_erp_sheet`),
+reanudable, se puede frenar, exclusión mutua con acreditación, «Agregar», censo, costo 0, Flex y reexpresión. Se mantiene al día solo después de la corrida diaria con CIERRE_ERP_SHEET_AUTO=1.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import os
+import threading
+import time
+import uuid
+from datetime import date, datetime
+from decimal import Decimal
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import Response
+from sqlalchemy.orm import Session
+
+from . import correccion_costo_cero as CC
+from .comparar_erp_sheet import comparar, leer_sheet as _leer_sheet_base
+from .db import sesion
+from .models import CierreErpSheet, VentaEcom
+from .persistencia import es_canal_externo, facturacion_canal_externo_cuenta
+from .rechequeo_ecom import norm_orden
+
+COL_EXCLUIDA = "Excluida en ERP"
+COL_ESTADO_PAGO, COL_ESTADO_VENTA = "EstadoPago", "EstadoVenta"
+COLS_RENTABILIDAD = ("Rentabilidad", "Rentabilidad USD", "% Rentabilidad")
+SIN_COSTO_TEXTO = "Sin costo (mp_external_reference)"
+ESTADOS_VALIDOS = ("Cobrado", "Cobro Parcial")
+TEXTO_MOTIVO = {"NOTA_DEBITO": "Nota de débito", "FIXTURE": "SKU de uso interno (fixture)", "ENVIO": "SKU de envío", "SKU_AUXILIAR": "SKU auxiliar", "MANUAL": "Excluida manualmente",
+                "CANAL_EXTERNO": SIN_COSTO_TEXTO + ", no cuenta"}
+TANDA_DEFECTO, PAUSA_ENTRE_TANDAS_SEG = 100, 2.0
+VIGENCIA_SIMULACION_SEG = 3600
+MAX_FILAS_TABLA = 400
+ETIQUETA = "el cierre ERP vs Sheet"
+
+router = APIRouter(prefix="/cierre-erp-sheet", tags=["cierre-erp-sheet"])
+_lock = threading.Lock()
+_estado: dict = {"corriendo": False, "lote": None, "log": [], "error": None, "termino": None, "frenando": False}
+_parar = threading.Event()
+_simulaciones: dict[str, dict] = {}
+_simulando: dict = {"job": None}
+
+
+def _cuenta_de(usuario: str | None) -> str:
+    try:
+        import mp_acreditacion as MA
+        return MA.cuenta_de(usuario) or "otra"
+    except Exception:  # noqa: BLE001
+        return "otra"
+
+
+def _num(x) -> Decimal | None:
+    return None if x is None else Decimal(str(x))
+
+
+def _ahora() -> datetime:
+    return CC._ahora()
+
+
+def leer_sheet(hoja) -> list[dict]:
+    """Como `comparar_erp_sheet.leer_sheet` más lo que esta herramienta necesita: «Excluida en ERP» actual, y Rentabilidad / USD / % crudos. Solo lectura."""
+    import ml_costo_envio as MC
+    filas = _leer_sheet_base(hoja)
+    cab = hoja.encabezados
+    cols = {t: MC._col(hoja.ws, cab.index(t) + 1, crudo=t != COL_EXCLUIDA) for t in (COL_EXCLUIDA,) + COLS_RENTABILIDAD if t in cab}
+    for f in filas:
+        i = f["fila"] - 1
+        f["excluida_actual"] = str(cols[COL_EXCLUIDA][i]).strip() if COL_EXCLUIDA in cols and i < len(cols[COL_EXCLUIDA]) else ""
+        for t in COLS_RENTABILIDAD:
+            v = cols[t][i] if t in cols and i < len(cols[t]) else ""
+            f["rent:" + t] = v
+        r = f["rent:Rentabilidad"]
+        f["rentabilidad"] = float(r) if isinstance(r, (int, float)) and not isinstance(r, bool) else (MC.num_es(r) or 0.0)
+    return filas
+
+
+def motivo_erp(v: VentaEcom) -> str | None:
+    """Texto del motivo REAL por el que el ERP no cuenta la venta (None si la cuenta)."""
+    if not v.excluido:
+        return None
+    mv = getattr(v.motivo_exclusion, "value", v.motivo_exclusion)
+    if mv in (None, "ESTADO_PAGO") or (mv == "MANUAL" and (v.estado_pago or "") not in ESTADOS_VALIDOS):
+        return (v.estado_pago or "").strip() or "Sin estado de pago"
+    return TEXTO_MOTIVO.get(mv, str(mv))
+
+
+def _vigente(vs: list[VentaEcom]) -> VentaEcom:
+    return next((v for v in vs if not v.excluido), vs[0])
+
+
+def simular(db: Session, filas_sheet: list[dict], desde: date | None = None, hasta: date | None = None) -> dict:
+    """SOLO LECTURA (no escribe en el ERP ni en el Sheet): arma el plan fila por fila del Sheet."""
+    ventas = db.query(VentaEcom).all()
+    por_orden: dict[str, list[VentaEcom]] = {}
+    for v in ventas:
+        por_orden.setdefault(norm_orden(v.numero_orden), []).append(v)
+    plan, no_esta, ya_al_dia, ignoradas = [], [], 0, 0
+    for f in filas_sheet:
+        o = f["orden"]
+        vs = por_orden.get(o)
+        externo = es_canal_externo(f["canal"]) or (bool(vs) and es_canal_externo(_vigente(vs).canal_de_venta))
+        base = {"numero_orden": o, "fila_sheet": f["fila"], "fecha": f["fecha"].isoformat() if f["fecha"] else None, "cuenta": _cuenta_de(f["usuario"]), "canal": f["canal"], "facturacion": round(f["precio"], 2),
+                "estado_pago_sheet": f["estado_pago"], "estado_venta_sheet": f["estado_venta"], "excluida_actual": f["excluida_actual"]}
+        valores: dict[str, str] = {}
+        v = _vigente(vs) if vs else None
+        estado_erp = v.estado_pago if v is not None else None
+        if externo:
+            accion, motivo = "sin_costo", SIN_COSTO_TEXTO
+            if f["excluida_actual"] != motivo:
+                valores[COL_EXCLUIDA] = motivo
+            for t in COLS_RENTABILIDAD:
+                if str(f.get("rent:" + t, "")).strip() != "":
+                    valores[t] = ""
+            rent_sale = f["rentabilidad"]
+            if v is not None and v.excluido and (v.estado_pago or "") not in ESTADOS_VALIDOS:           # además está excluida por estado de pago: eso manda en los estados
+                for col, nuevo, actual in ((COL_ESTADO_PAGO, v.estado_pago, f["estado_pago"]), (COL_ESTADO_VENTA, v.estado_venta, f["estado_venta"])):
+                    if nuevo and nuevo != actual:
+                        valores[col] = nuevo
+        elif not vs:
+            no_esta.append({**base, "motivo": "la orden no existe en el ERP: no se toca (consultar en Ecom con /ecom-venta-ml)", "costo_cero": (f["costo"] or 0) == 0})
+            continue
+        else:
+            motivo = motivo_erp(v)
+            if motivo is not None:
+                accion = "excluir"
+                if f["excluida_actual"] != motivo:
+                    valores[COL_EXCLUIDA] = motivo
+                for col, nuevo, actual in ((COL_ESTADO_PAGO, v.estado_pago, f["estado_pago"]), (COL_ESTADO_VENTA, v.estado_venta, f["estado_venta"])):
+                    if nuevo and nuevo != actual:
+                        valores[col] = nuevo
+                rent_sale = float(v.rentabilidad or 0) if v.rentabilidad is not None else f["rentabilidad"]
+            elif f["excluida_actual"]:
+                accion, motivo = "volver_a_contar", f"vuelve a contar (antes: {f['excluida_actual']})"
+                valores[COL_EXCLUIDA] = ""
+                for col, nuevo, actual in ((COL_ESTADO_PAGO, v.estado_pago, f["estado_pago"]), (COL_ESTADO_VENTA, v.estado_venta, f["estado_venta"])):
+                    if nuevo and nuevo != actual:
+                        valores[col] = nuevo
+                rent_sale = float(v.rentabilidad or 0) if v.rentabilidad is not None else f["rentabilidad"]
+            else:
+                ignoradas += 1
+                continue
+        if not valores:
+            ya_al_dia += 1
+            continue
+        plan.append({**base, "accion": accion, "motivo": motivo, "valores": valores, "rentabilidad": round(rent_sale, 2), "cambia_estado": COL_ESTADO_PAGO in valores or COL_ESTADO_VENTA in valores,
+                     "estado_pago_erp": estado_erp, "excluida_nueva": valores.get(COL_EXCLUIDA, f["excluida_actual"])})
+    res = _armar(plan, no_esta, ya_al_dia, ignoradas, filas_sheet)
+    if desde and hasta:
+        c = comparar(filas_sheet, ventas, desde, hasta)
+        res["listas"] = {"desde": desde.isoformat(), "hasta": hasta.isoformat(), "solo_en_erp": c["solo_en_erp"]["detalle"], "solo_en_erp_por_motivo": c["solo_en_erp"]["por_motivo"],
+                         "importes_distintos": c["importes_distintos"]["todas"], "no_contadas_por_motivo": c["resumen_por_motivo"]}
+    res["informe"] = informe(res)
+    return res
+
+
+def _armar(plan: list[dict], no_esta: list[dict], ya_al_dia: int, ignoradas: int, filas_sheet: list[dict]) -> dict:
+    por_acc, por_mot, por_cuenta, por_mes, por_cm = {}, {}, {}, {}, {}
+
+    def sumar(dic, k, p):
+        d = dic.setdefault(k, {"filas": 0, "facturacion": 0.0, "rentabilidad": 0.0})
+        d["filas"] += 1
+        sig = 1 if p["accion"] == "volver_a_contar" else -1
+        if p["accion"] == "sin_costo":          # la facturación sigue (según el parámetro); solo sale la rentabilidad
+            d["rentabilidad"] = round(d["rentabilidad"] - p["rentabilidad"], 2)
+        else:
+            d["facturacion"] = round(d["facturacion"] + sig * p["facturacion"], 2)
+            d["rentabilidad"] = round(d["rentabilidad"] + sig * p["rentabilidad"], 2)
+    for p in plan:
+        mes = (p["fecha"] or "sin fecha")[:7]
+        sumar(por_acc, p["accion"], p)
+        sumar(por_mot, p["motivo"].split(" (antes")[0], p)
+        sumar(por_cuenta, p["cuenta"], p)
+        sumar(por_mes, mes, p)
+        sumar(por_cm, f"{p['cuenta']} · {mes}", p)
+    return {"corte": None, "sheet_filas": len(filas_sheet), "plan": plan, "no_esta_en_erp": no_esta,
+            "resumen": {"filas_que_cambian": len(plan), "ya_al_dia": ya_al_dia, "sin_cambio_ni_marca": ignoradas, "no_estan_en_el_erp": len(no_esta),
+                        "facturacion_neta_que_sale_del_conteo": round(sum(v["facturacion"] for v in por_acc.values()), 2), "rentabilidad_neta_que_sale_del_conteo": round(sum(v["rentabilidad"] for v in por_acc.values()), 2),
+                        "por_accion": dict(sorted(por_acc.items())), "por_motivo": dict(sorted(por_mot.items(), key=lambda x: -abs(x[1]["facturacion"]))), "por_cuenta": dict(sorted(por_cuenta.items())),
+                        "por_mes": dict(sorted(por_mes.items())), "por_cuenta_y_mes": dict(sorted(por_cm.items()))}}
+
+
+def _p(x: float) -> str:
+    return f"{x:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def informe(res: dict) -> str:
+    r = res["resumen"]
+    L = ["CIERRE ERP vs SHEET — SIMULACIÓN, no se escribió nada",
+         f"Filas del Sheet que cambian: {r['filas_que_cambian']} · ya al día: {r['ya_al_dia']} · órdenes del Sheet que no están en el ERP (no se tocan): {r['no_estan_en_el_erp']}",
+         f"Facturación (con IVA) que sale del conteo: $ {_p(-r['facturacion_neta_que_sale_del_conteo'])} · rentabilidad que sale: $ {_p(-r['rentabilidad_neta_que_sale_del_conteo'])} (los montos de la fila no se borran: dejan de contar por el estado y por la columna «{COL_EXCLUIDA}»)", "", "Por motivo:"]
+    L += [f"  {k}: {v['filas']} filas · facturación {_p(v['facturacion'])} · rentabilidad {_p(v['rentabilidad'])}" for k, v in r["por_motivo"].items()]
+    L += ["", "Por cuenta:"] + [f"  {k}: {v['filas']} filas · facturación {_p(v['facturacion'])} · rentabilidad {_p(v['rentabilidad'])}" for k, v in r["por_cuenta"].items()]
+    L += ["", "Por mes:"] + [f"  {k}: {v['filas']} filas · facturación {_p(v['facturacion'])} · rentabilidad {_p(v['rentabilidad'])}" for k, v in r["por_mes"].items()]
+    L += ["", "Por cuenta y mes:"] + [f"  {k}: {v['filas']} · {_p(v['facturacion'])}" for k, v in r["por_cuenta_y_mes"].items()]
+    ls = res.get("listas")
+    if ls:
+        L += ["", f"SOLO EN EL ERP ({len(ls['solo_en_erp'])}) del {ls['desde']} al {ls['hasta']} — orden · fecha · motivo:"] + [f"  {d['orden']} · {d['fecha']} · {d['detalle']}" for d in ls["solo_en_erp"][:MAX_FILAS_TABLA]]
+        L += ["", f"IMPORTE DISTINTO ({len(ls['importes_distintos'])}) — orden · Sheet → ERP · motivo:"] + [f"  {d['orden']} · {d['precio_sheet']} → {d['precio_erp']} · {d['motivo']}" for d in ls["importes_distintos"][:MAX_FILAS_TABLA]]
+    L += ["", f"NO ESTÁN EN EL ERP ({len(res['no_esta_en_erp'])}) — no se tocan:"] + [f"  {d['numero_orden']} · {d['fecha']} · {d['canal']} · {_p(d['facturacion'])}" for d in res["no_esta_en_erp"][:MAX_FILAS_TABLA]]
+    return "\n".join(L)
+
+
+# ───────────────────────── exclusión mutua ─────────────────────────
+def corriendo() -> bool:
+    return bool(_estado["corriendo"])
+
+
+def bloqueos(agregar_corriendo=lambda: False) -> list[str]:
+    out = [b for b in CC.bloqueos(agregar_corriendo) if ETIQUETA not in b]
+    if CC._estado["corriendo"]:
+        out.append("está corriendo la corrección de órdenes con costo 0")
+    return out
+
+
+def preparar_lote(db: Session, plan: list[dict]) -> str:
+    """Guarda el plan como filas `pendiente`. Si ya hay una fila pendiente igual (misma orden y fila) no se duplica."""
+    lote = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
+    pend = {(r.numero_orden, r.fila_sheet) for r in db.query(CierreErpSheet).filter(CierreErpSheet.estado == "pendiente").all()}
+    for p in plan:
+        if (p["numero_orden"], p["fila_sheet"]) in pend:
+            continue
+        db.add(CierreErpSheet(lote=lote, numero_orden=p["numero_orden"], fila_sheet=p["fila_sheet"], accion=p["accion"], motivo=p["motivo"][:120], estado="pendiente", valores_nuevos=p["valores"],
+                              facturacion=_num(p["facturacion"]), rentabilidad=_num(p["rentabilidad"]), creado=_ahora(), actualizado=_ahora()))
+    db.flush()
+    return lote
+
+
+def conteo_lote(db: Session, lote: str) -> dict:
+    out: dict = {}
+    for r in db.query(CierreErpSheet).filter(CierreErpSheet.lote == lote).all():
+        out[r.estado] = out.get(r.estado, 0) + 1
+    out["total"] = sum(out.values())
+    return out
+
+
+def lote_pendiente(db: Session) -> str | None:
+    r = db.query(CierreErpSheet).filter(CierreErpSheet.estado.in_(("pendiente",))).order_by(CierreErpSheet.creado.desc()).first()
+    return r.lote if r else None
+
+
+def asegurar_columna(hoja) -> bool:
+    """Agrega «Excluida en ERP» al FINAL de los encabezados si no está (el único encabezado que esta herramienta escribe). Devuelve True si la creó."""
+    if COL_EXCLUIDA in hoja.encabezados:
+        return False
+    n = len(hoja.encabezados) + 1
+    ws = hoja.ws
+    if getattr(ws, "col_count", n) < n:
+        ws.add_cols(n - ws.col_count)
+    from gspread.utils import rowcol_to_a1
+    ws.update(values=[[COL_EXCLUIDA]], range_name=rowcol_to_a1(1, n))
+    hoja.encabezados.append(COL_EXCLUIDA)
+    return True
+
+
+def aplicar_tanda(db_factory, hoja, lote: str, n: int, parar=lambda: False) -> dict:
+    """Hasta `n` filas pendientes: escribe en el Sheet SOLO las celdas planeadas (columna nueva, EstadoPago, EstadoVenta y, en «sin costo», la rentabilidad), guardando el valor anterior de cada una. El ERP no se toca.
+    Reanudable; lo `completa` no se vuelve a tocar. La fila se vuelve a ubicar por «Numero Orden» (si el Sheet se movió) y se verifica antes de escribir."""
+    hechas = 0
+    with db_factory() as db:
+        filas = db.query(CierreErpSheet).filter(CierreErpSheet.lote == lote, CierreErpSheet.estado == "pendiente").order_by(CierreErpSheet.numero_orden, CierreErpSheet.fila_sheet).limit(n).all()
+        if not filas:
+            return {"procesadas": 0}
+        asegurar_columna(hoja)
+        items, por_item = [], []
+        for c in filas:
+            if parar():
+                break
+            donde = hoja.filas_por_numero.get(norm_orden(c.numero_orden), [])
+            fila = c.fila_sheet if c.fila_sheet in donde else (donde[0] if len(donde) == 1 else None)
+            if fila is None:
+                c.estado, c.error = "omitida", "la fila ya no está en el Sheet (o hay varias y ninguna es la planeada)"
+                continue
+            items.append((fila, c.numero_orden, dict(c.valores_nuevos or {})))
+            por_item.append(c)
+        db.commit()
+        if items:
+            try:
+                res = CC._escribir_sheet(hoja, items)
+            except Exception as e:  # noqa: BLE001 -- no se escribió o quedó a medias: se reintenta al reanudar
+                for c in por_item:
+                    c.error = f"Sheet: {type(e).__name__}: {str(e)[:150]}"
+                db.commit()
+                return {"procesadas": 0}
+            for c, (fila, o, _) in zip(por_item, items):
+                r = res.get(o)
+                if r is None:
+                    continue
+                c.sheet_estado = r["estado"]
+                c.valores_sheet_viejos = (r.get("viejos") or {}).get(str(fila))
+                if r["estado"] == "escrita":
+                    c.estado, c.error = "completa", None
+                else:
+                    c.estado, c.error = "error", "la fila ya no es esa orden: no se escribió"
+                c.actualizado = _ahora()
+                hechas += 1
+            db.commit()
+    return {"procesadas": hechas}
+
+
+def correr_lote(lote: str, hoja_fn, db_factory=sesion, n: int = TANDA_DEFECTO, pausa: float = PAUSA_ENTRE_TANDAS_SEG, sincrono: bool = False,
+                agregar_corriendo=lambda: False) -> dict:
+    with _lock:
+        if _estado["corriendo"]:
+            return {"status": "ya_corriendo", **estado()}
+        b = bloqueos(agregar_corriendo)
+        if b:
+            return {"status": "bloqueada", "motivo": "No se puede aplicar ahora: " + "; ".join(b) + ". Comparten cuota y escrituras al Sheet: esperá a que terminen.", **estado()}
+        _parar.clear()
+        _estado.update(corriendo=True, lote=lote, log=["Inicio de la aplicación."], error=None, termino=None, frenando=False)
+
+    def hilo():
+        try:
+            hoja = hoja_fn()
+            k = 0
+            while True:
+                k += 1
+                r = aplicar_tanda(db_factory, hoja, lote, n, _parar.is_set)
+                with db_factory() as db:
+                    cnt = conteo_lote(db, lote)
+                _estado["log"].append(f"Tanda {k}: {r['procesadas']} órdenes · {cnt}")
+                if not cnt.get("pendiente"):
+                    _estado["termino"] = "completo"
+                    break
+                if _parar.is_set():
+                    _estado["termino"] = "frenado"
+                    break
+                if r["procesadas"] == 0:
+                    _estado["termino"], _estado["error"] = "cortado", "Una tanda sin avanzar: se frenó (ver las filas con error). Lo hecho quedó guardado; «Reanudar» reintenta."
+                    break
+                _parar.wait(pausa)
+                if _parar.is_set():
+                    _estado["termino"] = "frenado"
+                    break
+                if bloqueos(agregar_corriendo):
+                    _estado["termino"] = "cedido"
+                    _estado["log"].append("Arrancó otra tarea pesada: se detiene; «Reanudar» sigue desde acá.")
+                    break
+                hoja = hoja_fn()
+        except Exception as e:  # noqa: BLE001
+            _estado["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+            _estado["log"].append("Error: " + _estado["error"])
+        finally:
+            _estado["corriendo"], _estado["frenando"] = False, False
+    if sincrono:
+        hilo()
+    else:
+        threading.Thread(target=hilo, name="cierre-erp-sheet", daemon=True).start()
+    return {"status": "started", **estado()}
+
+
+def frenar() -> dict:
+    if not _estado["corriendo"]:
+        return {"status": "no_corre", **estado()}
+    _parar.set()
+    _estado["frenando"] = True
+    return {"status": "frenando", **estado()}
+
+
+def estado(db_factory=sesion) -> dict:
+    out = {"corriendo": _estado["corriendo"], "frenando": _estado["frenando"], "lote": _estado["lote"], "termino": _estado["termino"], "error": _estado["error"], "log": _estado["log"][-15:],
+           "conteo": None, "reanudable": None}
+    try:
+        with db_factory() as db:
+            lote = _estado["lote"] or lote_pendiente(db)
+            if lote:
+                out["conteo"], out["lote"], out["reanudable"] = conteo_lote(db, lote), lote, lote_pendiente(db)
+    except Exception as e:  # noqa: BLE001
+        out["error"] = out["error"] or f"{type(e).__name__}: no se pudo leer el estado"
+    return out
+
+
+# ───────────────────────── endpoints ─────────────────────────
+def _job_simular(job_id: str, desde: date | None, hasta: date | None) -> None:
+    j = _simulaciones[job_id]
+    try:
+        j["log"].append("Leyendo el Sheet (solo lectura)...")
+        hoja = CC._hoja()
+        filas = leer_sheet(hoja)
+        j["log"].append(f"Sheet: {len(filas)} filas con orden. Leyendo el ERP...")
+        with sesion() as db:
+            res = simular(db, filas, desde, hasta)
+            db.rollback()
+        j.update(status="done", result=res, en=time.time())
+        j["log"].append(f"Listo: {res['resumen']['filas_que_cambian']} filas del Sheet cambian.")
+    except Exception as e:  # noqa: BLE001
+        j["status"] = "error"
+        j["log"].append(f"Error: {type(e).__name__}: {str(e)[:200]}")
+    finally:
+        _simulando["job"] = None
+
+
+@router.post("/simular")
+def ep_simular(payload: dict | None = None) -> dict:
+    """Simulación: no escribe nada. `desde`/`hasta` (opcionales) agregan las listas «solo en el ERP» e «importe distinto» de ese período."""
+    payload = payload or {}
+    try:
+        desde = date.fromisoformat(payload["desde"]) if payload.get("desde") else None
+        hasta = date.fromisoformat(payload["hasta"]) if payload.get("hasta") else None
+    except ValueError:
+        raise HTTPException(422, "desde y hasta: AAAA-MM-DD.")
+    if _simulando["job"]:
+        return {"job_id": _simulando["job"]}
+    job_id = f"ccie_{int(time.time() * 1000)}"
+    _simulaciones[job_id] = {"status": "running", "log": [], "result": None, "en": time.time()}
+    _simulando["job"] = job_id
+    threading.Thread(target=_job_simular, args=(job_id, desde, hasta), daemon=True).start()
+    return {"job_id": job_id}
+
+
+@router.get("/simular/{job_id}")
+def ep_simular_estado(job_id: str) -> dict:
+    return _simulaciones.get(job_id) or {"status": "not_found"}
+
+
+@router.post("/aplicar")
+def ep_aplicar(payload: dict) -> dict:
+    j = _simulaciones.get(str(payload.get("revision_id") or ""))
+    if j is None or j.get("status") != "done" or time.time() - j.get("en", 0) > VIGENCIA_SIMULACION_SEG:
+        raise HTTPException(409, "Primero hay que simular (esa simulación no existe, ya se usó o pasó más de una hora): apretá «Simular».")
+    b = bloqueos(CC._agregar_corriendo)
+    if b or _estado["corriendo"]:
+        raise HTTPException(409, "No se puede aplicar ahora: " + ("; ".join(b) if b else "ya hay una aplicación corriendo") + ".")
+    with sesion() as db:
+        lote = preparar_lote(db, j["result"]["plan"])
+        total = conteo_lote(db, lote)["total"]
+    _simulaciones.pop(str(payload["revision_id"]), None)
+    if not total:
+        raise HTTPException(409, "No hay nada para actualizar (el Sheet ya está al día).")
+    r = correr_lote(lote, CC._hoja, agregar_corriendo=CC._agregar_corriendo)
+    if r.get("status") == "bloqueada":
+        raise HTTPException(409, r["motivo"])
+    return r
+
+
+@router.post("/reanudar")
+def ep_reanudar() -> dict:
+    with sesion() as db:
+        lote = lote_pendiente(db)
+    if not lote:
+        raise HTTPException(409, "No hay una aplicación a medias para reanudar.")
+    r = correr_lote(lote, CC._hoja, agregar_corriendo=CC._agregar_corriendo)
+    if r.get("status") == "bloqueada":
+        raise HTTPException(409, r["motivo"])
+    return r
+
+
+@router.post("/frenar")
+def ep_frenar() -> dict:
+    return frenar()
+
+
+@router.get("/progreso")
+def ep_progreso() -> dict:
+    return estado()
+
+
+@router.get("/csv/{job_id}/{lista}")
+def ep_csv(job_id: str, lista: str) -> Response:
+    """CSV de una lista de la simulación: `plan` (filas que cambian), `solo_en_erp`, `importes_distintos`, `no_esta_en_erp`."""
+    j = _simulaciones.get(job_id)
+    if not j or j.get("status") != "done":
+        raise HTTPException(404, "No hay una simulación terminada con ese id: simulá de nuevo.")
+    r = j["result"]
+    fuentes = {"plan": r["plan"], "solo_en_erp": (r.get("listas") or {}).get("solo_en_erp") or [], "importes_distintos": (r.get("listas") or {}).get("importes_distintos") or [], "no_esta_en_erp": r["no_esta_en_erp"]}
+    if lista not in fuentes:
+        raise HTTPException(404, "Lista inexistente.")
+    filas = fuentes[lista]
+    cols = list(dict.fromkeys(k for f in filas for k, v in f.items() if not isinstance(v, (dict, list))))
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=";")
+    w.writerow(cols)
+    for f in filas:
+        w.writerow(["" if f.get(c) is None else (str(f[c]).replace(".", ",") if isinstance(f[c], float) else f[c]) for c in cols])
+    return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="cierre_erp_sheet_{lista}.csv"'})
+
+
+# ───────────────────────── que se mantenga al día solo ─────────────────────────
+def auto_activo() -> bool:
+    return os.getenv("CIERRE_ERP_SHEET_AUTO", "0") == "1"
+
+
+def mantener_al_dia(hoja_fn=None, db_factory=sesion, sincrono: bool = False, agregar_corriendo=None) -> dict:
+    """Después de la corrida diaria: simula y aplica solo lo que cambió (sin pedir confirmación), con las mismas garantías (tandas, auditoría, exclusión mutua). Solo con CIERRE_ERP_SHEET_AUTO=1.
+    No hace nada si hay otra herramienta pesada corriendo (lo anota y sale: la próxima corrida diaria lo retoma)."""
+    if not auto_activo():
+        return {"status": "apagada", "motivo": "CIERRE_ERP_SHEET_AUTO no está en 1"}
+    agregar_corriendo = agregar_corriendo or CC._agregar_corriendo
+    hoja_fn = hoja_fn or CC._hoja
+    b = bloqueos(agregar_corriendo)
+    if b or _estado["corriendo"]:
+        return {"status": "bloqueada", "motivo": "; ".join(b) or "ya hay una aplicación corriendo"}
+    with db_factory() as db:
+        pendiente = lote_pendiente(db)
+    if pendiente:
+        return correr_lote(pendiente, hoja_fn, db_factory, sincrono=sincrono, agregar_corriendo=agregar_corriendo)
+    hoja = hoja_fn()
+    filas = leer_sheet(hoja)
+    with db_factory() as db:
+        res = simular(db, filas)
+        lote = preparar_lote(db, res["plan"])
+        total = conteo_lote(db, lote)["total"]
+        db.commit()
+    if not total:
+        return {"status": "al_dia", "filas": 0}
+    return correr_lote(lote, hoja_fn, db_factory, sincrono=sincrono, agregar_corriendo=agregar_corriendo)
+
+
+def mantener_al_dia_en_segundo_plano() -> None:
+    """Para enganchar al final de la corrida diaria (`POST /cierres/ecom`): nunca rompe ni demora esa respuesta."""
+    if not auto_activo():
+        return
+
+    def hilo():
+        try:
+            mantener_al_dia(sincrono=True)
+        except Exception as e:  # noqa: BLE001
+            _estado["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    threading.Thread(target=hilo, name="cierre-erp-sheet-auto", daemon=True).start()
