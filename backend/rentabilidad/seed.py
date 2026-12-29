@@ -42,6 +42,7 @@ TASAS = [
     dict(nombre="oncity_comision_estimada", valor="0.15", motor="ECOM", descripcion="Comisión estimada OnCity — 15% sobre Precio Final (canal manual en Ecom, sin dato real de comisión; 2026-09-29)"),
     dict(nombre="fravega_comision_base", valor="0.15", motor="ECOM", descripcion="Comisión base Frávega — 15% sobre Precio Final, estimado hasta cargar la liquidación quincenal (2026-09-27)"),
     dict(nombre="fravega_plan_default", valor="0.106", motor="ECOM", descripcion="Costo del plan de cuotas que se estima para un SKU de Frávega sin historia ni liquidaciones: 6 cuotas (10,6 %), el más usado (Maxx, 2026-10-30)"),
+    dict(nombre="fravega_comision_promedio", valor="0.287", motor="ECOM", descripcion="Comisión promedio ponderada real de Frávega (base + financiera) para estimar una orden sin liquidación ni historia: 28,7 % (quincena 1-15/12: 122 ventas al 25,6 %, 30 al 31,6 %, 30 al 15 %; Maxx, 2026-12-29)"),
     dict(nombre="oncity_iva_cargos", valor="0.21", motor="ECOM", descripcion="IVA sobre la comisión estimada de OnCity — se suma al costo, mismo criterio que Frávega (Maxx, 2026-09-29)"),
     dict(nombre="fravega_iva_cargos", valor="0", motor="ECOM", descripcion="IVA que se suma a la comisión y al fee logístico de Frávega. 0: los montos del Seller Center ya incluyen el IVA, se toman tal cual se ven en la plataforma, igual que ML (Maxx, 2026-10-27; antes 21 %)"),
     dict(nombre="cf1", valor="0.03", motor="TACTICA", descripcion="Costo financiero 1 — 3%, base bruta"),
