@@ -234,3 +234,32 @@ def test_solo_lectura_en_la_simulacion():
     src = open(F.__file__, encoding="utf-8").read()
     sim = src[src.index("def simular("):src.index("def _p(")]
     assert not re.search(r"\.(add|delete|commit|flush)\(", sim) and "requests" not in src
+
+
+def test_erp_en_0_y_sheet_pendiente_se_separa_se_aplica_solo_al_sheet_y_lista_candidatas(datos):
+    """«ya_en_0» miraba solo el ERP: si el Sheet todavía trae el envío, la fila cuenta como a corregir EN EL SHEET (sin tocar el ERP), con el valor anterior en la auditoría."""
+    datos.add_all([_v("8", 0, usuario="MERCADOECOMSA"), _v("9", 0), _v("10", 8091, usuario="MERCADOECOMSA")])           # 8: ERP 0 fuera del censo, Sheet 8091 · 9: ERP 0 y Sheet 0 · 10: ERP aún con envío exacto, fuera del censo
+    datos.commit()
+    for v in datos.query(VentaEcom).filter(VentaEcom.numero_orden.in_(["8", "9", "10"])).all():
+        recalcular_venta_ecom(datos, v)
+    datos.commit()
+    hoja, i = _hoja(["5", "8", "9"])
+    hoja.ws.filas[1][i["Costo Envio"]] = 8091
+    hoja.ws.filas[2][i["Costo Envio"]] = 0
+    ws_antes = [list(f) for f in hoja.ws.filas]
+    r = F.simular(datos, CENSO, set(hoja.numeros), None, F.leer_celdas(hoja))
+    assert {p["numero_orden"] for p in r["sheet_pendiente"]} == {"5", "8"} and hoja.ws.filas == ws_antes
+    assert r["resumen"]["ya_en_0_en_erp_pendiente_en_el_sheet"] == 2 and r["resumen"]["sheet_pendiente_fuera_del_censo"] == 1 and "9" not in {p["numero_orden"] for p in r["sheet_pendiente"]}
+    assert {p["numero_orden"] for p in r["candidatas_por_monto_fuera_del_censo"]} == {"6", "10"} and "10" not in {p["numero_orden"] for p in r["corregir"]}
+    lote = F.preparar_lote(datos, r["corregir"] + r["sheet_pendiente"])
+    erp_antes = {v.numero_orden: (v.costo_envio, v.neto, v.rentabilidad) for v in datos.query(VentaEcom).all()}
+    F.aplicar_tanda(_factory(datos), hoja, lote, 100, lambda db: D(0))
+    assert {v.numero_orden: (v.costo_envio, v.neto, v.rentabilidad) for v in datos.query(VentaEcom).all() if v.numero_orden in ("5", "8")} == {k: erp_antes[k] for k in ("5", "8")}     # el ERP no cambia
+    assert float(hoja.ws.filas[0][i["Costo Envio"]] or 0) == 0 and float(hoja.ws.filas[1][i["Costo Envio"]] or 0) == 0
+    a = {x.numero_orden: x for x in datos.query(CorreccionCostoEnvio).filter_by(lote=lote)}
+    assert a["8"].estado == "completa" and a["8"].valores_sheet_viejos["3"]["Costo Envio"] == 8091 and a["8"].detalle == {"tipo": "sheet_pendiente"}
+
+
+def test_incluir_suma_las_recalcular_confirmadas(datos):
+    r = F.simular(datos, CENSO, None, None, None, frozenset({"1460157"}))
+    assert "1460157" in {p["numero_orden"] for p in r["corregir"]} and not r["recalcular_desde_ecom"]
