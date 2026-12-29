@@ -19,12 +19,13 @@ ANTES, DESDE = date(2026, 11, 10), date(2026, 12, 19)
 IT, MT = "GLOBALELECTRONICSGROUP", "GLOBALELECTRONICSARG"
 
 
-def test_solo_ml_it_mt_divide():
+def test_divide_ml_it_mt_web_y_mercadoecomsa_pero_no_fravega():
     assert canal_divide_cargos("Mercadolibre Carrito", IT) and canal_divide_cargos("Mercadolibre", MT)
     assert canal_divide_cargos("Mercadolibre", "") and canal_divide_cargos(None, None)          # ML sin usuario = ML; sin datos = regla por fecha de siempre
     assert not canal_divide_cargos("Fravega", "FRAVEGA") and not canal_divide_cargos("Frávega", None)
-    assert not canal_divide_cargos("Mercadolibre", "MERCADOECOMSA")                             # ML no vinculada: sin tocar hasta verificar
-    assert not any(canal_divide_cargos(c, None) for c in ("Web", "Megatone", "OnCity", "mp_external_reference"))
+    assert canal_divide_cargos("Mercadolibre", "MERCADOECOMSA") and canal_divide_cargos("Woocommerce", None) and canal_divide_cargos("Web", None)   # cargos de MP con IVA (Maxx, 29/12)
+    assert canal_divide_cargos("Woocommerce", "Global WEB") and not canal_divide_cargos("Fravega", "Global WEB")
+    assert not any(canal_divide_cargos(c, None) for c in ("Megatone", "OnCity", "mp_external_reference"))
     assert criterio_sin_iva(DESDE, None, "Fravega", None) is False and criterio_sin_iva(DESDE, None, "Mercadolibre", IT) is True
     assert criterio_sin_iva(ANTES, None, "Mercadolibre", IT) is False and criterio_sin_iva(ANTES, True, "Fravega", None) is True     # la marca manda
 
@@ -81,7 +82,7 @@ def test_simular_abre_por_canal_y_cuenta_y_no_escribe(datos):
     assert m["a_corregir_importes"] == 3 and m["solo_marca"] == 1 and m["excluidas_no_cuentan"] == 1                    # F1, F2, F3 con importes; F3 excluida: se lista pero no suma
     assert abs(m["rentabilidad_que_sobraba"] - 2 * round(esperado, 2)) < 0.05 and "Fravega · otra" in m["por_canal_y_cuenta"]
     assert m["cuenta_otra"]["de_ellas_fravega"] == 6 and m["cuenta_otra"]["filas"] == 8          # F0..F5 + Web + MERCADOECOMSA (todo menos ML IT)
-    assert set(m["canales_por_verificar"]) == {"Web · otra", "Mercadolibre · otra"}                                         # Web y MERCADOECOMSA: informados, sin tocar
+    assert m["canales_por_verificar"] == {}                                                                                 # Web y MERCADOECOMSA ya dividen (cargos de MP con IVA)
     assert "ML1" not in c and antes == {v.numero_orden: (v.neto, v.cargos_sin_iva) for v in datos.query(VentaEcom).all()}
 
 
@@ -152,9 +153,9 @@ def test_el_sheet_recibe_solo_columnas_de_cargos_y_el_criterio_dice_sin_dividir(
     assert abs(float(f[i["Comision Venta SIN IVA"]]) - 202239.74) < 0.01                                                  # 202.239,74 (no 167.140,28)
 
 
-def test_la_reexpresion_de_iva_no_toca_los_que_no_son_ml(datos):
+def test_la_reexpresion_de_iva_no_toca_frabega(datos):
     r = V.simular(datos)
-    assert {p["numero_orden"] for p in r["corregir"]} <= {"ML1"} and r["resumen"]["no_es_ml_it_mt_no_se_toca"] >= 8
+    assert not {p["numero_orden"] for p in r["corregir"]} & {"F0", "F1", "F2", "F3", "F4", "F5"} and r["resumen"]["no_es_ml_it_mt_no_se_toca"] >= 6       # Frávega no se reexpresa
 
 
 def test_exclusion_mutua(monkeypatch):

@@ -1352,6 +1352,7 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
     <button type="button" class="btn" id="cie-fre" onclick="cieFrenar()" style="display:none">Frenar</button></div>
   <div id="cie-estado" role="status" aria-live="polite" class="ofx-nota"></div>
   <div id="cie-res"></div>
+</div></details>
 <details class="ofm-sec" id="cfv-sec" style="margin:0 0 12px" ontoggle="if(this.open&&!CFV.res)cfvProgreso()"><summary>🧾 Corregir comisión y fee logístico de Frávega (sin ÷ 1,21)</summary><div class="ofm-sec-c">
   <p class="ofx-nota">La liquidación de Frávega trae comisión y fee logístico netos (el IVA va contra factura); desde el 18/11 el motor los dividía por 1,21 y el costo quedaba 17,4 % bajo. Ahora el ÷ 1,21 es solo de Mercado Libre IT y MT. <b>Simular</b> no escribe nada: muestra cuántas ventas de Frávega cambian, la rentabilidad que sobraba por canal, cuenta y mes, cuánto de la cuenta «otra» es Frávega y los canales que quedan por verificar (sin tocar). <b>Aplicar</b> baja Neto y Rentabilidad solo en lo que la división había sacado (comisión y envío), marca la venta «no dividir» y actualiza en el Sheet solo las columnas de cargos, por «Numero Orden»; guarda el valor anterior. No toca cheque, IIBB, costo ni costo por operación.</p>
   <div class="ofx-fila"><button type="button" class="btn primary" onclick="cfvSimular()">Simular (no escribe nada)</button>

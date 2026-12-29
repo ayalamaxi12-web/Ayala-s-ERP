@@ -70,10 +70,10 @@ LEYENDA: dict[str, tuple[str, str, str, str]] = {
     "Precio De Venta": ("—", "Columna rota de la planilla", "No", "Siempre 0 (O-04)."),
     "Rentabilidad Real": ("—", "Lookup del margen objetivo", "No", "Informativa."),
     "% Rentabilidad": ("Sobre precio SIN IVA", "ERP: Rentabilidad / Precio SIN IVA", "No (derivada)", "Margen sobre el precio sin IVA."),
-    "Comision Venta SIN IVA": ("SIN IVA", "ERP: Comision Venta ÷ 1,21 solo en Mercado Libre IT / MT (desde el corte o si se reexpresó); en los demás canales y antes del corte, igual a Comision Venta", "Sí", "Es lo que realmente entra en el Neto. Mirá «Criterio de cargos» para saber si ya está sin IVA."),
-    "Costo Envio SIN IVA": ("SIN IVA", "ERP: Costo Envio ÷ 1,21 solo en Mercado Libre IT / MT (desde el corte o si se reexpresó); en los demás canales y antes del corte, igual a Costo Envio", "Sí", "Es lo que realmente entra en el Neto."),
+    "Comision Venta SIN IVA": ("SIN IVA", "ERP: Comision Venta ÷ 1,21 en Mercado Libre IT / MT, Web (Woocommerce) y MERCADOECOMSA (desde el corte o si se reexpresó); en los demás canales y antes del corte, igual a Comision Venta", "Sí", "Es lo que realmente entra en el Neto. Mirá «Criterio de cargos» para saber si ya está sin IVA."),
+    "Costo Envio SIN IVA": ("SIN IVA", "ERP: Costo Envio ÷ 1,21 en Mercado Libre IT / MT, Web (Woocommerce) y MERCADOECOMSA (desde el corte o si se reexpresó); en los demás canales y antes del corte, igual a Costo Envio", "Sí", "Es lo que realmente entra en el Neto."),
     "IVA de cargos recuperable": ("IVA", "ERP: (comisión + envío) − (comisión + envío) ÷ 1,21", "No", "IVA de los cargos de la plataforma (crédito fiscal). 0 si la fila tiene el criterio viejo."),
-    "Criterio de cargos": ("—", "ERP", "No", "«sin IVA (÷ 1,21)», «como trae Ecom (anterior al 18/11/2026)» o «como trae Ecom (sin dividir: ÷ 1,21 solo en Mercado Libre IT y MT)»: dice con qué criterio se calculó esa fila."),
+    "Criterio de cargos": ("—", "ERP", "No", "«sin IVA (÷ 1,21)», «como trae Ecom (anterior al 18/11/2026)» o «como trae Ecom (sin dividir: ÷ 1,21 en Mercado Libre IT y MT, Web y MERCADOECOMSA)»: dice con qué criterio se calculó esa fila."),
 }
 PENDIENTES = (
     "CRITERIO DE IVA (resumen)",
