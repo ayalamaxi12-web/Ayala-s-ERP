@@ -674,4 +674,10 @@ Ninguna de las tres altera las reglas ya especificadas. Resueltas, este document
 
 ---
 
+
+## Adenda 2026-12-28 — costo 0 resuelto por publicación de ML
+
+Las órdenes con costo 0 y SKU vacío que la corrección automática deja «a mano» salen de pocas publicaciones de ML. La tarjeta «Corregir órdenes con costo 0» ahora las agrupa por publicación (ID, título aproximado, órdenes, fechas, cuenta, importe con IVA, SKUs con los que se vendió antes y su costo USD; CSV descargable) y permite cargar «publicación → SKU» (tabla `publicacion_sku`).
+Con el mapeo cargado: **Simular/Aplicar** corrigen todas las órdenes de la publicación (costo × unidades, `recalcular_venta_ecom`, solo columnas del Sheet que dependen del costo) con las mismas garantías del #247; y la **ingesta** usa el mapeo como respaldo cuando la línea de Ecom no trae costo. Un SKU sin costo > 0 no corrige nada. Las órdenes sin cantidad guardada y las que están en el Sheet y no en el ERP se listan aparte sin tocarlas. Detalle y diagnóstico: `docs/operations/COSTO_CERO_POR_PUBLICACION.md`.
+
 *Fin de la especificación funcional. El diseño técnico está en `RENTABILIDAD_IMPLEMENTACION.md`, subordinado a este documento.*

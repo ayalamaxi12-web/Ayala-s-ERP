@@ -97,15 +97,18 @@ def sku_por_publicacion(ventas: list) -> dict:
     return out
 
 
-def planear_orden(v, cat: CatalogoCostos, por_pub: dict) -> dict:
-    """Plan de UNA venta con costo 0. `accion`: «corregir» (regla segura) o «a_mano» (con el motivo)."""
+def planear_orden(v, cat: CatalogoCostos, por_pub: dict, mapeo: dict | None = None) -> dict:
+    """Plan de UNA venta con costo 0. `accion`: «corregir» (regla segura) o «a_mano» (con el motivo). `mapeo` = {item_ml: sku} cargado a mano: tiene PRIORIDAD sobre las demás reglas."""
     skus = [x.strip() for x in (v.skus_vendidos or "").split(",") if x.strip()]
     distintos = list(dict.fromkeys(skus))
     base = {"numero_orden": v.numero_orden, "venta_id": v.id, "fecha": v.fecha_creacion_venta.isoformat() if v.fecha_creacion_venta else None, "canal": v.canal_de_venta,
             "cuenta": v.usuario_integracion, "sku_original": v.skus_vendidos or "", "item_ml": v.item_ml, "unidades": v.unidades, "periodo": v.periodo,
             "facturacion": float(v.precio_final or 0), "rentabilidad_vieja": float(v.rentabilidad) if v.rentabilidad is not None else None,
-            "excluido": bool(v.excluido)}
+            "excluido": bool(v.excluido), "permalink": v.permalink_ml, "usuario": v.usuario_integracion}
     fuente = None
+    sku_mapeado = (mapeo or {}).get(v.item_ml or "")
+    if sku_mapeado and len(distintos) <= 1:
+        distintos, fuente = [sku_mapeado], f"mapeo manual: publicación {v.item_ml} → {sku_mapeado}"
     if not distintos:
         info = por_pub.get(v.item_ml or "", {}) if v.item_ml else {}
         if len(info) == 1 and sum(info.values()) >= MIN_VENTAS_PARA_RESOLVER_POR_PUBLICACION:
@@ -122,11 +125,13 @@ def planear_orden(v, cat: CatalogoCostos, por_pub: dict) -> dict:
     cat_letra = "a_madre_con_variantes" if c["caso"].startswith("madre_") or c["caso"] == "catalogo_unico" else "c_otro"
     if fuente:
         cat_letra = "b_sku_vacio"
+    if sku_mapeado and c["costo"] is None:
+        c = {**c, "motivo": f"mapeo manual {v.item_ml} → {sku}: {c['motivo']} (no se corrige nada)"}
     if c["costo"] is None:
         return {**base, "categoria": cat_letra, "accion": "a_mano", "motivo": c["motivo"], "sku_resuelto": sku, "fuente_sku": fuente, "variantes": c["variantes"]}
     if not v.unidades or v.unidades < 1:
         return {**base, "categoria": cat_letra, "accion": "a_mano", "motivo": "no está guardada la cantidad de unidades de la orden", "sku_resuelto": sku, "fuente_sku": fuente, "variantes": c["variantes"]}
-    return {**base, "categoria": cat_letra, "accion": "corregir", "motivo": c["motivo"], "regla": c["caso"], "sku_resuelto": sku, "fuente_sku": fuente, "variantes": c["variantes"],
+    return {**base, "categoria": cat_letra, "accion": "corregir", "motivo": ("mapeo manual de la publicación: " + c["motivo"]) if sku_mapeado else c["motivo"], "regla": "mapeo_publicacion" if sku_mapeado else c["caso"], "sku_resuelto": sku, "fuente_sku": fuente, "variantes": c["variantes"],
             "costo_unitario_usd": float(c["costo"]), "costo_nuevo": float(c["costo"] * v.unidades)}
 
 
@@ -174,11 +179,13 @@ def simular(db: Session, cat: CatalogoCostos, filas_sheet: dict | None, costo_op
     por_orden: dict = {}
     for v in todas:
         por_orden.setdefault(v.numero_orden.strip(), []).append(v)
+    from . import costo_cero_publicaciones as CP
+    mapeo = CP.cargar_mapeo(db)
     por_pub = sku_por_publicacion([v for v in todas if (v.costo_sin_iva or 0) > 0])
     ya = {r.numero_orden for r in db.query(CorreccionCostoCero).filter(CorreccionCostoCero.estado == "completa").all()}
     cero = [v for v in todas if (v.costo_sin_iva or 0) == 0 and not v.excluido and v.numero_orden not in ya]
     excluidas = sum(1 for v in todas if (v.costo_sin_iva or 0) == 0 and v.excluido)
-    plan = [planear_orden(v, cat, por_pub) for v in sorted(cero, key=lambda x: (x.fecha_creacion_venta or date.min, x.numero_orden))]
+    plan = [planear_orden(v, cat, por_pub, mapeo) for v in sorted(cero, key=lambda x: (x.fecha_creacion_venta or date.min, x.numero_orden))]
     vistas = {p["numero_orden"] for p in plan}
     en_sheet = filas_sheet or {}
     for p in plan:
@@ -194,6 +201,8 @@ def simular(db: Session, cat: CatalogoCostos, filas_sheet: dict | None, costo_op
             vieja = p["rentabilidad_vieja"] if p["rentabilidad_vieja"] is not None else p["sheet_rentabilidad_actual"]
             p["rentabilidad_vieja_usada"] = vieja
             p["impacto_rentabilidad"] = round(p["rentabilidad_nueva"] - (vieja or 0), 2)
+    sin_cantidad = [{"numero_orden": p["numero_orden"], "fecha": p["fecha"], "canal": p["canal"], "item_ml": p["item_ml"], "sku_original": p["sku_original"], "facturacion": p["facturacion"], "motivo": p["motivo"]}
+                    for p in plan if not p.get("unidades")]
     # Solo en el Sheet: filas con costo 0 cuya orden no está en la lista del ERP
     solo_sheet = []
     if filas_sheet:
@@ -229,7 +238,11 @@ def simular(db: Session, cat: CatalogoCostos, filas_sheet: dict | None, costo_op
                        "impacto_total_rentabilidad": round(sum(p["impacto_rentabilidad"] for p in erp), 2), "impacto_por_mes": dict(sorted(meses.items())), "impacto_por_periodo": dict(sorted(periodos.items())),
                        "a_mano_por_motivo": dict(sorted(motivos.items(), key=lambda x: -x[1])[:15]),
                        "por_categoria": {c: sum(1 for p in plan if p["categoria"] == c) for c in sorted({p["categoria"] for p in plan})}},
-           "corregir": corregir, "a_mano": a_mano}
+           "corregir": corregir, "a_mano": a_mano, "sin_cantidad_guardada": sin_cantidad,
+           "solo_en_el_sheet": [{"numero_orden": p["numero_orden"], "fecha": p["fecha"], "sku": p["sku_original"], "filas_del_sheet": p["sheet_filas"]} for p in solo_sheet if p["accion"] == "a_mano"],
+           "mapeo_cargado": len(mapeo),
+           "por_publicacion": CP.agrupar_por_publicacion([p for p in a_mano if p.get("venta_id")], CP.previos_por_publicacion(todas), cat, mapeo)}
+    res["resumen"]["publicaciones_a_mano"] = len(res["por_publicacion"])
     res["informe"] = informe(res)
     return res
 
@@ -251,6 +264,14 @@ def informe(res: dict) -> str:
     for p in res["a_mano"][:MAX_FILAS_TABLA]:
         vs = (" · variantes: " + ", ".join(f"{x['sku']}={x['costo_usd']}" for x in p["variantes"][:6])) if p.get("variantes") else ""
         L.append(f"{p['numero_orden']} · {p['fecha']} · {p.get('canal')} · {p['sku_original'] or '(sin SKU)'} · {p['motivo']}{vs}")
+    L += ["", f"POR PUBLICACIÓN ({len(res.get('por_publicacion', []))} publicaciones; ID · título aprox. · órdenes · fechas · cuenta · importe con IVA · SKUs previos (órdenes, costo USD) · mapeo):"]
+    for g in res.get("por_publicacion", []):
+        pv = "; ".join(f"{x['sku']} ({x['ordenes']} ord., USD {x['costo_usd']})" for x in g["skus_previos"]) or "sin ventas previas con SKU"
+        L.append(f"{g['item_ml']} · {g['titulo_aprox'] or '(sin título)'} · {g['cantidad_ordenes']} · {g['fecha_desde']}→{g['fecha_hasta']} · {'/'.join(g['cuentas'])} · {g['importe_iva']:,.2f} · {pv} · mapeo: {g['mapeo_actual'] or '—'}")
+    L += ["", f"SIN CANTIDAD GUARDADA ({len(res.get('sin_cantidad_guardada', []))}) — no se tocan:"]
+    L += [f"{x['numero_orden']} · {x['fecha']} · {x['canal']} · {x['item_ml'] or '(sin publicación)'} · {x['motivo']}" for x in res.get("sin_cantidad_guardada", [])[:MAX_FILAS_TABLA]]
+    L += ["", f"EN EL SHEET Y NO EN EL ERP ({len(res.get('solo_en_el_sheet', []))}) — no se tocan:"]
+    L += [f"{x['numero_orden']} · {x['fecha']} · {x['sku'] or '(sin SKU)'} · filas del Sheet {x['filas_del_sheet']}" for x in res.get("solo_en_el_sheet", [])[:MAX_FILAS_TABLA]]
     return "\n".join(L)
 
 
