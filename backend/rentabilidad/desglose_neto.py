@@ -19,7 +19,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
-from .calculators import IVA_CARGOS, criterio_sin_iva
+from .calculators import IVA_CARGOS, cargos_sin_iva_desde, criterio_sin_iva
 from .db import sesion
 from .export_ventas_ecom import _fila
 from .models import ParametroTasa, VentaEcom
@@ -62,14 +62,14 @@ def tipo_logistico(censo: dict | None, orden: str) -> str:
 def fila_desglose(v: VentaEcom, op: Decimal | None, censo: dict | None) -> dict:
     """Una orden (sin la comparación con el Sheet, que la agrega `_comparar_sheet`)."""
     Q, U = v.precio_sin_iva or Decimal(0), v.precio_final or Decimal(0)
-    sin = criterio_sin_iva(v.fecha_creacion_venta, v.cargos_sin_iva)
+    sin = criterio_sin_iva(v.fecha_creacion_venta, v.cargos_sin_iva, v.canal_de_venta, v.usuario_integracion)
     com, env = v.comision_venta or Decimal(0), v.costo_envio or Decimal(0)
     com_n, env_n = (com / IVA_CARGOS, env / IVA_CARGOS) if sin else (com, env)
     neto_rec = (Q - com_n - env_n - (v.imp_cheque or Decimal(0)) - (v.iibb or Decimal(0)) - (op or Decimal(0))) if v.neto is not None else None
     d = {"orden": v.numero_orden, "fecha": v.fecha_creacion_venta.isoformat() if v.fecha_creacion_venta else None, "cuenta": _cuenta(v), "canal": v.canal_de_venta, "estado_pago": v.estado_pago,
          "excluida": bool(v.excluido), "precio_sin_iva": _f(Q), "precio_final": _f(U), "alicuota_pct": round(float((U - Q) / Q * 100), 2) if Q else None, "comision_con_iva": _f(com), "comision_sin_iva": _f(com_n),
          "envio_con_iva": _f(env), "envio_sin_iva": _f(env_n), "tipo_logistico": tipo_logistico(censo, norm_orden(v.numero_orden)),
-         "criterio_cargos": ("sin IVA (÷ 1,21)" + (", reexpresada" if v.cargos_sin_iva else "")) if sin else "como trae Ecom (con IVA)", "imp_cheque": _f(v.imp_cheque), "base_cheque": "precio final (con IVA)",
+         "criterio_cargos": ("sin IVA (÷ 1,21)" + (", reexpresada" if v.cargos_sin_iva else "")) if sin else ("como trae Ecom (con IVA)" if not cargos_sin_iva_desde(v.fecha_creacion_venta) else "como trae Ecom (sin dividir: ÷ 1,21 solo en Mercado Libre IT y MT)"), "imp_cheque": _f(v.imp_cheque), "base_cheque": "precio final (con IVA)",
          "iibb": _f(v.iibb), "retenciones_informadas": _f(v.impuestos_informados), "costo_operacion": _f(op) if v.neto is not None else None, "costo_producto_usd": _f(v.costo_sin_iva), "tc": _f(v.tc),
          "costo_producto_ars": _f(v.costo_total), "costo_cero": (v.costo_sin_iva or 0) == 0, "neto": _f(v.neto), "neto_recalculado": _f(neto_rec), "dif_neto": (_f(v.neto - neto_rec) if neto_rec is not None else None),
          "rentabilidad": _f(v.rentabilidad), "pct_rentabilidad": _f(v.pct_rentabilidad), "en_sheet": None, "dif_vs_sheet": False, "detalle_dif_sheet": ""}

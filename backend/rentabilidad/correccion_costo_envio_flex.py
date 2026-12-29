@@ -61,7 +61,7 @@ def ordenes_self_service(censo: dict) -> set[str]:
 def calcular_nuevo(calc: RentabilidadEcomCalculator, v) -> dict:
     """Lo que daría el motor con `costo_envio = 0` (mismo cálculo que `recalcular_venta_ecom`), sin tocar la venta."""
     r = calc.calcular(LineaEcomInput(numero_orden=v.numero_orden, costo_sin_iva=v.costo_sin_iva, comision_venta=v.comision_venta, costo_envio=Decimal(0), precio_sin_iva=v.precio_sin_iva,
-                                     precio_final=v.precio_final, tc=v.tc, fecha=v.fecha_creacion_venta))
+                                     precio_final=v.precio_final, tc=v.tc, fecha=v.fecha_creacion_venta, cargos_sin_iva=v.cargos_sin_iva, canal=v.canal_de_venta, usuario=v.usuario_integracion))
     return {"neto": r.neto, "rentabilidad": r.rentabilidad, "pct": r.pct_rentabilidad}
 
 
@@ -95,7 +95,7 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None) -> dict:
         nuevo = calcular_nuevo(calc, v)
         impacto = round(float(nuevo["rentabilidad"]) - float(v.rentabilidad or 0), 2)
         env = v.costo_envio or Decimal(0)
-        por_envio = round(float(env / IVA_CARGOS if criterio_sin_iva(v.fecha_creacion_venta, v.cargos_sin_iva) else env), 2)       # lo que sale por quitar el envío (sin IVA si la fila ya tiene ese criterio)
+        por_envio = round(float(env / IVA_CARGOS if criterio_sin_iva(v.fecha_creacion_venta, v.cargos_sin_iva, v.canal_de_venta, v.usuario_integracion) else env), 2)       # lo que sale por quitar el envío (sin IVA si la fila ya tiene ese criterio)
         corregir.append({**base, "costo_envio_nuevo": 0.0, "neto_viejo": float(v.neto), "neto_nuevo": float(nuevo["neto"]), "rentabilidad_nueva": float(nuevo["rentabilidad"]),
                          "impacto_rentabilidad": impacto, "impacto_por_envio": por_envio, "impacto_otros_efectos": round(impacto - por_envio, 2)})
     por_cuenta: dict = {}

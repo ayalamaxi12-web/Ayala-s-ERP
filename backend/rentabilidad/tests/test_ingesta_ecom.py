@@ -38,7 +38,7 @@ def test_linea_normal_pasa_a_lineas_y_produce_el_contrato_del_calculador():
         numero_orden="1406205", costo_sin_iva=Decimal("13.25"),
         comision_venta=Decimal("20828.7"), costo_envio=Decimal("7821.0"),
         precio_sin_iva=Decimal("70653.636"), precio_final=Decimal("77719.0"),
-        tc=Decimal(1500),
+        tc=Decimal(1500), canal="Mercadolibre Carrito",
     )
 
 

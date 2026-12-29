@@ -72,6 +72,8 @@ from rentabilidad import correccion_costo_envio_flex
 app.include_router(correccion_costo_envio_flex.router)
 from rentabilidad import correccion_iva_cargos
 app.include_router(correccion_iva_cargos.router)
+from rentabilidad import correccion_cargos_fravega
+app.include_router(correccion_cargos_fravega.router)
 from rentabilidad import desglose_neto, leyenda_sheet
 app.include_router(desglose_neto.router)
 app.include_router(leyenda_sheet.router)

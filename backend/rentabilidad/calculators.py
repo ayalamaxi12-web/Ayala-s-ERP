@@ -158,9 +158,23 @@ def cargos_sin_iva_desde(fecha: date | None) -> bool:
     return fecha is not None and fecha >= CORTE_CARGOS_SIN_IVA
 
 
-def criterio_sin_iva(fecha: date | None, marca: bool | None) -> bool:
-    """Criterio de comisión y envío de UNA venta: la marca (`venta_ecom.cargos_sin_iva`, histórico reexpresado) manda; sin marca, la fecha de la venta."""
-    return marca if marca is not None else cargos_sin_iva_desde(fecha)
+def canal_divide_cargos(canal: str | None, usuario: str | None) -> bool:
+    """¿La comisión y el envío de este canal vienen de Ecom CON IVA (y por lo tanto se dividen por 1,21)? SOLO MercadoLibre de las cuentas IT y MT (decisión de Maxx, 29/12/2026).
+    Frávega NO: su liquidación trae comisión y fee logístico netos («no incluyen impuestos»; el IVA va contra factura) y dividirlos subestimaba el costo 17,4 %. Web, Megatone, OnCity, MERCADOECOMSA y el resto
+    tampoco, hasta verificarlos canal por canal. Canal y usuario sin informar (None) = no se sabe: se mantiene la regla por fecha de siempre (llamadas viejas y tests). ML con «Usuario Integracion» vacío cuenta como ML."""
+    if canal is None and usuario is None:
+        return True
+    import mp_acreditacion as MA
+    if not MA.es_ml(canal) or MA.es_no_vinculada(usuario):
+        return False
+    return MA.cuenta_de(usuario) is not None or not str(usuario or "").strip()
+
+
+def criterio_sin_iva(fecha: date | None, marca: bool | None, canal: str | None = None, usuario: str | None = None) -> bool:
+    """Criterio de comisión y envío de UNA venta: la marca (`venta_ecom.cargos_sin_iva`: True = reexpresada ÷ 1,21, False = «no dividir») manda; sin marca, la fecha de la venta Y el canal (solo ML IT/MT se divide)."""
+    if marca is not None:
+        return marca
+    return cargos_sin_iva_desde(fecha) and canal_divide_cargos(canal, usuario)
 
 
 @dataclass
@@ -180,6 +194,9 @@ class LineaEcomInput:
     fecha: date | None = None
     # Marca por venta (`venta_ecom.cargos_sin_iva`): True = comisión y envío SIN IVA (÷ 1,21) sin mirar la fecha (histórico reexpresado); None = decide la fecha.
     cargos_sin_iva: bool | None = None
+    # Canal y «Usuario Integracion» de la venta: sin marca, el criterio ÷ 1,21 solo rige para ML (IT / MT). None = no informado (regla por fecha).
+    canal: str | None = None
+    usuario: str | None = None
 
 
 @dataclass
@@ -214,7 +231,7 @@ class RentabilidadEcomCalculator:
         S = U * imp_cheque_tasa
         T = Q * iibb_tasa
         # Paso 4. Desde el corte, comisión y envío (que traen el IVA) entran sin IVA.
-        sin_iva = linea.cargos_sin_iva if linea.cargos_sin_iva is not None else cargos_sin_iva_desde(linea.fecha)
+        sin_iva = criterio_sin_iva(linea.fecha, linea.cargos_sin_iva, linea.canal, linea.usuario)
         Mn, On = (M / IVA_CARGOS, O / IVA_CARGOS) if sin_iva else (M, O)
         Z = Q - Mn - On - S - T - OP
         # Paso 5

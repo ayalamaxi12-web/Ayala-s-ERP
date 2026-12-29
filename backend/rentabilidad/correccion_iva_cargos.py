@@ -22,7 +22,7 @@ from fastapi import APIRouter, HTTPException
 from sqlalchemy.orm import Session
 
 from . import correccion_costo_cero as CC
-from .calculators import CORTE_CARGOS_SIN_IVA, IVA_CARGOS, LineaEcomInput, RentabilidadEcomCalculator, criterio_sin_iva
+from .calculators import CORTE_CARGOS_SIN_IVA, IVA_CARGOS, LineaEcomInput, RentabilidadEcomCalculator, canal_divide_cargos, criterio_sin_iva
 from .db import sesion
 from .export_ventas_ecom import _fila
 from .models import CorreccionIvaCargos, VentaEcom
@@ -67,9 +67,12 @@ def simular(db: Session, hoja_numeros: set | None = None) -> dict:
     """Arma el plan SIN escribir nada. `hoja_numeros`: números de orden del Sheet (None = no se pudo leer)."""
     calc = RentabilidadEcomCalculator(db)
     corregir: list[dict] = []
-    ya = 0
+    ya = no_ml = 0
     for v in sorted(db.query(VentaEcom).all(), key=lambda x: (x.fecha_creacion_venta or date.min, x.numero_orden)):
         if v.neto is None:
+            continue
+        if not canal_divide_cargos(v.canal_de_venta, v.usuario_integracion):      # el ÷ 1,21 es solo de Mercado Libre IT / MT (Frávega, Web, OnCity, MERCADOECOMSA… no se tocan)
+            no_ml += 1
             continue
         n = norm_orden(v.numero_orden)
         antes = v.fecha_creacion_venta is None or v.fecha_creacion_venta < CORTE_CARGOS_SIN_IVA
@@ -107,7 +110,7 @@ def simular(db: Session, hoja_numeros: set | None = None) -> dict:
         sumar(por["cuenta_y_mes"], f"{p['cuenta']} · {mes}", p)
     desde = [p for p in corregir if p["categoria"] == "desde_el_corte_no_coincide"]
     res = {"sheet_leido": hoja_numeros is not None, "corte": CORTE_CARGOS_SIN_IVA.isoformat(),
-           "resumen": {"se_reexpresan": len(corregir), "ya_consistentes": ya, "excluidas_no_cuentan": len(corregir) - len(cuentan), "anterior_al_corte": sum(1 for p in corregir if p["categoria"] == "anterior_al_corte"),
+           "resumen": {"se_reexpresan": len(corregir), "ya_consistentes": ya, "no_es_ml_it_mt_no_se_toca": no_ml, "excluidas_no_cuentan": len(corregir) - len(cuentan), "anterior_al_corte": sum(1 for p in corregir if p["categoria"] == "anterior_al_corte"),
                        "desde_el_corte_no_coincide": len(desde), "impacto_total_rentabilidad": round(sum(p["impacto_rentabilidad"] for p in cuentan), 2),
                        "por_comision": round(sum(p["por_comision"] for p in cuentan), 2), "por_envio": round(sum(p["por_envio"] for p in cuentan), 2), "otros_efectos": round(sum(p["otros_efectos"] for p in cuentan), 2),
                        "por_categoria": dict(sorted(por["categoria"].items())), "por_cuenta": dict(sorted(por["cuenta"].items())), "por_mes": dict(sorted(por["mes"].items())),

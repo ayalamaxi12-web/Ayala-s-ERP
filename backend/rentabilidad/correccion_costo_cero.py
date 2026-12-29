@@ -139,7 +139,7 @@ def calcular_nuevo(db: Session, v, costo_nuevo: Decimal, costo_operacion: Decima
     """Lo que daría el motor con ese costo (misma cuenta que `persistencia.recalcular_venta_ecom`), SIN tocar la venta."""
     r = RentabilidadEcomCalculator(db).calcular(LineaEcomInput(
         numero_orden=v.numero_orden, costo_sin_iva=costo_nuevo, comision_venta=v.comision_venta, costo_envio=v.costo_envio, precio_sin_iva=v.precio_sin_iva, precio_final=v.precio_final,
-        tc=v.tc, fecha=v.fecha_creacion_venta))
+        tc=v.tc, fecha=v.fecha_creacion_venta, cargos_sin_iva=v.cargos_sin_iva, canal=v.canal_de_venta, usuario=v.usuario_integracion))
     return {"neto": r.neto, "rentabilidad": r.rentabilidad, "pct": r.pct_rentabilidad}
 
 
@@ -277,7 +277,7 @@ def informe(res: dict) -> str:
 
 # ───────────────────────── exclusión con otras tareas pesadas ─────────────────────────
 # Herramientas que escriben el historial (ERP + Sheet): para las demás tareas pesadas son una sola «escritura del historial». (módulo, etiqueta en el mensaje de bloqueo)
-_HERMANAS = (("correccion_costo_envio_flex", "la corrección de Costo Envio Flex"), ("correccion_iva_cargos", "la reexpresión de IVA de cargos"), ("cierre_erp_sheet", "el cierre ERP vs Sheet"))
+_HERMANAS = (("correccion_costo_envio_flex", "la corrección de Costo Envio Flex"), ("correccion_iva_cargos", "la reexpresión de IVA de cargos"), ("cierre_erp_sheet", "el cierre ERP vs Sheet"), ("correccion_cargos_fravega", "la corrección de cargos de Frávega"))
 
 
 def _hermanas_corriendo() -> list[str]:
