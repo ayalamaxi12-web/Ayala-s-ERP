@@ -172,12 +172,26 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: da
     res["resumen"]["sheet_pendiente_envio"] = round(sum(p["costo_envio_sheet"] for p in sheet_pendiente), 2)
     res["resumen"]["sheet_pendiente_fuera_del_censo"] = sum(1 for p in sheet_pendiente if not p["en_censo_self_service"])
     res["resumen"]["candidatas_por_monto_fuera_del_censo"] = len(candidatas_monto)
+    res["resumen"]["sheet_pendiente_por"] = _agrupar(sheet_pendiente, "costo_envio_sheet")        # solo informe: mismas tablas por cuenta y por mes que las que se corrigen
+    res["resumen"]["candidatas_por_monto_por"] = _agrupar(candidatas_monto, "costo_envio_viejo")
     res["informe"] = informe(res)
     return res
 
 
 def _p(x: float) -> str:
     return f"{x:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _agrupar(filas: list[dict], campo_envio: str) -> dict:
+    """Por cuenta, por mes y por cuenta y mes: filas y envío (`campo_envio`) de una lista del plan. Solo informe."""
+    out: dict = {"por_cuenta": {}, "por_mes": {}, "por_cuenta_y_mes": {}}
+    for p in filas:
+        mes = (p.get("fecha") or "sin fecha")[:7]
+        for dic, k in ((out["por_cuenta"], p["cuenta"]), (out["por_mes"], mes), (out["por_cuenta_y_mes"], f"{p['cuenta']} · {mes}")):
+            d = dic.setdefault(k, {"filas": 0, "costo_envio": 0.0})
+            d["filas"] += 1
+            d["costo_envio"] = round(d["costo_envio"] + float(p.get(campo_envio) or 0), 2)
+    return {k: dict(sorted(v.items())) for k, v in out.items()}
 
 
 def informe(res: dict) -> str:
@@ -196,6 +210,11 @@ def informe(res: dict) -> str:
     L += [f"  {k}: {v['filas']} filas · envío −{_p(v['costo_envio_que_se_quita'])} · rentabilidad {_p(v['impacto_rentabilidad'])}" for k, v in r["por_cuenta"].items()]
     L += ["", "Por mes:"] + [f"  {k}: {v['filas']} filas · envío −{_p(v['costo_envio_que_se_quita'])} · rentabilidad {_p(v['impacto_rentabilidad'])}" for k, v in r["por_mes"].items()]
     L += ["", "Por cuenta y mes:"] + [f"  {k}: {v['filas']} · {_p(v['impacto_rentabilidad'])}" for k, v in r["por_cuenta_y_mes"].items()]
+    for titulo, clave in (("PENDIENTES EN EL SHEET (se escriben con «Aplicar»)", "sheet_pendiente_por"), ("FUERA DEL CENSO CON MONTO DE FLEX, ERP CON ENVÍO (no se aplican)", "candidatas_por_monto_por")):
+        g = r[clave]
+        L += ["", titulo + " · por cuenta:"] + [f"  {k}: {v['filas']} filas · envío $ {_p(v['costo_envio'])}" for k, v in g["por_cuenta"].items()]
+        L += ["  por mes:"] + [f"  {k}: {v['filas']} filas · envío $ {_p(v['costo_envio'])}" for k, v in g["por_mes"].items()]
+        L += ["  por cuenta y mes:"] + [f"  {k}: {v['filas']} filas · envío $ {_p(v['costo_envio'])}" for k, v in g["por_cuenta_y_mes"].items()]
     L += ["", "RECALCULAR DESDE ECOM (no se aplican):"] + [f"  {p['numero_orden']} · {p['fecha']} · {p['cuenta']} · envío guardado {p['costo_envio_viejo']}" for p in res["recalcular_desde_ecom"]]
     L += ["", "A MANO:"] + [f"  {p['numero_orden']} · {p['fecha']} · {p['motivo']}" for p in res["a_mano"][:MAX_FILAS_TABLA]]
     return "\n".join(L)
