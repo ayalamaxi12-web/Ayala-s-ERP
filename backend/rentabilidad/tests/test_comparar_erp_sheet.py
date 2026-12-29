@@ -35,7 +35,7 @@ def test_motivos_resumen_y_cierre_de_la_cuenta(db_session):
     assert m["4"]["motivo"] == "excluida_estado_pago" and m["4"]["detalle"] == "Sin cobro"
     assert m["5"]["motivo"] == "no_esta_en_erp" and m["5"]["canal"] == "Fravega"
     assert r["totales"]["sheet_ordenes"] == 8 and r["totales"]["sheet_filas_repetidas_ignoradas"] == 1      # 1 repetida; la «10» es de octubre
-    assert r["no_contadas"] == {"ordenes": 4, "importe": 1800.0}
+    assert r["no_contadas"]["ordenes"] == 4 and r["no_contadas"]["importe"] == 1800.0
     assert r["solo_en_erp"]["ordenes"] == 1 and r["repetidas_en_erp"]["ordenes"] == 1 and r["importes_distintos"]["ordenes"] == 1 and r["importes_distintos"]["diferencia"] == -50.0
     assert r["cierre"]["resta_sin_explicar"] == 0                      # la cuenta cierra al peso
     assert {x["motivo"] for x in r["resumen_por_motivo"]} == {"fecha_distinta", "excluida_regla", "excluida_estado_pago", "no_esta_en_erp"}
@@ -51,3 +51,17 @@ def test_es_solo_lectura():
     src = open(CE.__file__, encoding="utf-8").read()
     assert not re.search(r"\.(add|delete|commit|flush|batch_update|update_cell|append_rows|append_row|insert_rows)\(", src)
     assert "requests" not in src and "httpx" not in src
+
+
+def test_muestra_el_monto_sin_iva_junto_al_con_iva():
+    ventas = [_v("1", 1210), _v("2", 605, excluido=True, estado_pago="Reembolsado"), _v("SOLO", 121)]
+    sheet = [_s("1", 1210, precio_sin_iva=1000.0), _s("2", 605, precio_sin_iva=500.0), _s("3", 242)]       # «3»: el Sheet no trae «Precio SIN IVA»: cuenta 0, no se inventa
+    r = CE.comparar(sheet, ventas, DESDE, HASTA)
+    t = r["totales"]
+    assert t["sheet_importe"] == 2057.0 and t["sheet_importe_sin_iva"] == 1500.0 and t["sheet_filas_sin_precio_sin_iva"] == 1
+    assert t["erp_importe"] == 1331.0 and abs(t["erp_importe_sin_iva"] - 1100.0) < 0.01 and abs(t["diferencia_importe_sin_iva"] - 400.0) < 0.01
+    assert r["no_contadas"]["importe_sin_iva"] == 500.0 and r["solo_en_erp"]["importe_sin_iva"] == 100.0
+    d = {x["orden"]: x for x in r["detalle"]}
+    assert d["2"]["precio_final"] == 605.0 and d["2"]["precio_sin_iva"] == 500.0
+    c = {x["canal"]: x for x in r["canales"]}["Mercadolibre Carrito"]
+    assert c["sheet_importe_sin_iva"] == 1500.0 and "diferencia_importe_sin_iva" in c

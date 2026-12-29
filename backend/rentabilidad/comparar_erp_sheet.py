@@ -41,11 +41,11 @@ def leer_sheet(hoja) -> list[dict]:
     import ml_costo_envio as MC
     cab = hoja.encabezados
     nombres = {"orden": "Numero Orden", "fecha": "FechaCreacionVenta", "precio": "Precio Final", "canal": "Canal De Venta", "estado_venta": "EstadoVenta", "estado_pago": "EstadoPago",
-               "costo": "Costo Sin Iva", "sku": "Sku's Vendidos", "usuario": "Usuario Integracion"}
+               "costo": "Costo Sin Iva", "precio_sin_iva": "Precio SIN IVA", "sku": "Sku's Vendidos", "usuario": "Usuario Integracion"}
     for req in ("Numero Orden", "FechaCreacionVenta", "Precio Final"):
         if req not in cab:
             raise ValueError(f"La hoja no tiene la columna «{req}».")
-    cols = {k: (MC._col(hoja.ws, cab.index(n) + 1, crudo=k in ("precio", "costo")) if n in cab else []) for k, n in nombres.items()}
+    cols = {k: (MC._col(hoja.ws, cab.index(n) + 1, crudo=k in ("precio", "costo", "precio_sin_iva")) if n in cab else []) for k, n in nombres.items()}
     n = max(len(c) for c in cols.values())
     g = lambda k, i: cols[k][i] if i < len(cols[k]) else ""  # noqa: E731
     out = []
@@ -54,9 +54,14 @@ def leer_sheet(hoja) -> list[dict]:
         if not o:
             continue
         out.append({"fila": i + 1, "orden": o, "fecha": MC.fecha_de_celda(g("fecha", i)), "precio": MC.num_es(g("precio", i)) or 0.0, "canal": str(g("canal", i)).strip(),
-                    "estado_venta": str(g("estado_venta", i)).strip(), "estado_pago": str(g("estado_pago", i)).strip(), "costo": MC.num_es(g("costo", i)), "sku": str(g("sku", i)).strip(),
+                    "estado_venta": str(g("estado_venta", i)).strip(), "estado_pago": str(g("estado_pago", i)).strip(), "costo": MC.num_es(g("costo", i)), "precio_sin_iva": MC.num_es(g("precio_sin_iva", i)), "sku": str(g("sku", i)).strip(),
                     "usuario": str(g("usuario", i)).strip()})
     return out
+
+
+def _si(f: dict) -> float:
+    """Precio SIN IVA de una fila del Sheet (columna «Precio SIN IVA»; 0 si está vacía: no se inventa dividiendo por 1,21)."""
+    return f.get("precio_sin_iva") or 0.0
 
 
 def comparar(filas_sheet: list[dict], ventas: list, desde: date, hasta: date, tolerancia: float = 1.0) -> dict:
@@ -80,6 +85,7 @@ def comparar(filas_sheet: list[dict], ventas: list, desde: date, hasta: date, to
     # ERP: lo que cuenta la vista
     erp_filas = [v for v in ventas if not v.excluido and en_rango(v.fecha_creacion_venta)]
     erp_total = sum((_f(v.precio_final) for v in erp_filas), 0.0)
+    erp_total_si = sum((_f(v.precio_sin_iva) for v in erp_filas), 0.0)
     vistas: dict[str, list] = {}
     for v in erp_filas:
         vistas.setdefault(norm_orden(v.numero_orden), []).append(v)
@@ -111,19 +117,21 @@ def comparar(filas_sheet: list[dict], ventas: list, desde: date, hasta: date, to
         detalle.append({"orden": o, "fila_sheet": f["fila"], "motivo": motivo, "motivo_texto": MOTIVOS[motivo], "detalle": det, "fecha_sheet": f["fecha"].isoformat(),
                         "fecha_erp": e.fecha_creacion_venta.isoformat() if e is not None and e.fecha_creacion_venta else "", "canal": f["canal"] or (e.canal_de_venta if e is not None else "") or "(sin canal)",
                         "usuario": f["usuario"], "estado_venta": f["estado_venta"], "estado_pago_sheet": f["estado_pago"], "estado_pago_erp": (e.estado_pago or "") if e is not None else "",
-                        "sku": f["sku"], "costo_cero": costo_cero, "precio_final": round(f["precio"], 2), "periodo_erp": (e.periodo or "") if e is not None else "", "etiquetas": etiquetas})
+                        "sku": f["sku"], "costo_cero": costo_cero, "precio_final": round(f["precio"], 2), "precio_sin_iva": round(_si(f), 2), "periodo_erp": (e.periodo or "") if e is not None else "", "etiquetas": etiquetas})
     resumen: dict = {}
     for d in detalle:
         clave = d["motivo"] + (":" + d["detalle"] if d["motivo"] == "excluida_regla" else "")
-        r = resumen.setdefault(clave, {"motivo": d["motivo"], "texto": d["motivo_texto"] + (f" ({d['detalle']})" if d["motivo"] == "excluida_regla" else ""), "ordenes": 0, "importe": 0.0, "costo_cero": 0})
+        r = resumen.setdefault(clave, {"motivo": d["motivo"], "texto": d["motivo_texto"] + (f" ({d['detalle']})" if d["motivo"] == "excluida_regla" else ""), "ordenes": 0, "importe": 0.0, "importe_sin_iva": 0.0, "costo_cero": 0})
         r["ordenes"] += 1
         r["importe"] = round(r["importe"] + d["precio_final"], 2)
+        r["importe_sin_iva"] = round(r["importe_sin_iva"] + d["precio_sin_iva"], 2)
         r["costo_cero"] += 1 if d["costo_cero"] else 0
     por_canal: dict = {}
     for d in detalle:
-        c = por_canal.setdefault(d["canal"], {"ordenes": 0, "importe": 0.0})
+        c = por_canal.setdefault(d["canal"], {"ordenes": 0, "importe": 0.0, "importe_sin_iva": 0.0})
         c["ordenes"] += 1
         c["importe"] = round(c["importe"] + d["precio_final"], 2)
+        c["importe_sin_iva"] = round(c["importe_sin_iva"] + d["precio_sin_iva"], 2)
     por_motivo_canal: dict = {}
     for d in detalle:
         k = f"{d['canal']} · {d['motivo_texto']}"
@@ -133,19 +141,23 @@ def comparar(filas_sheet: list[dict], ventas: list, desde: date, hasta: date, to
     # canales del Sheet y del ERP (para ver dónde se abre la brecha)
     canal_sheet: dict = {}
     for f in sheet.values():
-        c = canal_sheet.setdefault(f["canal"] or "(sin canal)", {"sheet_ordenes": 0, "sheet_importe": 0.0, "erp_ordenes": 0, "erp_importe": 0.0})
+        c = canal_sheet.setdefault(f["canal"] or "(sin canal)", {"sheet_ordenes": 0, "sheet_importe": 0.0, "sheet_importe_sin_iva": 0.0, "erp_ordenes": 0, "erp_importe": 0.0, "erp_importe_sin_iva": 0.0})
         c["sheet_ordenes"] += 1
         c["sheet_importe"] += f["precio"]
+        c["sheet_importe_sin_iva"] += _si(f)
     for v in erp_filas:
-        c = canal_sheet.setdefault(v.canal_de_venta or "(sin canal)", {"sheet_ordenes": 0, "sheet_importe": 0.0, "erp_ordenes": 0, "erp_importe": 0.0})
+        c = canal_sheet.setdefault(v.canal_de_venta or "(sin canal)", {"sheet_ordenes": 0, "sheet_importe": 0.0, "sheet_importe_sin_iva": 0.0, "erp_ordenes": 0, "erp_importe": 0.0, "erp_importe_sin_iva": 0.0})
         c["erp_ordenes"] += 1
         c["erp_importe"] += _f(v.precio_final)
-    canales = [{"canal": k, **{a: (round(b, 2) if isinstance(b, float) else b) for a, b in v.items()}, "diferencia_importe": round(v["sheet_importe"] - v["erp_importe"], 2),
+        c["erp_importe_sin_iva"] += _f(v.precio_sin_iva)
+    canales = [{"canal": k, **{a: (round(b, 2) if isinstance(b, float) else b) for a, b in v.items()}, "diferencia_importe": round(v["sheet_importe"] - v["erp_importe"], 2), "diferencia_importe_sin_iva": round(v["sheet_importe_sin_iva"] - v["erp_importe_sin_iva"], 2),
                 "diferencia_ordenes": v["sheet_ordenes"] - v["erp_ordenes"]} for k, v in sorted(canal_sheet.items(), key=lambda x: -(x[1]["sheet_importe"] - x[1]["erp_importe"]))]
     # solo en el ERP / repetidas en el ERP
     solo_erp = [v for o, vs in vistas.items() if o not in sheet for v in vs]
     rep_erp = [v for vs in vistas.values() for v in vs[1:] if norm_orden(v.numero_orden) in sheet]
     sheet_total = sum((f["precio"] for f in sheet.values()), 0.0)
+    sheet_total_si = sum((_si(f) for f in sheet.values()), 0.0)
+    sin_precio_si = sum(1 for f in sheet.values() if not f.get("precio_sin_iva"))
     falt_imp = sum(d["precio_final"] for d in detalle)
     solo_imp, rep_imp, dif_imp = sum(_f(v.precio_final) for v in solo_erp), sum(_f(v.precio_final) for v in rep_erp), sum(d["diferencia"] for d in dif_importes)
     cierre = {"sheet_menos_erp": round(sheet_total - erp_total, 2), "mas_faltantes_en_erp": round(falt_imp, 2), "menos_solo_en_erp": round(solo_imp, 2), "menos_repetidas_en_erp": round(rep_imp, 2),
@@ -153,12 +165,13 @@ def comparar(filas_sheet: list[dict], ventas: list, desde: date, hasta: date, to
     cierre["resta_sin_explicar"] = round(cierre["sheet_menos_erp"] - (falt_imp - solo_imp - rep_imp - dif_imp), 2)
     res = {"desde": desde.isoformat(), "hasta": hasta.isoformat(),
            "totales": {"sheet_ordenes": len(sheet), "sheet_importe": round(sheet_total, 2), "erp_filas": len(erp_filas), "erp_importe": round(erp_total, 2), "diferencia_ordenes": len(sheet) - len(erp_filas),
-                       "diferencia_importe": round(sheet_total - erp_total, 2), "sheet_filas_repetidas_ignoradas": repetidas_sheet, "sheet_filas_sin_fecha_legible": sin_fecha},
-           "no_contadas": {"ordenes": len(detalle), "importe": round(falt_imp, 2)},
+                       "diferencia_importe": round(sheet_total - erp_total, 2), "sheet_importe_sin_iva": round(sheet_total_si, 2), "erp_importe_sin_iva": round(erp_total_si, 2), "diferencia_importe_sin_iva": round(sheet_total_si - erp_total_si, 2),
+                       "sheet_filas_sin_precio_sin_iva": sin_precio_si, "sheet_filas_repetidas_ignoradas": repetidas_sheet, "sheet_filas_sin_fecha_legible": sin_fecha},
+           "no_contadas": {"ordenes": len(detalle), "importe": round(falt_imp, 2), "importe_sin_iva": round(sum(d["precio_sin_iva"] for d in detalle), 2)},
            "resumen_por_motivo": sorted(resumen.values(), key=lambda r: -r["importe"]), "por_canal": dict(sorted(por_canal.items(), key=lambda x: -x[1]["importe"])),
            "por_canal_y_motivo": dict(sorted(por_motivo_canal.items(), key=lambda x: -x[1]["importe"])), "canales": canales,
-           "solo_en_erp": {"ordenes": len(solo_erp), "importe": round(solo_imp, 2), "muestra": [{"orden": v.numero_orden, "fecha": v.fecha_creacion_venta.isoformat(), "canal": v.canal_de_venta or "", "precio_final": round(_f(v.precio_final), 2)} for v in solo_erp[:200]]},
-           "repetidas_en_erp": {"ordenes": len(rep_erp), "importe": round(rep_imp, 2)},
+           "solo_en_erp": {"ordenes": len(solo_erp), "importe": round(solo_imp, 2), "importe_sin_iva": round(sum(_f(v.precio_sin_iva) for v in solo_erp), 2), "muestra": [{"orden": v.numero_orden, "fecha": v.fecha_creacion_venta.isoformat(), "canal": v.canal_de_venta or "", "precio_final": round(_f(v.precio_final), 2)} for v in solo_erp[:200]]},
+           "repetidas_en_erp": {"ordenes": len(rep_erp), "importe": round(rep_imp, 2), "importe_sin_iva": round(sum(_f(v.precio_sin_iva) for v in rep_erp), 2)},
            "importes_distintos": {"ordenes": len(dif_importes), "diferencia": round(dif_imp, 2), "muestra": dif_importes[:200]},
            "cierre": cierre, "detalle": sorted(detalle, key=lambda d: (d["motivo"], d["canal"], d["fecha_sheet"], d["orden"]))[:MAX_DETALLE], "detalle_total": len(detalle)}
     return res
