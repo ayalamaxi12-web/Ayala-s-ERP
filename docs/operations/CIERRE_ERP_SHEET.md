@@ -32,3 +32,7 @@ Cuántas filas cambian, por motivo, con la facturación y la rentabilidad que sa
 
 ## Automático
 Con `CIERRE_ERP_SHEET_AUTO=1`, al terminar el cierre diario (`POST /cierres/ecom`) se simula y aplica solo lo que cambió, con las mismas garantías; si hay otra tarea pesada, no hace nada y lo retoma la próxima corrida. Apagado por defecto.
+
+## Ajuste 29/12/2026 (Maxx): Posventa y verificación en Ecom
+- **Posventa nunca se excluye** desde el cierre: son ventas de $0 con costo de reposición real. Si el Sheet las tenía marcadas, vuelven a contar (se limpia «Excluida en ERP»). Ojo: la ingesta del ERP excluye una Posventa cuyo estado de pago no es Cobrado / Cobro Parcial (`excluidas_por_estado_pago`); eso NO se cambió aquí porque modifica el conteo de rentabilidad del ERP.
+- **«No existe en Ecom, probable cancelada» solo para Mercado Libre de las cuentas IT y MT** (validado con el caso 1464504). La consulta a Ecom (`ecom_sonda.ubicar`) no filtra por canal (busca el `customOrderId` en las pestañas «closed» y «active» del día, ±1 día), pero solo se validó con ML IT/MT; en Woocommerce y en MERCADOECOMSA no se sabe si el número y la fecha del Sheet coinciden con los de Ecom. Esas filas no se consultan ni se excluyen: salen en «no están en el ERP» con `revisar_canal` y el contador `a_revisar_canal_sin_verificacion`.
