@@ -19,6 +19,9 @@ No se sabe si son ventas reales a costear (hay tickets de $182k a $813k). Sin ce
 ## Qué escribe en el Sheet
 Solo: la columna nueva «Excluida en ERP» (al final; es el único encabezado que se agrega), `EstadoPago` y `EstadoVenta` con el valor actual del ERP, y en «Sin costo» las tres columnas de rentabilidad. Si la orden vuelve a ser válida, vuelve a contar: se limpia la columna y los estados toman el valor del ERP. No renombra ni mueve encabezados, no ordena, no escribe en el ERP, Ecom, ML ni MP. La fila se ubica por «Numero Orden» y se verifica antes de escribir.
 
+## Órdenes que no existen en Ecom ni en el ERP
+Una orden del Sheet que no está en el ERP se busca en Ecom (solo lectura, el día de la orden y los vecinos). Si tampoco está en Ecom se excluye igual que una reembolsada, con el motivo «No existe en Ecom, probable cancelada» (columna «Excluida en ERP»; no se tocan EstadoPago ni EstadoVenta porque no hay valor del ERP). Si está en Ecom, queda en «no están en el ERP» (falta cargarla: Rechequeo → Agregar). Si Ecom no responde, o la orden tiene menos de 2 días (puede estar por entrar al ERP), no se decide nada. Tope de 300 consultas por corrida. Si después aparece en el ERP y cuenta, vuelve a contar y se limpia la columna.
+
 ## Garantías
 Simular antes de Aplicar (no escribe nada); tandas de 100; auditoría `cierre_erp_sheet` con el valor anterior de cada celda; reanudable y se puede frenar; exclusión mutua con acreditación, «Agregar», censo, costo 0, Flex.
 

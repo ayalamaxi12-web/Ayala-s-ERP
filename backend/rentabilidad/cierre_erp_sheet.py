@@ -38,6 +38,9 @@ COL_EXCLUIDA = "Excluida en ERP"
 COL_ESTADO_PAGO, COL_ESTADO_VENTA = "EstadoPago", "EstadoVenta"
 COLS_RENTABILIDAD = ("Rentabilidad", "Rentabilidad USD", "% Rentabilidad")
 SIN_COSTO_TEXTO = "Sin costo (mp_external_reference)"
+MOTIVO_NO_EXISTE = "No existe en Ecom, probable cancelada"
+TOPE_VERIFICACIONES_ECOM = 300
+DIAS_DE_GRACIA_ECOM = 2          # una orden del Sheet de los últimos días puede estar por entrar al ERP: no se la da por inexistente
 ESTADOS_VALIDOS = ("Cobrado", "Cobro Parcial")
 TEXTO_MOTIVO = {"NOTA_DEBITO": "Nota de débito", "FIXTURE": "SKU de uso interno (fixture)", "ENVIO": "SKU de envío", "SKU_AUXILIAR": "SKU auxiliar", "MANUAL": "Excluida manualmente",
                 "CANAL_EXTERNO": SIN_COSTO_TEXTO + ", no cuenta"}
@@ -101,8 +104,28 @@ def _vigente(vs: list[VentaEcom]) -> VentaEcom:
     return next((v for v in vs if not v.excluido), vs[0])
 
 
-def simular(db: Session, filas_sheet: list[dict], desde: date | None = None, hasta: date | None = None) -> dict:
-    """SOLO LECTURA (no escribe en el ERP ni en el Sheet): arma el plan fila por fila del Sheet."""
+def ecom_existe_real():
+    """Verificador de solo lectura contra Ecom: (orden, fecha) → True si la orden está en Ecom ese día (o el anterior / siguiente, por el huso horario), False si no, None si no se pudo consultar."""
+    from datetime import timedelta
+    from ecom_sonda import ubicar
+    from .ingesta_ecom_api import EcomApiClient
+    cliente = EcomApiClient()
+
+    def existe(orden: str, dia: date) -> bool | None:
+        try:
+            return any(ubicar(cliente, orden, d) is not None for d in (dia, dia + timedelta(days=1), dia - timedelta(days=1)))
+        except Exception:  # noqa: BLE001 -- sin credenciales / Ecom caído: no se decide nada
+            return None
+    return existe
+
+
+def simular(db: Session, filas_sheet: list[dict], desde: date | None = None, hasta: date | None = None, ecom_existe=None, hoy: date | None = None) -> dict:
+    """SOLO LECTURA (no escribe en el ERP ni en el Sheet): arma el plan fila por fila del Sheet.
+    `ecom_existe(orden, fecha) -> True/False/None` (solo lectura en Ecom): una orden del Sheet que no está en el ERP y TAMPOCO en Ecom se excluye igual que las reembolsadas con el motivo
+    «No existe en Ecom, probable cancelada»; si Ecom no se pudo consultar (None) o se pasó el tope, queda en «no están en el ERP» sin tocar."""
+    from datetime import timedelta
+    limite_fecha = (hoy or date.today()) - timedelta(days=DIAS_DE_GRACIA_ECOM)
+    verificadas = 0
     ventas = db.query(VentaEcom).all()
     por_orden: dict[str, list[VentaEcom]] = {}
     for v in ventas:
@@ -130,8 +153,22 @@ def simular(db: Session, filas_sheet: list[dict], desde: date | None = None, has
                     if nuevo and nuevo != actual:
                         valores[col] = nuevo
         elif not vs:
-            no_esta.append({**base, "motivo": "la orden no existe en el ERP: no se toca (consultar en Ecom con /ecom-venta-ml)", "costo_cero": (f["costo"] or 0) == 0})
-            continue
+            if f["excluida_actual"] == MOTIVO_NO_EXISTE:                      # ya marcada y sigue sin existir en el ERP: nada para hacer (si apareciera en el ERP entra por la rama de abajo)
+                ignoradas += 1
+                continue
+            existe = None
+            if ecom_existe is not None and f["fecha"] and f["fecha"] <= limite_fecha and verificadas < TOPE_VERIFICACIONES_ECOM:
+                existe = ecom_existe(f["orden"], f["fecha"])
+                verificadas += 1
+            if existe is False:
+                accion, motivo = "excluir", MOTIVO_NO_EXISTE
+                valores[COL_EXCLUIDA] = motivo
+                rent_sale = f["rentabilidad"]
+            else:
+                texto = ("está en Ecom y falta en el ERP: no se toca (cargarla con Rechequeo → Agregar)" if existe else
+                         "no existe en el ERP y no se pudo verificar en Ecom: no se toca (consultar con /ecom-venta-ml)")
+                no_esta.append({**base, "motivo": texto, "en_ecom": existe, "costo_cero": (f["costo"] or 0) == 0})
+                continue
         else:
             motivo = motivo_erp(v)
             if motivo is not None:
@@ -383,6 +420,19 @@ def estado(db_factory=sesion) -> dict:
 
 
 # ───────────────────────── endpoints ─────────────────────────
+def _ecom_seguro():
+    try:
+        return ecom_existe_real()
+    except Exception:  # noqa: BLE001 -- sin credenciales de Ecom: el cierre sigue sin verificar
+        return None
+
+
+def _ecom_para_simular(j: dict):
+    f = _ecom_seguro()
+    j["log"].append("Verificación en Ecom (solo lectura) activa." if f else "No se pudo preparar la consulta a Ecom: las órdenes que no están en el ERP quedan sin verificar.")
+    return f
+
+
 def _job_simular(job_id: str, desde: date | None, hasta: date | None) -> None:
     j = _simulaciones[job_id]
     try:
@@ -391,7 +441,7 @@ def _job_simular(job_id: str, desde: date | None, hasta: date | None) -> None:
         filas = leer_sheet(hoja)
         j["log"].append(f"Sheet: {len(filas)} filas con orden. Leyendo el ERP...")
         with sesion() as db:
-            res = simular(db, filas, desde, hasta)
+            res = simular(db, filas, desde, hasta, ecom_existe=_ecom_para_simular(j))
             db.rollback()
         j.update(status="done", result=res, en=time.time())
         j["log"].append(f"Listo: {res['resumen']['filas_que_cambian']} filas del Sheet cambian.")
@@ -509,7 +559,7 @@ def mantener_al_dia(hoja_fn=None, db_factory=sesion, sincrono: bool = False, agr
     hoja = hoja_fn()
     filas = leer_sheet(hoja)
     with db_factory() as db:
-        res = simular(db, filas)
+        res = simular(db, filas, ecom_existe=_ecom_seguro())
         lote = preparar_lote(db, res["plan"])
         total = conteo_lote(db, lote)["total"]
         db.commit()

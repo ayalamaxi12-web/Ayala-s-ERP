@@ -179,6 +179,7 @@ def test_exclusion_mutua_y_auto_apagado(monkeypatch, datos):
     monkeypatch.delenv("CIERRE_ERP_SHEET_AUTO", raising=False)
     assert C.mantener_al_dia()["status"] == "apagada"
     monkeypatch.setenv("CIERRE_ERP_SHEET_AUTO", "1")
+    monkeypatch.setattr(C, "_ecom_seguro", lambda: None)             # sin red en los tests
     hoja, _ = _hoja(SHEET)
     r = C.mantener_al_dia(lambda: hoja, _factory(datos), sincrono=True, agregar_corriendo=lambda: False)
     assert r["status"] == "started" and hoja.ws.filas[0][hoja.ws.cab.index("Excluida en ERP")] == "Reembolsado"
@@ -189,3 +190,34 @@ def test_canal_externo_en_la_ingesta_queda_sin_costo(db_session):
     from rentabilidad.persistencia import es_canal_externo, facturacion_canal_externo_cuenta
     assert es_canal_externo(" MP_External_Reference ") and not es_canal_externo("Mercadolibre")
     assert facturacion_canal_externo_cuenta(db_session) is True                                  # por defecto cuenta (sin decidir)
+
+
+def test_orden_que_no_existe_en_ecom_ni_en_el_erp_se_excluye_como_probable_cancelada(datos):
+    hoja, i = _hoja(SHEET + [("78", "Mercadolibre", "Cobrado", "Entregada", 700, 50)])
+    consultas = []
+
+    def ecom(orden, dia):
+        consultas.append(orden)
+        return {"77": False, "78": True}[orden]
+    r = C.simular(datos, C.leer_sheet(hoja), ecom_existe=ecom, hoy=date(2026, 12, 29))
+    p = next(x for x in r["plan"] if x["numero_orden"] == "77")
+    assert p["accion"] == "excluir" and p["motivo"] == "No existe en Ecom, probable cancelada" and p["valores"] == {"Excluida en ERP": "No existe en Ecom, probable cancelada"}
+    assert r["resumen"]["por_motivo"]["No existe en Ecom, probable cancelada"]["facturacion"] == -500          # deja de contar igual que una reembolsada
+    assert [x["numero_orden"] for x in r["no_esta_en_erp"]] == ["78"] and r["no_esta_en_erp"][0]["en_ecom"] is True        # está en Ecom: falta cargarla, no se excluye
+    assert sorted(consultas) == ["77", "78"] and "SIMULACIÓN" in r["informe"]
+    lote = C.preparar_lote(datos, r["plan"])
+    datos.commit()
+    C.aplicar_tanda(_factory(datos), hoja, lote, 100)
+    k = hoja.ws.cab.index("Excluida en ERP")
+    assert hoja.ws.filas[6][k] == "No existe en Ecom, probable cancelada" and hoja.ws.filas[6][i["Precio Final"]] == 500 and hoja.ws.filas[7][k] == ""
+    n = len(consultas)
+    r2 = C.simular(datos, C.leer_sheet(hoja), ecom_existe=ecom, hoy=date(2026, 12, 29))
+    assert [x for x in r2["plan"] if x["numero_orden"] == "77"] == [] and consultas.count("77") == 1 and len(consultas) == n + 1      # ya marcada: no se vuelve a consultar
+
+
+def test_sin_verificacion_de_ecom_o_muy_reciente_no_se_excluye(datos):
+    hoja, _ = _hoja(SHEET)
+    assert "77" not in {x["numero_orden"] for x in C.simular(datos, C.leer_sheet(hoja))["plan"]}                       # sin Ecom: queda en «no están en el ERP»
+    assert "77" not in {x["numero_orden"] for x in C.simular(datos, C.leer_sheet(hoja), ecom_existe=lambda o, d: None, hoy=date(2026, 12, 29))["plan"]}   # Ecom no respondió
+    r = C.simular(datos, C.leer_sheet(hoja), ecom_existe=lambda o, d: False, hoy=date(2026, 12, 11))                      # la fecha es de hace 1 día: dentro de la gracia
+    assert "77" not in {x["numero_orden"] for x in r["plan"]} and [x["numero_orden"] for x in r["no_esta_en_erp"]] == ["77"]
