@@ -38,3 +38,6 @@ La acreditación de MP escribe en la misma planilla (`/mp-acreditacion`, escritu
 - se niega a empezar si hay una corrida de acreditación en curso (`mp_acreditacion.estado()["corriendo"]`) y la acreditación se niega a empezar mientras la corrección escribe;
 - se hace en una ventana en que la acreditación esté detenida;
 - escribe por lotes, igual que ella, y deja el resultado persistido.
+
+## Adenda 29/12/2026 — «ya en 0 en el ERP» no alcanza: también hay que mirar el Sheet
+`ya_en_0` miraba solo el ERP. Ahora el Simular lee el Sheet (solo lectura) y separa «ya en 0 en ERP y en Sheet» de «ya en 0 en el ERP, pendiente en el Sheet» (`sheet_pendiente`, también para órdenes fuera del censo con monto exacto 4491/6291/8091/8990 en el Sheet). Aplicar escribe solo el Sheet (envío, SIN IVA, IVA recuperable, Neto, rentabilidad, USD y %) con el valor anterior en `correccion_costo_envio` (`detalle.tipo = sheet_pendiente`); el ERP no cambia. `candidatas_por_monto_fuera_del_censo` lista (sin aplicar) las de ML con el ERP todavía en un monto exacto de Flex y sin tipo logístico confirmado. `?incluir=1460157,...` suma a «se corrigen» las «recalcular desde Ecom» que Maxx confirme.
