@@ -720,3 +720,6 @@ Corrección de la decisión del 17/11 (#187): el motor aplicaba ÷ 1,21 por fech
 
 ## Adenda 2026-12-29 — Web y MERCADOECOMSA también dividen ÷ 1,21
 Maxx verificó contra el Sheet que la comisión web es el cargo real de Mercado Pago con IVA incluido (orden 1446197: $57.091,29 = $33.982,91 + $23.108,38 de MP, al centavo). `calculators.canal_divide_cargos` pasa a dividir comisión y envío (con las cuotas, que ya están dentro de la comisión) en Mercado Libre IT/MT, Web (Woocommerce) y MERCADOECOMSA; las retenciones no son parte de la comisión y no se tocan. Frávega sigue sin dividir; Megatone y OnCity, sin tocar. La reexpresión de IVA (Simular por mes, mismo esquema que ML) alcanza a esas filas.
+
+## Adenda 2026-12-29 — Flex: simular solo la cola nueva
+`POST /correccion-costo-envio-flex/simular?desde=YYYY-MM-DD` arma el plan solo con las órdenes de esa fecha en adelante (p. ej. las que entraron después del censo). Sin `desde` simula todo, como antes. Sigue siendo solo lectura; Aplicar usa el lote del plan simulado.

@@ -65,11 +65,13 @@ def calcular_nuevo(calc: RentabilidadEcomCalculator, v) -> dict:
     return {"neto": r.neto, "rentabilidad": r.rentabilidad, "pct": r.pct_rentabilidad}
 
 
-def simular(db: Session, censo: dict, hoja_numeros: set | None = None) -> dict:
-    """Arma el plan SIN escribir nada. `hoja_numeros`: números de orden del Sheet (None = no se pudo leer)."""
+def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: date | None = None) -> dict:
+    """Arma el plan SIN escribir nada. `hoja_numeros`: números de orden del Sheet (None = no se pudo leer). `desde`: solo órdenes con fecha de venta >= esa fecha (None = todas)."""
     ss = ordenes_self_service(censo)
     ya = {r.numero_orden for r in db.query(CorreccionCostoEnvio).filter(CorreccionCostoEnvio.estado == "completa").all()}
     todas = db.query(VentaEcom).all()
+    if desde is not None:
+        todas = [v for v in todas if v.fecha_creacion_venta and v.fecha_creacion_venta >= desde]
     calc = RentabilidadEcomCalculator(db)
     corregir, a_mano, recalcular = [], [], []
     descartadas: dict = {}
@@ -331,7 +333,7 @@ def estado(db_factory=sesion) -> dict:
 
 
 # ───────────────────────── endpoints ─────────────────────────
-def _job_simular(job_id: str) -> None:
+def _job_simular(job_id: str, desde: date | None = None) -> None:
     j = _simulaciones[job_id]
     try:
         import ml_censo_envio
@@ -344,7 +346,7 @@ def _job_simular(job_id: str) -> None:
         except Exception as e:  # noqa: BLE001
             j["log"].append(f"No se pudo leer el Sheet ({type(e).__name__}): la simulación es solo del ERP.")
         with sesion() as db:
-            res = simular(db, censo, numeros)
+            res = simular(db, censo, numeros, desde)
             db.rollback()
         j.update(status="done", result=res, en=time.time())
         j["log"].append(f"Listo: {res['resumen']['se_corrigen']} se corrigen.")
@@ -356,14 +358,18 @@ def _job_simular(job_id: str) -> None:
 
 
 @router.post("/simular")
-def ep_simular() -> dict:
-    """Simulación: no escribe nada."""
+def ep_simular(desde: str | None = None) -> dict:
+    """Simulación: no escribe nada. `?desde=YYYY-MM-DD` limita el plan a las órdenes de esa fecha en adelante (cola nueva tras el censo)."""
+    try:
+        d = date.fromisoformat(desde) if desde else None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="desde: fecha YYYY-MM-DD.")
     if _simulando["job"]:
         return {"job_id": _simulando["job"]}
     job_id = f"ccef_{int(time.time() * 1000)}"
     _simulaciones[job_id] = {"status": "running", "log": [], "result": None, "en": time.time()}
     _simulando["job"] = job_id
-    threading.Thread(target=_job_simular, args=(job_id,), daemon=True).start()
+    threading.Thread(target=_job_simular, args=(job_id, d), daemon=True).start()
     return {"job_id": job_id}
 
 
