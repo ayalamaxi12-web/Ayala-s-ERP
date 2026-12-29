@@ -152,6 +152,8 @@ class FilaEcom:
             precio_final=self.precio_final,
             tc=self.tc,
             fecha=self.fecha_creacion,
+            canal=self.canal_de_venta,
+            usuario=self.usuario_integracion,
         )
 
 
