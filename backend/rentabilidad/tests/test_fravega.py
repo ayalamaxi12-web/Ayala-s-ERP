@@ -171,7 +171,7 @@ def test_la_estimacion_usa_la_tasa_y_el_envio_del_sku_y_si_no_la_mediana_de_las_
     db_session.flush()
     db_session.info.pop("_historico_fravega", None)
     c, fee, origen = estimar_fravega(db_session, "sku-a", Decimal("80000"))
-    assert (c, fee, origen) == (Decimal("80000") * Decimal("0.284"), Decimal("6159"), "historial del SKU")
+    assert (c, fee, origen) == (Decimal("80000") * Decimal("0.284"), Decimal("6159"), "última orden liquidada del SKU")
     c2, fee2, origen2 = estimar_fravega(db_session, "SKU-NUEVO", Decimal("80000"))
     assert origen2 == "promedio ponderado de las órdenes liquidadas" and c2 == Decimal("80000") * Decimal("0.284") and fee2 == Decimal("6159")
 

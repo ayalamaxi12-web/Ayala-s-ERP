@@ -334,6 +334,7 @@ def construir_venta_ecom(
         pct_rentabilidad=resultado.pct_rentabilidad if resultado else None,
         orden_externa=fila.orden_externa,
         origen_comision=fila.origen_comision,
+        fuente_cargos=fila.fuente_cargos,
         observacion=fila.observacion,
         es_full=fila.es_full,
         unidades=fila.unidades,
@@ -373,6 +374,7 @@ class ComisionFravega:
     costo_envio: Decimal
     origen: str
     observacion: str | None
+    fuente: str | None = None
 
 
 def _historico_fravega(db: Session) -> dict:
@@ -385,7 +387,7 @@ def _historico_fravega(db: Session) -> dict:
     from statistics import median
     from .pricing_pm import norm_sku
 
-    de_orden = {v.orden_externa: (norm_sku(v.skus_vendidos), v.precio_final)
+    de_orden = {v.orden_externa: (norm_sku(v.skus_vendidos), v.precio_final, v.fecha_creacion_venta or date.min, v.numero_orden)
                 for v in db.query(VentaEcom).filter(VentaEcom.orden_externa.isnot(None)).all() if v.skus_vendidos and "," not in v.skus_vendidos}
     por_orden: dict[str, list[Decimal]] = {}
     for f in db.query(LiquidacionFravega).all():
@@ -395,38 +397,55 @@ def _historico_fravega(db: Session) -> dict:
     tasas: dict[str, list[Decimal]] = {}
     fees: dict[str, list[Decimal]] = {}
     suma_comision, suma_precio = Decimal(0), Decimal(0)           # promedio PONDERADO por Precio Final (cada orden pesa lo que vendió): mezcla real de planes de cuotas
+    ultima_tasa: dict[str, tuple] = {}          # sku → ((fecha de compra, n.º de orden), tasa, orden): la ÚLTIMA orden liquidada por fecha de compra (Maxx, 29/12/2026: acierta 99 % con 979 operaciones)
+    ultimo_fee: dict[str, tuple] = {}
     for orden, (comision, fee) in por_orden.items():
         if orden not in de_orden:
             continue
-        sku, pf = de_orden[orden]
+        sku, pf, fecha, numero = de_orden[orden]
+        clave = (fecha, numero)
         if comision > 0 and pf and pf > 0:
             tasas.setdefault(sku, []).append(comision / pf)
             suma_comision += comision
             suma_precio += pf
+            if sku not in ultima_tasa or clave > ultima_tasa[sku][0]:
+                ultima_tasa[sku] = (clave, comision / pf, orden)
         if fee > 0:
             fees.setdefault(sku, []).append(fee)
-    media = lambda xs: sum(xs, Decimal(0)) / len(xs)
+            if sku not in ultimo_fee or clave > ultimo_fee[sku][0]:
+                ultimo_fee[sku] = (clave, fee, orden)
     todas_tasas, todos_fees = [t for xs in tasas.values() for t in xs], [x for xs in fees.values() for x in xs]
-    cache = {"tasa_sku": {k: media(v) for k, v in tasas.items()}, "fee_sku": {k: media(v) for k, v in fees.items()},
+    cache = {"tasa_sku": {k: v[1] for k, v in ultima_tasa.items()}, "fee_sku": {k: v[1] for k, v in ultimo_fee.items()},
+             "ultima_orden_sku": {k: {"orden": v[2], "fecha": v[0][0].isoformat() if v[0][0] != date.min else None} for k, v in ultima_tasa.items()},
              "tasa_general": (suma_comision / suma_precio) if suma_precio > 0 else None, "fee_general": Decimal(str(median(todos_fees))) if todos_fees else None}
     db.info["_historico_fravega"] = cache
     return cache
 
 
-def estimar_fravega(db: Session, sku: str | None, precio_final: Decimal) -> tuple[Decimal, Decimal, str]:
+def estimar_fravega(db: Session, sku: str | None, precio_final: Decimal, fecha: date | None = None) -> tuple[Decimal, Decimal, str]:
     """Comisión y fee logístico ESTIMADOS (sin IVA extra) de una orden de Frávega que todavía no tiene la liquidación real, con el plan y el envío de ese SKU
-    (aprobado por Maxx, 2026-10-30). Orden de preferencia: historia del SKU → promedio PONDERADO de todas las órdenes liquidadas → `fravega_comision_promedio` (28,7 %, quincena 1-15/12: 122 ventas al 25,6 %, 30 al 31,6 % y 30 al 15 %; Maxx, 29/12/2026) y el fee logístico por defecto del motor. Devuelve (comisión, fee, de dónde salió)."""
+    (aprobado por Maxx, 2026-10-30). Orden de preferencia: tabla de planes del SKU (`fravega_plan_sku`, editable) → ÚLTIMA orden liquidada del SKU por fecha de compra → promedio PONDERADO de todas las órdenes liquidadas →
+    `fravega_comision_promedio` (28,7 %, quincena 1-15/12: 122 ventas al 25,6 %, 30 al 31,6 % y 30 al 15 %; Maxx, 29/12/2026) y el fee logístico por defecto del motor. Devuelve (comisión, fee, de dónde salió)."""
     from .pricing_pm import norm_sku
 
     h = _historico_fravega(db)
     clave = norm_sku(sku) if sku else ""
-    if clave in h["tasa_sku"]:
-        tasa, origen = h["tasa_sku"][clave], "historial del SKU"
+    plan = None
+    if clave:
+        from .fravega_planes import plan_vigente
+        plan = plan_vigente(db, clave, fecha)
+    if plan is not None:
+        base = plan.comision_base if plan.comision_base is not None else _tasa(db, "fravega_comision_base")
+        tasa, origen = base + plan.financiera, f"tabla de planes del SKU (desde {plan.vigente_desde:%d/%m/%Y})"
+    elif clave in h["tasa_sku"]:
+        tasa, origen = h["tasa_sku"][clave], "última orden liquidada del SKU"
     elif h["tasa_general"] is not None:
         tasa, origen = h["tasa_general"], "promedio ponderado de las órdenes liquidadas"
     else:
         tasa, origen = (db.get(ParametroTasa, "fravega_comision_promedio").valor if db.get(ParametroTasa, "fravega_comision_promedio") else Decimal("0.287")), "promedio ponderado de la quincena 1-15/12 (28,7 %)"
-    if clave in h["fee_sku"]:
+    if plan is not None and plan.fee_logistico is not None:
+        fee = plan.fee_logistico
+    elif clave in h["fee_sku"]:
         fee = h["fee_sku"][clave]
     elif h["fee_general"] is not None:
         fee = h["fee_general"]
@@ -436,7 +455,32 @@ def estimar_fravega(db: Session, sku: str | None, precio_final: Decimal) -> tupl
     return precio_final * tasa, fee, origen
 
 
-def comision_fravega(db: Session, orden_externa: str | None, precio_final: Decimal, sku: str | None = None) -> ComisionFravega:
+def fuente_estimacion(origen: str) -> str:
+    """Texto de «Criterio de cargos» de una comisión ESTIMADA de Frávega (el `origen` lo devuelve `estimar_fravega`)."""
+    o = (origen or "").lower()
+    if o.startswith("tabla"):
+        return "tabla de planes del SKU" + origen[len("tabla de planes del SKU"):]
+    if o.startswith("última") or o.startswith("ultima") or o.startswith("historial"):
+        return "última liquidada del SKU"
+    if "base + plan" in o:
+        return "25,6% por defecto (estimado)"
+    if "28,7" in o:
+        return "estimado por promedio (28,7 % por defecto)"
+    return "estimado por promedio"
+
+
+def fuente_liquidacion(db: Session, orden_externa: str) -> str:
+    """«liquidación real (quincena 01/12–15/12/2026)» con el rango de la liquidación más reciente que trae la orden; la API de Seller Center («próxima liquidación») se rotula aparte."""
+    filas = db.query(LiquidacionFravega).filter(LiquidacionFravega.orden == orden_externa).all()
+    if not filas:
+        return "liquidación real"
+    f = max(filas, key=lambda x: (x.liquidacion_hasta, x.liquidacion_desde))
+    if (f.archivo or "") == ARCHIVO_PROXIMA_LIQUIDACION:
+        return "liquidación real (próxima liquidación, Seller Center)"
+    return f"liquidación real (quincena {f.liquidacion_desde:%d/%m}–{f.liquidacion_hasta:%d/%m/%Y})"
+
+
+def comision_fravega(db: Session, orden_externa: str | None, precio_final: Decimal, sku: str | None = None, fecha: date | None = None) -> ComisionFravega:
     """Única regla de comisión/fee de Frávega — la usan tanto el armado de
     filas (`resolver_comision_fravega`) como la carga de una liquidación
     sobre ventas ya guardadas (`aplicar_liquidacion_fravega`), para que
@@ -458,7 +502,7 @@ def comision_fravega(db: Session, orden_externa: str | None, precio_final: Decim
     liquidada = liquidacion_neta_fravega(db, orden_externa) if orden_externa else None
     if liquidada is not None and not liquidada.cancelada:
         return ComisionFravega(
-            liquidada.comision * mas_iva, liquidada.fee_logistico * mas_iva, ORIGEN_COMISION_LIQUIDACION_FRAVEGA, None,
+            liquidada.comision * mas_iva, liquidada.fee_logistico * mas_iva, ORIGEN_COMISION_LIQUIDACION_FRAVEGA, None, fuente_liquidacion(db, orden_externa),
         )
     if liquidada is not None:
         observacion = OBSERVACION_CANCELADA_EN_FRAVEGA
@@ -466,8 +510,8 @@ def comision_fravega(db: Session, orden_externa: str | None, precio_final: Decim
         observacion = OBSERVACION_FRAVEGA_SIN_ORDEN
     else:
         observacion = None
-    comision_est, fee_est, _origen = estimar_fravega(db, sku, precio_final)
-    return ComisionFravega(comision_est * mas_iva, fee_est * mas_iva, ORIGEN_COMISION_ESTIMADO_FRAVEGA, observacion)
+    comision_est, fee_est, _origen = estimar_fravega(db, sku, precio_final, fecha)
+    return ComisionFravega(comision_est * mas_iva, fee_est * mas_iva, ORIGEN_COMISION_ESTIMADO_FRAVEGA, observacion, fuente_estimacion(_origen))
 
 
 def _tasa(db: Session, nombre: str) -> Decimal:
@@ -491,10 +535,10 @@ def resolver_comision_fravega(db: Session, fila: FilaEcom) -> FilaEcom:
         return replace(fila, comision_venta=fila.precio_final * _tasa(db, "oncity_comision_estimada") * mas_iva)
     if fila.origen_comision not in (ORIGEN_COMISION_ESTIMADO_FRAVEGA, ORIGEN_COMISION_LIQUIDACION_FRAVEGA):
         return fila
-    c = comision_fravega(db, fila.orden_externa, fila.precio_final, _primer_sku(fila.skus_vendidos) if "," not in fila.skus_vendidos else None)
+    c = comision_fravega(db, fila.orden_externa, fila.precio_final, _primer_sku(fila.skus_vendidos) if "," not in fila.skus_vendidos else None, fila.fecha_creacion)
     return replace(
         fila, comision_venta=c.comision, costo_envio=c.costo_envio,
-        origen_comision=c.origen, observacion=c.observacion or fila.observacion,
+        origen_comision=c.origen, observacion=c.observacion or fila.observacion, fuente_cargos=c.fuente,
     )
 
 
@@ -779,9 +823,9 @@ def _reaplicar_ventas(db: Session, ordenes: list[str], resultado: "ResultadoLiqu
     con_venta = set()
     for venta in ventas:
         con_venta.add(venta.orden_externa)
-        c = comision_fravega(db, venta.orden_externa, venta.precio_final, venta.skus_vendidos if venta.skus_vendidos and "," not in venta.skus_vendidos else None)
+        c = comision_fravega(db, venta.orden_externa, venta.precio_final, venta.skus_vendidos if venta.skus_vendidos and "," not in venta.skus_vendidos else None, venta.fecha_creacion_venta)
         venta.comision_venta, venta.costo_envio = c.comision, c.costo_envio
-        venta.origen_comision, venta.observacion = c.origen, c.observacion
+        venta.origen_comision, venta.observacion, venta.fuente_cargos = c.origen, c.observacion, c.fuente
         if venta.rentabilidad is not None:  # las incidencias de costo no se calculan
             recalcular_venta_ecom(db, venta)
         if c.observacion == OBSERVACION_CANCELADA_EN_FRAVEGA:

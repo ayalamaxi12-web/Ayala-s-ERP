@@ -289,6 +289,7 @@ class VentaEcom(Base):
     # en Ecom — posible desync, no se fuerza).
     orden_externa: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     origen_comision: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    fuente_cargos: Mapped[str | None] = mapped_column(String(90), nullable=True)      # Frávega: fuente de la comisión y el fee (columna «Criterio de cargos» del Sheet)
     # Criterio de comisión y envío de ESTA venta: True = sin IVA (÷ 1,21) aunque sea anterior al 18/11/2026 (histórico reexpresado, ver `correccion_iva_cargos`); None = decide la fecha.
     cargos_sin_iva: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     observacion: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -1001,6 +1002,27 @@ class CorreccionCostoEnvio(Base):
     valores_sheet_viejos: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
     detalle: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
     error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class FravegaPlanSku(Base):
+    """Plan de cuotas de una publicación de Frávega con vigencia desde una fecha (`fravega_plan_sku`), editable por Maxx desde el ERP (o leído del Seller Center). Tiene prioridad sobre la última orden
+    liquidada del SKU al estimar la comisión y el fee de una orden SIN liquidación. Comisión = `comision_base` (si es None, el parámetro `fravega_comision_base`) + `financiera`; `fee_logistico` None = el del SKU / general.
+    Valores como fracción (0,15 = 15 %). `origen`: manual | seller_center."""
+
+    __tablename__ = "fravega_plan_sku"
+    __table_args__ = (UniqueConstraint("sku", "vigente_desde", name="uq_fravega_plan_sku"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    sku: Mapped[str] = mapped_column(String(64), index=True)
+    vigente_desde: Mapped[date] = mapped_column(Date)
+    comision_base: Mapped[Decimal | None] = mapped_column(Numeric(8, 5), nullable=True)
+    financiera: Mapped[Decimal] = mapped_column(Numeric(8, 5), default=Decimal(0))
+    fee_logistico: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    origen: Mapped[str] = mapped_column(String(16), default="manual")
+    plan_nombre: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    nota: Mapped[str | None] = mapped_column(String(200), nullable=True)
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
