@@ -406,6 +406,10 @@ query BuscarIds($page: Int, $start: Int!, $end: Int!, $tab: ID, $filters: [FindF
 """
 
 _LOGISTIC_TYPE_FULFILLMENT = "fulfillment"
+_LOGISTIC_TYPE_FLEX = "self_service"
+# Respaldo de ÚLTIMO recurso (solo si no se pudo saber el tipo logístico): montos de Costo Envio que el censo por tipo logístico (PR #245/#246) mostró 100% self_service (3.558 filas de la escalera +
+# ~11 de 8.990, sin excepciones) y que ningún otro tipo de envío tiene.
+MONTOS_FLEX_EXACTOS = (Decimal("4491"), Decimal("6291"), Decimal("8091"), Decimal("8990"))
 
 # `findSettings.tabs.options` real (2026-08-12): active/closed/draft/
 # inactive/trash.
@@ -497,18 +501,18 @@ def _buscar_ordenes_de_tab(
     return ordenes
 
 
-def _ids_fulfillment_de_tab(cliente: EcomApiClient, desde: date, hasta: date, tab: str, limite_dias: int) -> set[str]:
+def _ids_fulfillment_de_tab(cliente: EcomApiClient, desde: date, hasta: date, tab: str, limite_dias: int, tipo: str = "fulfillment") -> set[str]:
     """Ids de órdenes con `logistic_type=fulfillment` (ML Full) en `[desde,
     hasta]` — mismo algoritmo de partición que `_buscar_ordenes_de_tab`
     (límite de días + techo de conteo), pero solo pide `id` (consulta
     liviana) porque acá no hace falta traducir la orden completa, solo
     saber cuáles son Full."""
-    filtro = [{"filter": "logistic_type", "values": [_LOGISTIC_TYPE_FULFILLMENT]}]
+    filtro = [{"filter": "logistic_type", "values": [tipo]}]
 
     if (hasta - desde).days + 1 > limite_dias:
         mitad = _mitad_de_rango(desde, hasta)
-        return _ids_fulfillment_de_tab(cliente, desde, mitad, tab, limite_dias) | _ids_fulfillment_de_tab(
-            cliente, mitad + timedelta(days=1), hasta, tab, limite_dias
+        return _ids_fulfillment_de_tab(cliente, desde, mitad, tab, limite_dias, tipo) | _ids_fulfillment_de_tab(
+            cliente, mitad + timedelta(days=1), hasta, tab, limite_dias, tipo
         )
 
     variables = {"start": _unix(desde), "end": _unix_fin_de_dia(hasta), "tab": tab, "filters": filtro, "page": 1}
@@ -518,8 +522,8 @@ def _ids_fulfillment_de_tab(cliente: EcomApiClient, desde: date, hasta: date, ta
 
     if resultado["pageInfo"]["count"] >= _TECHO_CONTEO_CONFIABLE and desde != hasta:
         mitad = _mitad_de_rango(desde, hasta)
-        return _ids_fulfillment_de_tab(cliente, desde, mitad, tab, limite_dias) | _ids_fulfillment_de_tab(
-            cliente, mitad + timedelta(days=1), hasta, tab, limite_dias
+        return _ids_fulfillment_de_tab(cliente, desde, mitad, tab, limite_dias, tipo) | _ids_fulfillment_de_tab(
+            cliente, mitad + timedelta(days=1), hasta, tab, limite_dias, tipo
         )
 
     ids = {o["id"] for o in primera_pagina}
@@ -531,6 +535,15 @@ def _ids_fulfillment_de_tab(cliente: EcomApiClient, desde: date, hasta: date, ta
             break
         ids.update(o["id"] for o in lote)
         pagina += 1
+    return ids
+
+
+def ids_flex(cliente: EcomApiClient, desde: date, hasta: date, limite_dias: int) -> set[str]:
+    """Ids de órdenes con `logistic_type=self_service` (ML Flex) del período: MISMA consulta liviana y mismo filtro que Full, una sola vez por período. Es la fuente más barata del tipo
+    logístico (Ecom ya lo sabe; no hace falta consultar ML envío por envío)."""
+    ids: set[str] = set()
+    for tab in _TABS_QUE_PARTICIPAN:
+        ids |= _ids_fulfillment_de_tab(cliente, desde, hasta, tab, limite_dias, _LOGISTIC_TYPE_FLEX)
     return ids
 
 
@@ -733,30 +746,33 @@ def _comision_mercado_pago(orden: dict) -> Decimal:
     return sum((_decimal(p.get("totalFeeAmount")) for p in (orden.get("payments") or [])), Decimal(0))
 
 
-def _costo_envio_mercadolibre(orden: dict, es_full: bool) -> Decimal:
-    """Lo que realmente paga el vendedor por el envío (decisión de Maxx,
-    2026-09-27: "lo que realmente paga el cliente o yo"):
+def _costo_envio_ml_detalle(orden: dict, es_full: bool, es_flex: bool | None = None) -> tuple[Decimal, str]:
+    """(Costo Envio, regla que lo decidió). `es_flex`: True = el envío es `self_service` (Flex), False = no lo es, None = no se pudo saber el tipo logístico.
 
-    1. Si MP cobró envío al vendedor (`charges_details` tipo `shipping`):
-       ese cargo menos lo que pagó el comprador (`Shipping.cost`) — ML le
-       cobra al vendedor el envío completo y le reintegra dentro del pago
-       la parte del comprador. Ej. real: 1387297 cargo 11748,89, comprador
-       5608,89 → 6140, igual a la planilla.
-    2. Si MP no cobró envío y es Full: 0 (ML no le cobró nada al vendedor).
-    3. Si no, `listCost - cost` (el envío se factura aparte de MP).
-
-    Verificado 2026-09-27: coincide con la planilla de Maxx en las 527
-    órdenes ML del 01/06/2026. Reemplaza al umbral de $33.000 por unidad
-    en Full (regla anterior), que fallaba en 1387192: 6 × $6.002,50 en Full
-    donde MP sí cobró `shp_fulfillment` $10.050."""
+    0. Flex (`logistic_type = self_service`): 0 SIEMPRE, también cuando MP no cobró envío y no es Full (`listCost − cost`). ML no le cobra el envío al vendedor (la venta muestra comisión, costo fijo y
+       una «Bonificación por envío» a favor; la bonificación se trata a fin de mes, no por orden). El `listCost` es la tarifa de lista de ML, no un cargo. No se toca cross_docking ni fulfillment (cargos reales).
+    1. Si MP cobró envío al vendedor (`charges_details` tipo `shipping`): ese cargo menos lo que pagó el comprador (`Shipping.cost`). Ej. real: 1387297 cargo 11748,89, comprador 5608,89 → 6140.
+    2. Si MP no cobró envío y es Full: 0.
+    3. Si no, `listCost - cost` (el envío se factura aparte de MP). Si NO se pudo saber el tipo logístico (`es_flex is None`) y ese valor es exactamente 4491 / 6291 / 8091 / 8990 (100% self_service
+       en el censo), se toma como Flex → 0 (regla `flex_por_monto_exacto`, la ingesta lo deja en el log)."""
     shipping = orden.get("shipping") or {}
     pagado_por_comprador = _decimal(shipping.get("cost"))
+    if es_flex:
+        return Decimal(0), "flex_self_service"
     cargo_envio = _cargos_del_vendedor(orden, "shipping")
     if cargo_envio:
-        return max(cargo_envio - pagado_por_comprador, Decimal(0))
+        return max(cargo_envio - pagado_por_comprador, Decimal(0)), "cargo_mp"
     if es_full:
-        return Decimal(0)
-    return max(_decimal(shipping.get("listCost")) - pagado_por_comprador, Decimal(0))
+        return Decimal(0), "full"
+    valor = max(_decimal(shipping.get("listCost")) - pagado_por_comprador, Decimal(0))
+    if es_flex is None and valor in MONTOS_FLEX_EXACTOS:
+        return Decimal(0), "flex_por_monto_exacto"
+    return valor, "listcost_menos_cost"
+
+
+def _costo_envio_mercadolibre(orden: dict, es_full: bool, es_flex: bool | None = None) -> Decimal:
+    """Lo que realmente paga el vendedor por el envío (decisión de Maxx, 2026-09-27: «lo que realmente paga el cliente o yo»). Reglas y orden en `_costo_envio_ml_detalle`."""
+    return _costo_envio_ml_detalle(orden, es_full, es_flex)[0]
 
 
 # `OrderList.taxTag` real (muestra del 01/06/2026) → factor de "Facturación +
@@ -791,7 +807,8 @@ def _fecha_creacion(created: str | None) -> date | None:
 
 
 def _fila_desde_orden(
-    orden: dict, tc: Decimal, canales: dict[str, str], estados_pago: dict[str, str], ids_full: set[str] = frozenset(), respaldo_costo: dict | None = None
+    orden: dict, tc: Decimal, canales: dict[str, str], estados_pago: dict[str, str], ids_full: set[str] = frozenset(), ids_flex_: set[str] | None = None,
+    reglas_envio: dict | None = None, respaldo_costo: dict | None = None,
 ) -> FilaEcom:
     """Traduce un `Order` de la API a `FilaEcom` — mismas reglas que
     `ingesta_ecom._fila_desde_row` (Postventa fuerza precios a 0, costo <=0
@@ -848,7 +865,9 @@ def _fila_desde_orden(
 
     if owner_code in _OWNERS_MERCADOLIBRE:
         comision = _comision_mercado_pago(orden)
-        costo_envio = _costo_envio_mercadolibre(orden, orden["id"] in ids_full)
+        costo_envio, regla_envio = _costo_envio_ml_detalle(orden, orden["id"] in ids_full, None if ids_flex_ is None else orden["id"] in ids_flex_)
+        if reglas_envio is not None:
+            reglas_envio[regla_envio] = reglas_envio.get(regla_envio, 0) + 1
         origen_comision = ORIGEN_COMISION_API
     elif integracion == _OWNER_INTEGRACION_FRAVEGA:
         comision = Decimal(0)
@@ -936,6 +955,17 @@ class EcomApiAdapter:
         respaldo = self._respaldo_costo()
         if respaldo:
             self._log(f"API Ecom: respaldo de costo por publicación (mapeo manual): {len(respaldo)} publicaciones")
+        try:
+            flex: set[str] | None = ids_flex(self._cliente, desde, hasta, limite_dias)
+            if not flex:      # un período con órdenes de ML y CERO Flex es sospechoso (filtro no soportado): se trata como «tipo desconocido» y rige el respaldo por monto exacto
+                self._log("AVISO: Ecom no devolvió ninguna orden Flex (self_service) para el período: se usa el respaldo por monto exacto 4491/6291/8091/8990")
+                flex = None
+            else:
+                self._log(f"API Ecom: {len(flex)} de ellas Flex (self_service): Costo Envio = 0")
+        except Exception as e:  # noqa: BLE001 -- sin el tipo logístico no se frena la corrida: se usa el respaldo por monto exacto (con log)
+            flex = None
+            self._log(f"AVISO: no se pudo pedir el tipo logístico Flex a Ecom ({type(e).__name__}): se usa el respaldo por monto exacto 4491/6291/8091/8990")
+        reglas_envio: dict = {}
 
         lineas: list[FilaEcom] = []
         excluidas: list[FilaEcom] = []
@@ -943,7 +973,7 @@ class EcomApiAdapter:
         ilegibles: list[tuple[str, str]] = []
         for orden in ordenes:
             try:
-                fila = _fila_desde_orden(orden, tc, canales, estados_pago, fulfillment, respaldo)
+                fila = _fila_desde_orden(orden, tc, canales, estados_pago, fulfillment, flex, reglas_envio, respaldo)
             except Exception as e:  # una orden rara no frena la corrida entera
                 numero = str(orden.get("customOrderId") or orden.get("id") or "?")
                 ilegibles.append((numero, f"{type(e).__name__}: {e}"))
@@ -956,5 +986,9 @@ class EcomApiAdapter:
             else:
                 lineas.append(fila)
 
+        if reglas_envio:
+            self._log("API Ecom: Costo Envio de ML por regla: " + ", ".join(f"{k}={v}" for k, v in sorted(reglas_envio.items())))
+        if reglas_envio.get("flex_por_monto_exacto"):
+            self._log(f"AVISO: {reglas_envio['flex_por_monto_exacto']} órdenes pasaron a Flex SOLO por el monto exacto (no se pudo saber el tipo logístico)")
         return ResultadoIngestaEcom(lineas=lineas, excluidas_por_estado_pago=excluidas, incidencias_costo=incidencias,
                                     ilegibles=ilegibles)

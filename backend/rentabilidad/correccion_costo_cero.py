@@ -276,8 +276,17 @@ def informe(res: dict) -> str:
 
 
 # ───────────────────────── exclusión con otras tareas pesadas ─────────────────────────
+def _flex_corriendo() -> bool:
+    try:
+        from . import correccion_costo_envio_flex
+        return correccion_costo_envio_flex.corriendo()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def corriendo() -> bool:
-    return bool(_estado["corriendo"])
+    """Esta herramienta O la corrección de Costo Envio Flex (las dos escriben en el Sheet y en `venta_ecom`: para las demás tareas pesadas son una sola «escritura del historial»)."""
+    return bool(_estado["corriendo"]) or _flex_corriendo()
 
 
 def bloqueos(agregar_corriendo=lambda: False) -> list[str]:
@@ -297,6 +306,8 @@ def bloqueos(agregar_corriendo=lambda: False) -> list[str]:
         pass
     if agregar_corriendo():
         out.append("hay un «Agregar» del rechequeo corriendo")
+    if _flex_corriendo():
+        out.append("está corriendo la corrección de Costo Envio Flex")
     return out
 
 

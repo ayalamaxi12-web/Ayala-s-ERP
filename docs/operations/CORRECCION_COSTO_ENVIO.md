@@ -1,6 +1,22 @@
-# Corrección futura de «Costo Envio» en el historial (NO aplicada)
+# Corrección de «Costo Envio» de las ventas Flex (self_service)
 
-Propuesta de regla y filas que cambiarían: `GET /ml-costo-envio/estado` (`propuesta.regla_propuesta`, `propuesta.filas_que_cambiarian_por_cuenta`) y pantalla «Costo de envío del Historial». Esta nota fija **cómo** se corregiría el historial cuando se decida aplicar la regla.
+**Estado: implementada** (este documento reemplaza a la nota «corrección futura, NO aplicada» de los PR #244/#245).
+
+## 0. Regla y evidencia
+- Censo por tipo logístico completo (`ml_censo_envio`, PR #245/#246): de 9.258 filas con Costo Envio > 0, 3.569 son `self_service` (Flex) por $28,18M con IVA (IT 2.163 / $17,10M; MT 1.406 / $11,08M). Los montos 4.491, 6.291, 8.091 y 8.990 son 100% self_service y ningún otro monto lo es.
+- En una venta Flex ML no cobra envío al vendedor: solo comisión, costo fijo y una «Bonificación por envío» a favor. El `listCost` es la tarifa de lista, no un cargo. **Regla: `logistic_type = self_service` → Costo Envio = 0.** No se tocan cross_docking ni fulfillment (cargos reales). La bonificación Flex se trata a fin de mes: no hay columna por orden.
+
+## 0.1 Filas nuevas (ingesta) — `rentabilidad/ingesta_ecom_api.py`
+- `_costo_envio_ml_detalle(orden, es_full, es_flex)`: Flex → 0 en todas las ramas (también «MP no cobró y no es Full», que era `listCost − cost`).
+- Fuente del tipo logístico (la más barata): **Ecom ya filtra por `logistic_type`**, igual que para Full: una consulta liviana por período (`ids_flex`, filtro `self_service`), sin consultar ML envío por envío. Si esa consulta falla o devuelve cero órdenes (filtro no soportado) → el tipo es «desconocido» y rige el último recurso: Costo Envio exactamente 4491/6291/8091/8990 (y sin cargo de envío en MP, no Full) → 0, con AVISO en el log de la corrida. Cualquier otro monto no se toca.
+- El log de cada corrida cuenta las órdenes por regla (`flex_self_service`, `flex_por_monto_exacto`, `cargo_mp`, `full`, `listcost_menos_cost`).
+- Quién escribe la columna: solo el ERP (n8n copia `/rentabilidad/reporte/ecom/ventas`). «Agregar» del rechequeo y la pisada de Frávega toman las filas frescas de la ingesta (ya corregida); ninguna otra escritura reemplaza `venta_ecom.costo_envio` de una venta ML guardada (`persistencia.py` solo lo reescribe en Frávega).
+
+## 0.2 Historial — `rentabilidad/correccion_costo_envio_flex.py` (tarjeta en Ventas & Rentabilidad, `/correccion-costo-envio-flex/*`)
+1. **Simular** (no escribe nada): usa el censo guardado en `ml_foto` (orden → envío → tipo) y toma las ventas del ERP con `costo_envio > 0` de órdenes `self_service`. Muestra filas, envío que se quita e impacto en la rentabilidad por cuenta, por mes y por cuenta y mes, más un informe copiable. Aparte: 1460157, 1460159 y 1460160 («recalcular desde Ecom», valor viejo guardado: no se aplican hasta confirmarlo) y las órdenes sin neto («a mano»: primero el costo 0).
+2. **Aplicar** (solo con botón, sobre una simulación de menos de una hora): `costo_envio = 0` + `recalcular_venta_ecom` (la misma función de siempre) y, en el Sheet, solo estas columnas, por «Numero Orden»: Costo Envio, Costo Envio SIN IVA, IVA de cargos recuperable, Neto, Rentabilidad, Rentabilidad USD, % Rentabilidad. Imp ch, IIBB, Costo Total y Costo por Operacion no dependen del envío (se verifica en un test). No se tocan encabezados ni columnas de acreditación MP.
+3. Auditoría y estado en la tabla `correccion_costo_envio` (valores anteriores del ERP y del Sheet por orden), por tandas de 100, con contador, «Frenar» y «Reanudar». Una orden `completa` no se vuelve a tocar.
+4. Exclusión mutua: no corre con acreditación MP, «Agregar», censo, corrección de costo 0 ni otra corrida de ésta, y ninguna de ellas arranca mientras corre.
 
 ## 1. Qué columnas dependen de Costo Envio
 Todas salen de la base (`venta_ecom`) y se exportan como **valores**, no fórmulas (`rentabilidad/export_ventas_ecom.py`, `_fila`). Si la planilla viva tiene fórmulas propias sobre estas columnas hay que revisarlo a mano antes de escribir; el código del repo no las genera.
@@ -16,13 +32,6 @@ Todas salen de la base (`venta_ecom`) y se exportan como **valores**, no fórmul
 | Costo por Operacion Ecom, imp ch, IIBB | los fija el motor; se recalculan junto con el resto, no cambian por el envío salvo que el motor los base en el neto | verificar en el ensayo |
 
 Por eso corregir solo la columna Costo Envio dejaría Neto, Rentabilidad y % Rentabilidad desalineados: el recálculo tiene que hacerse en la base y exportar de nuevo todas las columnas derivadas de esas filas.
-
-## 2. Primero, un ensayo sobre una COPIA del Sheet
-1. Duplicar la planilla (copia completa, con todas las pestañas) y apuntar la herramienta a la copia.
-2. Ensayo de solo informe: por fila, valor actual → valor propuesto, y diferencia en Neto/Rentabilidad/% Rentabilidad. Sin escribir.
-3. Escribir en la copia **solo** las filas cambiadas, buscando cada una por `Numero Orden` (nunca por n.º de fila), sin insertar ni borrar filas ni mover columnas.
-4. Guardar el valor anterior en una columna nueva al final («Costo Envio (anterior)») para poder revertir.
-5. Comparar contra el original: mismas filas, mismo orden, mismos totales salvo las filas cambiadas; recién entonces repetir en la planilla real.
 
 ## 3. No escribir mientras corre la acreditación
 La acreditación de MP escribe en la misma planilla (`/mp-acreditacion`, escritura por lotes cada 200 filas). La corrección:
