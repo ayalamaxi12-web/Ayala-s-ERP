@@ -39,6 +39,7 @@ COL_ESTADO_PAGO, COL_ESTADO_VENTA = "EstadoPago", "EstadoVenta"
 COLS_RENTABILIDAD = ("Rentabilidad", "Rentabilidad USD", "% Rentabilidad")
 MOTIVO_EXTERNO = "Canal externo (mp_external_reference): no es una venta"
 MOTIVO_NO_EXISTE = "No existe en Ecom, probable cancelada"
+ACCION_FECHA = "fecha_a_fecha_real"          # `fechas_sheet`: texto ISO → fecha real en las columnas de fecha (usa este mismo lote / auditoría)
 TOPE_VERIFICACIONES_ECOM = 300
 DIAS_DE_GRACIA_ECOM = 2          # una orden del Sheet de los últimos días puede estar por entrar al ERP: no se la da por inexistente
 ESTADOS_VALIDOS = ("Cobrado", "Cobro Parcial")
@@ -324,6 +325,29 @@ def asegurar_columna(hoja) -> bool:
     return True
 
 
+def _dar_formato_de_fecha(hoja, hechas: list[tuple]) -> None:
+    """Formato de fecha d/m/yyyy a las celdas recién convertidas (agrupadas por columna en tramos de filas contiguas)."""
+    if not hechas:
+        return
+    from gspread.utils import rowcol_to_a1
+    from sheet_seguro import dar_formato_fecha
+    por_col: dict[str, list[int]] = {}
+    for c, fila in hechas:
+        for t in (c.valores_nuevos or {}):
+            por_col.setdefault(t, []).append(fila)
+    rangos = []
+    for t, filas in por_col.items():
+        col = hoja.encabezados.index(t) + 1
+        filas = sorted(set(filas))
+        ini = prev = filas[0]
+        for f in filas[1:] + [None]:
+            if f != (prev + 1 if f is not None else None):
+                rangos.append(f"{rowcol_to_a1(ini, col)}:{rowcol_to_a1(prev, col)}")
+                ini = f
+            prev = f if f is not None else prev
+    dar_formato_fecha(hoja.ws, rangos)
+
+
 def aplicar_tanda(db_factory, hoja, lote: str, n: int, parar=lambda: False) -> dict:
     """Hasta `n` filas pendientes: escribe en el Sheet SOLO las celdas planeadas (columna nueva, EstadoPago, EstadoVenta y, en «sin costo», la rentabilidad), guardando el valor anterior de cada una. El ERP no se toca.
     Reanudable; lo `completa` no se vuelve a tocar. La fila se vuelve a ubicar por «Numero Orden» (si el Sheet se movió) y se verifica antes de escribir."""
@@ -342,7 +366,11 @@ def aplicar_tanda(db_factory, hoja, lote: str, n: int, parar=lambda: False) -> d
             if fila is None:
                 c.estado, c.error = "omitida", "la fila ya no está en el Sheet (o hay varias y ninguna es la planeada)"
                 continue
-            items.append((fila, c.numero_orden, dict(c.valores_nuevos or {})))
+            vals = dict(c.valores_nuevos or {})
+            if c.accion == ACCION_FECHA:                         # fecha real: número de serie (el formato de fecha se da después de escribir)
+                from sheet_seguro import a_serial_fecha
+                vals = {t: a_serial_fecha(x) for t, x in vals.items()}
+            items.append((fila, c.numero_orden, vals))
             por_item.append(c)
         db.commit()
         if items:
@@ -353,6 +381,7 @@ def aplicar_tanda(db_factory, hoja, lote: str, n: int, parar=lambda: False) -> d
                     c.error = f"Sheet: {type(e).__name__}: {str(e)[:150]}"
                 db.commit()
                 return {"procesadas": 0}
+            _dar_formato_de_fecha(hoja, [(c, fila) for c, (fila, o, _) in zip(por_item, items) if c.accion == ACCION_FECHA and (res.get(o) or {}).get("estado") == "escrita"])
             for c, (fila, o, _) in zip(por_item, items):
                 r = res.get(o)
                 if r is None:

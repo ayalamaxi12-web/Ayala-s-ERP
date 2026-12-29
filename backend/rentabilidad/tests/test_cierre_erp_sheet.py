@@ -241,3 +241,55 @@ def test_no_existe_en_ecom_solo_en_ml_it_mt_y_el_resto_se_lista_aparte(datos):
     r = C.simular(datos, C.leer_sheet(hoja), ecom_existe=lambda o, d: consultas.append(o) or False, hoy=date(2026, 12, 29))
     assert [p["numero_orden"] for p in r["plan"] if p["motivo"] == C.MOTIVO_NO_EXISTE] == ["101"] and consultas == ["101"]            # no se consulta lo que no está validado
     assert sorted(d["numero_orden"] for d in r["no_esta_en_erp"] if d.get("revisar_canal")) == ["102", "103"] and r["resumen"]["a_revisar_canal_sin_verificacion"] == 2
+
+
+def test_fechas_de_texto_a_fecha_real_simula_sin_escribir_aplica_con_auditoria_y_formato(datos):
+    from rentabilidad import fechas_sheet as FS
+    from sheet_seguro import a_serial_fecha
+    hoja, i = _hoja([("1", "Mercadolibre", "Cobrado", "Entregada", 1000, 100), ("2", "Mercadolibre", "Cobrado", "Entregada", 1000, 100), ("3", "Mercadolibre", "Cobrado", "Entregada", 1000, 100)])
+    ws = hoja.ws
+    ws.formatos = []
+    ws.batch_format = lambda lista: ws.formatos.extend(x["range"] for x in lista)
+    ws.filas[0][i["FechaCreacionVenta"]], ws.filas[0][i["FechaPago"]] = "2026-12-28", "2026-12-28"          # texto ISO
+    ws.filas[1][i["FechaCreacionVenta"]], ws.filas[1][i["FechaPago"]] = 46380, 46380                         # ya es fecha real
+    ws.filas[2][i["FechaCreacionVenta"]], ws.filas[2][i["FechaPago"]] = "29/12/2026", "hoy"                  # d/m/aaaa en texto y un texto que no se entiende
+    antes = [list(f) for f in ws.filas]
+    r = FS.simular(hoja)
+    assert [p["numero_orden"] for p in r["plan"]] == ["1", "3"] and ws.filas == antes
+    assert r["plan"][0]["valores"] == {"FechaCreacionVenta": "2026-12-28", "FechaPago": "2026-12-28"} and r["plan"][1]["valores"] == {"FechaCreacionVenta": "2026-12-29"}
+    assert r["resumen"]["por_columna"]["FechaCreacionVenta"] == {"texto_iso": 1, "fecha_real": 1, "texto_dmy": 1} and r["otro_texto"][0]["valor"] == "hoy"
+    lote = C.preparar_lote(datos, r["plan"])
+    C.aplicar_tanda(_factory(datos), hoja, lote, 100)
+    assert ws.filas[0][i["FechaCreacionVenta"]] == a_serial_fecha("2026-12-28") and ws.filas[0][i["FechaPago"]] == 46384 and ws.filas[2][i["FechaPago"]] == "hoy" and ws.filas[1][i["FechaPago"]] == 46380
+    c = datos.query(CierreErpSheet).filter_by(lote=lote, numero_orden="1").one()
+    assert c.estado == "completa" and c.valores_sheet_viejos == {"FechaCreacionVenta": "2026-12-28", "FechaPago": "2026-12-28"} and c.accion == C.ACCION_FECHA
+    assert ws.formatos and FS.simular(hoja)["plan"] == []
+
+
+def test_el_erp_escribe_las_fechas_como_fecha_real_al_agregar():
+    from rentabilidad.rechequeo_ecom import HojaSheet
+    cab = ["Numero Orden", "FechaCreacionVenta", "FechaPago", "Canal De Venta"]
+
+    class W:
+        title, row_count, col_count = "R", 10, 4
+
+        def __init__(self):
+            self.escrito, self.formatos = [], []
+
+        def row_values(self, n):
+            return cab
+
+        def col_values(self, i):
+            return ["Numero Orden", "1"]
+
+        def get(self, r):
+            return []
+
+        def update(self, rango, valores, value_input_option=None):
+            self.escrito.append((rango, valores, value_input_option))
+
+        def format(self, rango, fmt):
+            self.formatos.append((rango, fmt["numberFormat"]["pattern"]))
+    ws = W()
+    HojaSheet(ws).agregar([{"Numero Orden": "2", "FechaCreacionVenta": "2026-12-28", "FechaPago": "2026-12-28", "Canal De Venta": "Web"}])
+    assert ws.escrito[0][1] == [["2", 46384, 46384, "Web"]] and ("B3:B3", "d/m/yyyy") in ws.formatos and ("C3:C3", "d/m/yyyy") in ws.formatos

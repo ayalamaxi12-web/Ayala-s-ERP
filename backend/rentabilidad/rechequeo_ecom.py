@@ -29,6 +29,7 @@ from .regimen import periodo_de_rango
 
 HISTORIAL_AUTOMATIZACIONES_ID = os.getenv("RENT_HISTORIAL_SHEET_ID", "1Ps4vx3dhsNZTMYCYXxXnTyLo0XOw65SpAn7QerCltx4")      # «Historial Automatizaciones»
 COL_CLAVE = "Numero Orden"
+COLUMNAS_FECHA = ("FechaCreacionVenta", "FechaPago")      # se escriben como fecha real (número de serie + formato de fecha), no como texto ISO
 COLUMNAS_MP = ("Id Pago MP", "Estado de acreditacion", "Fecha de acreditacion", "Neto liberado", "Neto pendiente", "Monto devuelto", "Ultima verificacion", "Fila duplicada de")      # las escribe `mp_acreditacion`; el rechequeo no las toca
 MUESTRA = 60          # órdenes que se listan en pantalla (el resto solo se cuenta)
 
@@ -62,10 +63,26 @@ class HojaSheet:
     def titulo(self) -> str:
         return self.ws.title
 
+    def _fechas(self, valores: list[list]) -> list[list]:
+        """Las columnas de fecha (`COLUMNAS_FECHA`) se escriben como número de serie (fecha real), no como texto ISO."""
+        from sheet_seguro import a_serial_fecha
+        idx = [i for i, t in enumerate(self.encabezados) if t in COLUMNAS_FECHA]
+        return [[a_serial_fecha(x) if i in idx else x for i, x in enumerate(fila)] for fila in valores]
+
+    def _formato_fecha(self, filas: list[tuple[int, int]]) -> None:
+        """Da formato de fecha a las columnas de fecha de los tramos de filas (primera, última)."""
+        from gspread.utils import rowcol_to_a1
+        from sheet_seguro import dar_formato_fecha
+        rangos = [f"{rowcol_to_a1(a, i + 1)}:{rowcol_to_a1(b, i + 1)}" for a, b in filas for i, t in enumerate(self.encabezados) if t in COLUMNAS_FECHA]
+        dar_formato_fecha(self.ws, rangos)
+
     def agregar(self, filas: list[dict]) -> int:
-        valores = [[f.get(t, "") if f.get(t) is not None else "" for t in self.encabezados] for f in filas]
-        from sheet_seguro import agregar_desde_a
-        return agregar_desde_a(self.ws, valores)          # rango calculado, SIEMPRE desde la columna A (nunca `append_rows` con detección de tabla)
+        valores = self._fechas([[f.get(t, "") if f.get(t) is not None else "" for t in self.encabezados] for f in filas])
+        from sheet_seguro import agregar_desde_a_fila
+        n, k = agregar_desde_a_fila(self.ws, valores)          # rango calculado, SIEMPRE desde la columna A (nunca `append_rows` con detección de tabla)
+        if k:
+            self._formato_fecha([(n, n + k - 1)])
+        return k
 
     def actualizar(self, items: list[tuple[int, dict]]) -> int:
         """PISA las filas indicadas (n.º de fila en el Sheet, valores por título de columna). Por lotes; no agrega ni borra filas."""
@@ -74,12 +91,20 @@ class HojaSheet:
             return 0
         # Las columnas de acreditación de Mercado Pago (las escribe `mp_acreditacion`) NO se pisan: el rango llega hasta la última columna que no es de ellas.
         ultima = max((i + 1 for i, t in enumerate(self.encabezados) if t not in COLUMNAS_MP), default=len(self.encabezados))
-        datos = [{"range": f"{rowcol_to_a1(r, 1)}:{rowcol_to_a1(r, ultima)}", "values": [[f.get(t, "") if f.get(t) is not None else "" for t in self.encabezados]]} for r, f in items]
+        datos = [{"range": f"{rowcol_to_a1(r, 1)}:{rowcol_to_a1(r, ultima)}", "values": self._fechas([[f.get(t, "") if f.get(t) is not None else "" for t in self.encabezados]])} for r, f in items]
         from sheet_seguro import exigir_desde_columna_a
         for d in datos:
             exigir_desde_columna_a(d["range"])
         for i in range(0, len(datos), 200):
             self.ws.batch_update(datos[i:i + 200], value_input_option="USER_ENTERED")
+        filas = sorted(r for r, _ in items)
+        tramos, ini = [], None
+        for a, b in zip(filas, filas[1:] + [None]):
+            ini = a if ini is None else ini
+            if b != a + 1:
+                tramos.append((ini, a))
+                ini = None
+        self._formato_fecha(tramos)
         return len(items)
 
     @classmethod

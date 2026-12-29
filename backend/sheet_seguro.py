@@ -42,10 +42,48 @@ def primera_fila_libre(ws) -> int:
     return n
 
 
+_ISO_FECHA = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$")
+FORMATO_FECHA = {"numberFormat": {"type": "DATE", "pattern": "d/m/yyyy"}}
+
+
+def a_serial_fecha(valor):
+    """«2026-12-28» (o con hora) → número de serie de Google Sheets (días desde 1899-12-30, con fracción si trae hora); cualquier otro valor vuelve igual. Se escribe como número y se le da formato de fecha: así queda FECHA REAL aunque la celda
+    esté con formato «texto sin formato» o la escritura sea RAW (un texto ISO en una celda así queda como texto y los filtros por fecha no lo ven)."""
+    from datetime import date as _d
+    m = _ISO_FECHA.match(valor.strip()) if isinstance(valor, str) else None
+    if not m:
+        return valor
+    try:
+        dias = (_d(int(m[1]), int(m[2]), int(m[3])) - _d(1899, 12, 30)).days
+    except ValueError:
+        return valor
+    return dias + ((int(m[4]) * 3600 + int(m[5]) * 60 + int(m[6] or 0)) / 86400 if m[4] else 0)
+
+
+def dar_formato_fecha(ws, rangos: list[str]) -> bool:
+    """Formato de fecha d/m/yyyy a esos rangos A1 (un pedido). Devuelve False si no se pudo (los valores ya están escritos como número de serie)."""
+    if not rangos:
+        return True
+    try:
+        if hasattr(ws, "batch_format"):
+            ws.batch_format([{"range": r, "format": FORMATO_FECHA} for r in rangos])
+        else:
+            for r in rangos:
+                ws.format(r, FORMATO_FECHA)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def agregar_desde_a(ws, valores: list[list], value_input_option: str = "USER_ENTERED") -> int:
     """Agrega filas completas desde la columna A de la primera fila libre. Devuelve cuántas escribió."""
+    return agregar_desde_a_fila(ws, valores, value_input_option)[1]
+
+
+def agregar_desde_a_fila(ws, valores: list[list], value_input_option: str = "USER_ENTERED") -> tuple[int, int]:
+    """Como `agregar_desde_a` pero devuelve (primera fila escrita, cuántas)."""
     if not valores:
-        return 0
+        return 0, 0
     n = primera_fila_libre(ws)
     ancho = max(len(f) for f in valores)
     rango = f"{rowcol_to_a1(n, 1)}:{rowcol_to_a1(n + len(valores) - 1, ancho)}"
@@ -53,4 +91,4 @@ def agregar_desde_a(ws, valores: list[list], value_input_option: str = "USER_ENT
     if getattr(ws, "row_count", None) is not None and n + len(valores) - 1 > ws.row_count:
         ws.add_rows(n + len(valores) - 1 - ws.row_count)
     ws.update(rango, valores, value_input_option=value_input_option)
-    return len(valores)
+    return n, len(valores)
