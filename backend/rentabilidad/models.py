@@ -48,6 +48,7 @@ class MotivoExclusion(str, enum.Enum):
     SKU_AUXILIAR = "SKU_AUXILIAR"
     MANUAL = "MANUAL"                # exclusión puesta a mano (ya no se usa para el estado de pago)
     ESTADO_PAGO = "ESTADO_PAGO"      # el estado de pago no es Cobrado / Cobro Parcial (Reembolsado, En Mediación, Sin Cobro…): el motivo real está en `estado_pago`
+    DEVOLUCION_FRAVEGA = "DEVOLUCION_FRAVEGA"  # orden de Frávega devuelta (cargada en `devolucion_fravega`): no cuenta en facturación ni rentabilidad
     CANAL_EXTERNO = "CANAL_EXTERNO"  # canal mp_external_reference: no es una venta del ERP, no cuenta nunca (`canal_externo_facturacion` = 0 por defecto)
 
 
@@ -1051,3 +1052,20 @@ class CierreErpSheet(Base):
     error: Mapped[str | None] = mapped_column(String(300), nullable=True)
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class DevolucionFravega(Base):
+    """Orden de Frávega devuelta (`devolucion_fravega`), cargada por Maxx (liquidación de noviembre + Seller Central). Una fila por id base de Frávega (`v94192919`, sin prefijo FVG- ni sufijo frvg-0N).
+    Se guarda aparte para que volver a guardar el cierre de un día no la reincorpore: la ingesta excluye con motivo DEVOLUCION_FRAVEGA toda orden cuyo `orden_externa` cruce. `estado`: pendiente (aún sin
+    venta en el ERP) · aplicada · ya_excluida. Guarda el valor anterior de la venta para poder deshacer."""
+
+    __tablename__ = "devolucion_fravega"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    orden_base: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    id_original: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    origen: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    lote: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    estado: Mapped[str] = mapped_column(String(16), default="pendiente", index=True)
+    ventas_afectadas: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -723,3 +723,6 @@ Maxx verificó contra el Sheet que la comisión web es el cargo real de Mercado 
 
 ## Adenda 2026-12-29 — Flex: simular solo la cola nueva
 `POST /correccion-costo-envio-flex/simular?desde=YYYY-MM-DD` arma el plan solo con las órdenes de esa fecha en adelante (p. ej. las que entraron después del censo). Sin `desde` simula todo, como antes. Sigue siendo solo lectura; Aplicar usa el lote del plan simulado.
+
+## Adenda 2026-12-29 — Devoluciones de Frávega
+Las órdenes de Frávega devueltas (ids de las liquidaciones y de Seller Central) se excluyen con el motivo «Devolución Frávega»; Simular lista también las que no cruzan por id. Ver `docs/operations/DEVOLUCIONES_FRAVEGA.md`.
