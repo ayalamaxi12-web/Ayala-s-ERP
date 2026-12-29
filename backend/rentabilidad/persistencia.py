@@ -28,10 +28,9 @@ cálculo (`LINEAS_SIN_CALCULO`) — PM/subcategoría/responsable son lookups por
 SKU/empresa independientes del régimen, y el control V-13 ("línea sin PM")
 necesita que se hayan intentado igual.
 
-GAP señalado a Maxx, no resuelto acá: `MotivoExclusion` no tiene un valor
-para "excluido por estado de pago" (Reembolsado/Sin cobro/Mediación) — se
-usa `MANUAL` como placeholder hasta que confirme si agrega un valor dedicado
-(requeriría una migración de Alembic chica)."""
+La exclusión por estado de pago (Reembolsado/Sin cobro/Mediación) usa el motivo dedicado
+`ESTADO_PAGO` (antes se usaba `MANUAL` como placeholder; la migración `w7l8m9n0o1p2` reclasificó las
+filas viejas). El canal `mp_external_reference` se guarda excluido con `CANAL_EXTERNO` (no cuenta nunca)."""
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -523,6 +522,20 @@ def _recortar_largos(venta: VentaEcom) -> list[str]:
     return recortados
 
 
+CANAL_EXTERNO = "mp_external_reference"
+OBSERVACION_SIN_COSTO_EXTERNO = "Canal mp_external_reference: no es una venta del ERP (pago para que Future Graphics facture en blanco); no cuenta"
+
+
+def es_canal_externo(canal: str | None) -> bool:
+    return (canal or "").strip().lower() == CANAL_EXTERNO
+
+
+def facturacion_canal_externo_cuenta(db: Session) -> bool:
+    """`parametro_tasa.canal_externo_facturacion`: 0 (por defecto, decisión final de Maxx 29/12/2026) = el canal mp_external_reference NO cuenta en facturación ni rentabilidad, nunca; 1 solo si algún día se revierte."""
+    t = db.get(ParametroTasa, "canal_externo_facturacion")
+    return False if t is None else t.valor != 0
+
+
 def _clasificar_fila_ecom(
     db: Session,
     fila: FilaEcom,
@@ -539,7 +552,12 @@ def _clasificar_fila_ecom(
     # Costo/IVA del motor son mandatorios (§7): si no resuelven, se propaga
     # ConfiguracionFaltante y `persistir_ecom` salta la fila entera. Todo lo
     # demás de acá abajo es clasificación/informativo — degrada a `None`.
-    resultado = None if fila.incidencia else RentabilidadEcomCalculator(db).calcular(LineaEcomInput(
+    # Canal mp_external_reference: pagos de la cuenta nueva de globalelectronicsargentina para que Future Graphics (mayorista) facture en blanco. NO son ventas del ERP (decisión final de Maxx, 29/12/2026):
+    # no cuentan en facturación ni en rentabilidad, nunca. Se guardan EXCLUIDAS (motivo CANAL_EXTERNO, sin Neto: nada de 100 % falso) y no se borran; el export a n8n y «Agregar» solo toman las no excluidas.
+    externo = es_canal_externo(fila.canal_de_venta)
+    if externo:
+        fila = replace(fila, observacion=(((fila.observacion or "") + " | ") if fila.observacion else "") + OBSERVACION_SIN_COSTO_EXTERNO)
+    resultado = None if (fila.incidencia or externo) else RentabilidadEcomCalculator(db).calcular(LineaEcomInput(
         numero_orden=fila.numero_orden, costo_sin_iva=fila.costo_sin_iva,
         comision_venta=fila.comision_venta, costo_envio=fila.costo_envio,
         precio_sin_iva=fila.precio_sin_iva, precio_final=fila.precio_final, tc=fila.tc, fecha=fila.fecha_creacion,
@@ -568,8 +586,9 @@ def _clasificar_fila_ecom(
     rentabilidad_real = _opcional(lambda: margen_provider.rentabilidad_real(primer_sku), None)
     excluido_sku, motivo_sku = _exclusion_por_sku(db, primer_sku)
 
-    excluido = excluido_por_estado or excluido_sku
-    motivo = MotivoExclusion.MANUAL if excluido_por_estado else motivo_sku
+    excluido_canal = externo and not facturacion_canal_externo_cuenta(db)
+    excluido = excluido_por_estado or excluido_sku or excluido_canal
+    motivo = MotivoExclusion.ESTADO_PAGO if excluido_por_estado else (motivo_sku if excluido_sku else (MotivoExclusion.CANAL_EXTERNO if excluido_canal else None))
 
     return construir_venta_ecom(
         fila, resultado, "", pm, subcategoria, vinculacion, ao, facturacion_iva,

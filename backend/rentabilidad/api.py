@@ -667,6 +667,11 @@ def cerrar_ecom_api(payload: GuardarCierreEcomIn) -> GuardarCierreEcomOut:
         )
         registrar_cierre(db, periodo, payload.desde, payload.hasta, ecom_guardado=True, ecom_origen="api",
                          tc_ecom=tc, tc_ecom_origen=origen_tc(payload.tc))
+    try:    # el Sheet «Excluida en ERP» se mantiene al día solo (apagado salvo CIERRE_ERP_SHEET_AUTO=1; nunca rompe el cierre)
+        from .cierre_erp_sheet import mantener_al_dia_en_segundo_plano
+        mantener_al_dia_en_segundo_plano()
+    except Exception:  # noqa: BLE001
+        pass
     return GuardarCierreEcomOut(
         periodo=periodo, total_lineas=len(resultado.filas),
         excluidas=sum(1 for f in resultado.filas if f.excluido),
