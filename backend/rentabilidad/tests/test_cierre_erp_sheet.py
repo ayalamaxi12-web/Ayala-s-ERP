@@ -222,3 +222,22 @@ def test_sin_verificacion_de_ecom_o_muy_reciente_no_se_excluye(datos):
     assert "77" not in {x["numero_orden"] for x in C.simular(datos, C.leer_sheet(hoja), ecom_existe=lambda o, d: None, hoy=date(2026, 12, 29))["plan"]}   # Ecom no respondió
     r = C.simular(datos, C.leer_sheet(hoja), ecom_existe=lambda o, d: False, hoy=date(2026, 12, 11))                      # la fecha es de hace 1 día: dentro de la gracia
     assert "77" not in {x["numero_orden"] for x in r["plan"]} and [x["numero_orden"] for x in r["no_esta_en_erp"]] == ["77"]
+
+
+def test_posventa_no_se_excluye_nunca_y_si_estaba_marcada_vuelve_a_contar(datos):
+    datos.add(_v("90", pago="Sin Cobro", excluido=True, motivo=MotivoExclusion.ESTADO_PAGO, canal="Posventa", rent=-30))
+    datos.commit()
+    hoja, i = _hoja([("90", "Posventa", "Sin Cobro", "Cerrada", 0, -30), ("91", "Posventa", "Sin Cobro", "Cerrada", 0, -20)], con_columna=True)
+    hoja.ws.filas[0][hoja.ws.cab.index("Excluida en ERP")] = "Sin Cobro"
+    r = C.simular(datos, C.leer_sheet(hoja), ecom_existe=lambda o, d: False, hoy=date(2026, 12, 29))
+    assert not [p for p in r["plan"] if p["accion"] == "excluir"]                       # ni la que el ERP excluye ni la que no está en el ERP (91)
+    assert r["resumen"]["posventa_no_se_excluye"] + sum(1 for p in r["plan"] if p["accion"] == "volver_a_contar") == 2 and not r["no_esta_en_erp"]
+
+
+def test_no_existe_en_ecom_solo_en_ml_it_mt_y_el_resto_se_lista_aparte(datos):
+    hoja, i = _hoja([("101", "Mercadolibre", "Cobrado", "Entregada", 500, 50), ("102", "Woocommerce", "Cobrado", "Entregada", 400, 40), ("103", "Mercadolibre Carrito", "Cobrado", "Entregada", 300, 30)])
+    hoja.ws.filas[2][i["Usuario Integracion"]] = "MERCADOECOMSA"
+    consultas = []
+    r = C.simular(datos, C.leer_sheet(hoja), ecom_existe=lambda o, d: consultas.append(o) or False, hoy=date(2026, 12, 29))
+    assert [p["numero_orden"] for p in r["plan"] if p["motivo"] == C.MOTIVO_NO_EXISTE] == ["101"] and consultas == ["101"]            # no se consulta lo que no está validado
+    assert sorted(d["numero_orden"] for d in r["no_esta_en_erp"] if d.get("revisar_canal")) == ["102", "103"] and r["resumen"]["a_revisar_canal_sin_verificacion"] == 2

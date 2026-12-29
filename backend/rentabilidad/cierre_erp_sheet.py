@@ -65,6 +65,19 @@ def _cuenta_de(usuario: str | None) -> str:
         return "otra"
 
 
+def es_posventa(canal: str | None) -> bool:
+    """Posventa / Postventa (RMA): venta de $0 con costo de reposición real. NUNCA se excluye desde el cierre (decisión de Maxx, 29/12/2026)."""
+    t = str(canal or "").lower()
+    return "posventa" in t or "postventa" in t
+
+
+def ecom_verificable(canal: str | None, usuario: str | None) -> bool:
+    """¿«No existe en Ecom» es una conclusión confiable para esta fila? SOLO Mercado Libre de las cuentas IT y MT (validado con el caso 1464504). Woocommerce, MERCADOECOMSA y demás canales / cuentas
+    no están validados (la fecha de creación en Ecom, o el número, pueden no coincidir con los del Sheet): se listan aparte para revisar y no se excluyen."""
+    import mp_acreditacion as MA
+    return bool(MA.es_ml(canal)) and not MA.es_no_vinculada(usuario) and MA.cuenta_de(usuario) in ("IT", "MT")
+
+
 def _num(x) -> Decimal | None:
     return None if x is None else Decimal(str(x))
 
@@ -130,7 +143,7 @@ def simular(db: Session, filas_sheet: list[dict], desde: date | None = None, has
     por_orden: dict[str, list[VentaEcom]] = {}
     for v in ventas:
         por_orden.setdefault(norm_orden(v.numero_orden), []).append(v)
-    plan, no_esta, ya_al_dia, ignoradas = [], [], 0, 0
+    plan, no_esta, ya_al_dia, ignoradas, posventa_sin_tocar = [], [], 0, 0, 0
     for f in filas_sheet:
         o = f["orden"]
         vs = por_orden.get(o)
@@ -140,6 +153,15 @@ def simular(db: Session, filas_sheet: list[dict], desde: date | None = None, has
         valores: dict[str, str] = {}
         v = _vigente(vs) if vs else None
         estado_erp = v.estado_pago if v is not None else None
+        if es_posventa(f["canal"]) or (v is not None and es_posventa(v.canal_de_venta)):       # Posventa: no se excluye nunca; si el Sheet la tenía marcada, vuelve a contar
+            if f["excluida_actual"]:
+                accion, motivo = "volver_a_contar", f"vuelve a contar (antes: {f['excluida_actual']}) · Posventa"
+                valores[COL_EXCLUIDA] = ""
+                rent_sale = f["rentabilidad"]
+                plan.append({**base, "accion": accion, "motivo": motivo, "valores": valores, "rentabilidad": round(rent_sale, 2), "cambia_estado": False, "estado_pago_erp": estado_erp, "excluida_nueva": ""})
+            else:
+                posventa_sin_tocar += 1
+            continue
         if externo:
             accion, motivo = "excluir", MOTIVO_EXTERNO
             if f["excluida_actual"] != motivo:
@@ -154,6 +176,10 @@ def simular(db: Session, filas_sheet: list[dict], desde: date | None = None, has
                 ignoradas += 1
                 continue
             existe = None
+            if not ecom_verificable(f["canal"], f["usuario"]):
+                no_esta.append({**base, "motivo": "no existe en el ERP; la consulta a Ecom NO está validada para este canal / cuenta: no se excluye, revisar a mano", "en_ecom": None,
+                                "costo_cero": (f["costo"] or 0) == 0, "revisar_canal": True})
+                continue
             if ecom_existe is not None and f["fecha"] and f["fecha"] <= limite_fecha and verificadas < TOPE_VERIFICACIONES_ECOM:
                 existe = ecom_existe(f["orden"], f["fecha"])
                 verificadas += 1
@@ -192,6 +218,8 @@ def simular(db: Session, filas_sheet: list[dict], desde: date | None = None, has
         plan.append({**base, "accion": accion, "motivo": motivo, "valores": valores, "rentabilidad": round(rent_sale, 2), "cambia_estado": COL_ESTADO_PAGO in valores or COL_ESTADO_VENTA in valores,
                      "estado_pago_erp": estado_erp, "excluida_nueva": valores.get(COL_EXCLUIDA, f["excluida_actual"])})
     res = _armar(plan, no_esta, ya_al_dia, ignoradas, filas_sheet)
+    res["resumen"]["posventa_no_se_excluye"] = posventa_sin_tocar
+    res["resumen"]["a_revisar_canal_sin_verificacion"] = sum(1 for d in no_esta if d.get("revisar_canal"))
     if desde and hasta:
         c = comparar(filas_sheet, ventas, desde, hasta)
         res["listas"] = {"desde": desde.isoformat(), "hasta": hasta.isoformat(), "solo_en_erp": c["solo_en_erp"]["detalle"], "solo_en_erp_por_motivo": c["solo_en_erp"]["por_motivo"],
