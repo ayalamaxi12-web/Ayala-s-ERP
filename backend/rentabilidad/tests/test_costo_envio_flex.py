@@ -107,6 +107,13 @@ def test_simulacion_filas_cuentas_y_no_escribe(datos):
     assert datos.query(CorreccionCostoEnvio).count() == 0
 
 
+def test_simular_desde_limita_el_plan_a_la_cola_nueva(datos):
+    r = F.simular(datos, CENSO, {"1", "2"}, desde=date(2026, 12, 1))
+    datos.rollback()
+    assert {p["numero_orden"] for p in r["corregir"]} == {"1"}                       # la «2» es de noviembre: queda afuera
+    assert {p["numero_orden"] for p in F.simular(datos, CENSO, None, desde=date(2026, 12, 11))["corregir"]} == set()
+
+
 def test_recalculo_solo_cambia_columnas_que_dependen_del_envio(datos):
     v = datos.query(VentaEcom).filter_by(numero_orden="1").one()
     viejo = {k: getattr(v, k) for k in F.CAMPOS_ERP}
