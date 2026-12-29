@@ -970,3 +970,30 @@ class PublicacionSku(Base):
     nota: Mapped[str | None] = mapped_column(String(300), nullable=True)
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class CorreccionCostoEnvio(Base):
+    """Corrección de «Costo Envio» de una venta Flex (`logistic_type = self_service`) en `venta_ecom`: AUDITORÍA (valores anteriores, para revertir) y ESTADO de la corrida (reanudable).
+    `estado`: pendiente → erp_ok → completa · omitida · error. Ver `correccion_costo_envio_flex.py`. Una orden `completa` no se vuelve a tocar."""
+
+    __tablename__ = "correccion_costo_envio"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    lote: Mapped[str] = mapped_column(String(32), index=True)
+    numero_orden: Mapped[str] = mapped_column(String(64), index=True)
+    venta_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    cuenta: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    estado: Mapped[str] = mapped_column(String(16), default="pendiente", index=True)
+    costo_envio_viejo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    costo_envio_nuevo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    neto_viejo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    neto_nuevo: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    rentabilidad_vieja: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    rentabilidad_nueva: Mapped[Decimal | None] = mapped_column(MONEY, nullable=True)
+    valores_erp_viejos: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    sheet_estado: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    valores_sheet_viejos: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    detalle: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    actualizado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -115,13 +115,13 @@ def _orden(cost, sku="", item="MLA111222333", variant=True, qty=2):
 def test_ingesta_usa_el_mapeo_solo_cuando_la_linea_no_trae_costo():
     resp = {"MLA111222333": ("SIMPLE", D(7))}
     for variant in (False, True):                                                                     # sin variante vinculada / variante sin costo
-        f = I._fila_desde_orden(_orden(0 if variant else None, variant=variant), D(1500), {}, {}, frozenset(), resp)
+        f = I._fila_desde_orden(_orden(0 if variant else None, variant=variant), D(1500), {}, {}, frozenset(), respaldo_costo=resp)
         assert f.costo_sin_iva == D(14) and f.incidencia is None and f.skus_vendidos == "SIMPLE" and f.unidades == 2
-    sin = I._fila_desde_orden(_orden(0, variant=True), D(1500), {}, {}, frozenset(), None)
+    sin = I._fila_desde_orden(_orden(0, variant=True), D(1500), {}, {}, frozenset(), respaldo_costo=None)
     assert sin.incidencia == "COSTO_NO_RESUELTO" and sin.costo_sin_iva == 0
-    propio = I._fila_desde_orden(_orden(20, sku="A", variant=True), D(1500), {}, {}, frozenset(), resp)
+    propio = I._fila_desde_orden(_orden(20, sku="A", variant=True), D(1500), {}, {}, frozenset(), respaldo_costo=resp)
     assert propio.costo_sin_iva == D(40) and propio.skus_vendidos == "A"                              # el costo propio manda; el mapeo es respaldo
-    otra = I._fila_desde_orden(_orden(0, item="MLA5", variant=True), D(1500), {}, {}, frozenset(), resp)
+    otra = I._fila_desde_orden(_orden(0, item="MLA5", variant=True), D(1500), {}, {}, frozenset(), respaldo_costo=resp)
     assert otra.incidencia == "COSTO_NO_RESUELTO"
 
 
@@ -134,7 +134,7 @@ def test_respaldo_solo_incluye_skus_con_costo_positivo(db_session):
 
 def test_adapter_toma_el_respaldo_inyectado(monkeypatch):
     visto = {}
-    monkeypatch.setattr(I, "_fila_desde_orden", lambda orden, tc, canales, estados, full, respaldo=None: visto.setdefault("r", respaldo) or (_ for _ in ()).throw(RuntimeError("x")))
+    monkeypatch.setattr(I, "_fila_desde_orden", lambda orden, tc, canales, estados, full, flex=None, reglas=None, respaldo=None: visto.setdefault("r", respaldo) or (_ for _ in ()).throw(RuntimeError("x")))
     a = I.EcomApiAdapter(cliente=object(), respaldo_fn=lambda: {"MLA1": ("S", D(1))})
     assert a._respaldo_costo() == {"MLA1": ("S", D(1))}
 

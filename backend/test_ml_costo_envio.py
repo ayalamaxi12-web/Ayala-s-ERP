@@ -256,10 +256,10 @@ def test_el_detalle_muestra_el_tipo_logistico_y_avisa_si_el_sheet_tiene_el_listc
 
 
 def test_la_regla_vigente_resta_lo_que_pago_el_comprador_listcost_menos_cost():
-    """1460157/1460159/1460160: si el comprador pagó parte del envío (Shipping.cost > 0) el Costo Envio es listCost − cost, nunca el listCost completo (con o sin cargo de envío en MP)."""
+    """1460157/1460159/1460160: si el comprador pagó parte del envío (Shipping.cost > 0) el Costo Envio es listCost − cost, nunca el listCost completo (con o sin cargo de envío en MP). Con tipo logístico conocido NO Flex (`es_flex=False`): el monto 8091 solo se anula si el tipo es self_service o se desconoce (ver test_costo_envio_flex)."""
     from rentabilidad.ingesta_ecom_api import _costo_envio_mercadolibre as regla
-    assert regla({"shipping": {"listCost": 8091, "cost": 2000}, "payments": [{"details": None}]}, False) == 6091
-    assert regla({"shipping": {"listCost": "8091.00", "cost": "2000.00"}, "payments": []}, False) == 6091
+    assert regla({"shipping": {"listCost": 8091, "cost": 2000}, "payments": [{"details": None}]}, False, False) == 6091
+    assert regla({"shipping": {"listCost": "8091.00", "cost": "2000.00"}, "payments": []}, False, False) == 6091
     cargo = {"details": {"charges_details": [{"type": "shipping", "accounts": {"from": "collector"}, "amounts": {"original": 8091, "refunded": 0}}]}}
-    assert regla({"shipping": {"listCost": 8091, "cost": 2000}, "payments": [cargo]}, False) == 6091
-    assert regla({"shipping": {"listCost": 8091, "cost": 0}, "payments": []}, False) == 8091 and regla({"shipping": {"listCost": 8091, "cost": 9000}, "payments": []}, False) == 0
+    assert regla({"shipping": {"listCost": 8091, "cost": 2000}, "payments": [cargo]}, False, False) == 6091
+    assert regla({"shipping": {"listCost": 8091, "cost": 0}, "payments": []}, False, False) == 8091 and regla({"shipping": {"listCost": 8091, "cost": 9000}, "payments": []}, False, False) == 0
