@@ -316,16 +316,23 @@ def test_septiembre_solo_en_el_erp_se_corrige_solo_el_erp_y_las_del_sheet_en_0_n
     assert len(hoja.ws.escrituras) == escrituras                                                                     # el Sheet no se tocó
 
 
-def test_mercadoecomsa_confirmada_por_ecom_se_muestra_y_solo_se_corrige_si_se_pide(datos):
+def test_mercadoecomsa_confirmada_por_ecom_se_incluye_sola_y_se_muestra_aparte(datos):
     datos.add_all([_v("M1", 8091, usuario="MERCADOECOMSA", dia=date(2026, 9, 3), periodo="2026-09"), _v("M2", 6291, usuario="MERCADOECOMSA", dia=date(2026, 9, 4), periodo="2026-09")])
     datos.commit()
     censo = {**CENSO, "ecom_flex": {"M1": True, "M2": False}}
-    r = F.simular(datos, censo, None, None, None)
-    assert "M1" not in {p["numero_orden"] for p in r["corregir"]}
-    por = {p["numero_orden"]: p["motivo_fuera_del_censo"] for p in r["candidatas_por_monto_fuera_del_censo"]}
-    assert "Ecom la confirma self_service" in por["M1"] and "NO es self_service" in por["M2"]
-    r2 = F.simular(datos, censo, None, None, None, incluir_ecom=True)
-    assert [p["numero_orden"] for p in r2["corregir"] if p["numero_orden"].startswith("M")] == ["M1"]
+    r = F.simular(datos, censo, {"1"}, None, None)
+    por = {p["numero_orden"]: p for p in r["corregir"]}
+    assert "M1" in por and por["M1"]["confirmada_por_ecom"] is True and "M2" not in por and por["1"]["confirmada_por_ecom"] is False       # sin ?incluir_ecom=1
+    assert [p["numero_orden"] for p in r["confirmadas_por_ecom"]] == ["M1"] and r["resumen"]["confirmadas_por_ecom"] == 1 and r["resumen"]["confirmadas_por_ecom_envio"] == 8091.0
+    assert "Confirmadas por Ecom como Flex" in r["informe"] and por["M1"]["en_sheet"] is False
+    motivos = {p["numero_orden"]: p["motivo_fuera_del_censo"] for p in r["candidatas_por_monto_fuera_del_censo"]}
+    assert "NO es self_service" in motivos["M2"] and "M1" not in motivos
+    lote = F.preparar_lote(datos, [por["M1"]])
+    datos.commit()
+    hoja, _ = _hoja(["1"])
+    escrituras = len(hoja.ws.escrituras)
+    F.aplicar_tanda(_factory(datos), hoja, lote, 10, lambda db: D(0))
+    assert datos.query(VentaEcom).filter_by(numero_orden="M1").one().costo_envio == 0 and len(hoja.ws.escrituras) == escrituras               # solo ERP: no está en el Sheet
 
 
 def test_las_recalcular_desde_ecom_dicen_que_regla_les_toca_hoy(datos):

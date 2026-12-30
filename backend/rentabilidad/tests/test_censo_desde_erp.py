@@ -104,3 +104,37 @@ def test_confirmacion_por_ecom_corre_en_segundo_plano_con_avance_y_es_reanudable
         assert K.lanzar_confirmacion(flex_fn=flex, cands_fn=lambda: cands, sincrono=True)["status"] == "bloqueada"
     finally:
         K._estado["corriendo"] = False
+
+
+def test_progreso_cuenta_solo_las_de_esta_corrida(monkeypatch, db_session):
+    """La barra decía «10093 de 856»: el censo guardado trae también las resueltas de corridas anteriores. Ahora cuenta solo las órdenes que esta corrida recorre."""
+    K, memoria = _preparar(monkeypatch, db_session)
+    import rentabilidad.envios_ecom as EE
+    import rentabilidad.ingesta_ecom_api as IA
+    memoria["c"]["res"] = {f"viejo{i}": "x" for i in range(500)}                                  # resueltas de antes (Sheet)
+    memoria["c"]["sin"] = {"viejoX": "otro"}
+    monkeypatch.setattr(IA, "EcomApiClient", lambda: object())
+    monkeypatch.setattr(EE, "envios_de_ordenes", lambda cli, ped: {"S1": {"envio": "500"}})
+    ml = lambda url, cuenta: {"logistic_type": "self_service", "logistic": {"mode": "me2"}}
+    K.lanzar(50, ml_fn=lambda: ml, sincrono=True, pausa=0, desde_erp=True)
+    assert K.estado()["progreso"] == {"resueltas": 1, "sin_resolver": 0, "total": 1}
+
+
+def test_sin_resolver_vs_erp_separa_las_ya_excluidas_de_las_que_siguen_contando(db_session):
+    from datetime import date
+    from decimal import Decimal as D
+    import ml_censo_envio as K
+    from rentabilidad.models import MotivoExclusion, VentaEcom
+
+    def v(o, **kw):
+        return VentaEcom(periodo="2026-09", numero_orden=o, skus_vendidos="A", fecha_creacion_venta=date(2026, 9, 3), costo_sin_iva=D(10), comision_venta=D(1), costo_envio=D(8091), precio_final=D(1000),
+                         precio_sin_iva=D(800), tc=D(1500), unidades=1, usuario_integracion="GLOBALELECTRONICSGROUP", canal_de_venta="Mercadolibre", origen_comision="API", **{"estado_pago": "Cobrado", **kw})
+    db_session.add_all([v("A"), v("B", excluido=True, motivo_exclusion=MotivoExclusion.ELIMINADA_ECOM), v("C", excluido=True, motivo_exclusion=MotivoExclusion.ESTADO_PAGO, estado_pago="Reembolsado"), v("D")])
+    db_session.commit()
+    c = K._vacio()
+    c["sin"] = {"A": K.MOTIVO_SIN_ENVIO_ECOM, "B": K.MOTIVO_SIN_ENVIO_ECOM, "C": K.MOTIVO_SIN_ENVIO_ECOM, "D": "otro motivo", "Z": K.MOTIVO_SIN_ENVIO_ECOM}
+    c["res"] = {"X": "1"}
+    r = K.sin_resolver_vs_erp(db_session, c)
+    assert r["total_sin_resolver"] == 4 and r["ya_excluidas_total"] == 2 and set(r["ya_excluidas"]) == {"ELIMINADA_ECOM", "ESTADO_PAGO: Reembolsado"}
+    assert [x["numero_orden"] for x in r["siguen_contando"]] == ["A"] and r["siguen_contando_envio"] == 8091.0 and r["no_estan_en_el_erp"] == ["Z"]
+    assert K.sin_resolver_vs_erp(db_session, c, None)["total_sin_resolver"] == 5
