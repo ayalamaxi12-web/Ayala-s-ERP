@@ -97,7 +97,7 @@ def sku_por_publicacion(ventas: list) -> dict:
     return out
 
 
-def planear_orden(v, cat: CatalogoCostos, por_pub: dict, mapeo: dict | None = None, lineas: list | None = None) -> dict:
+def planear_orden(v, cat: CatalogoCostos, por_pub: dict, mapeo: dict | None = None, lineas: list | None = None, manual: dict | None = None) -> dict:
     """Plan de UNA venta con costo 0. `accion`: «corregir» (regla segura) o «a_mano» (con el motivo). `mapeo` = {item_ml: sku} cargado a mano: tiene PRIORIDAD sobre las demás reglas."""
     skus = [x.strip() for x in (v.skus_vendidos or "").split(",") if x.strip()]
     distintos = list(dict.fromkeys(skus))
@@ -105,6 +105,10 @@ def planear_orden(v, cat: CatalogoCostos, por_pub: dict, mapeo: dict | None = No
             "cuenta": v.usuario_integracion, "sku_original": v.skus_vendidos or "", "item_ml": v.item_ml, "unidades": v.unidades, "periodo": v.periodo,
             "facturacion": float(v.precio_final or 0), "rentabilidad_vieja": float(v.rentabilidad) if v.rentabilidad is not None else None,
             "excluido": bool(v.excluido), "permalink": v.permalink_ml, "usuario": v.usuario_integracion}
+    if manual and norm_orden(v.numero_orden) in manual:                  # costo cargado a mano por orden (total en USD): prioridad sobre toda otra regla
+        costo_m, nota_m = manual[norm_orden(v.numero_orden)]
+        return {**base, "categoria": "c_costo_manual", "accion": "corregir", "motivo": f"costo manual de la orden: USD {costo_m:.2f}" + (f" ({nota_m})" if nota_m else ""), "regla": "costo_manual_orden",
+                "sku_resuelto": v.skus_vendidos or "", "fuente_sku": "costo manual por orden", "variantes": [], "costo_unitario_usd": None, "costo_nuevo": float(costo_m), "costo_manual": True}
     fuente = None
     unidades = v.unidades
     item_ml = v.item_ml
@@ -219,7 +223,8 @@ def simular(db: Session, cat: CatalogoCostos, filas_sheet: dict | None, costo_op
     ya = {r.numero_orden for r in db.query(CorreccionCostoCero).filter(CorreccionCostoCero.estado == "completa").all()}
     cero = [v for v in todas if (v.costo_sin_iva or 0) == 0 and not v.excluido and v.numero_orden not in ya]
     excluidas = sum(1 for v in todas if (v.costo_sin_iva or 0) == 0 and v.excluido)
-    plan = [planear_orden(v, cat, por_pub, mapeo, (lineas_ecom or {}).get(v.numero_orden)) for v in sorted(cero, key=lambda x: (x.fecha_creacion_venta or date.min, x.numero_orden))]
+    manual = {norm_orden(k): x for k, x in CP.cargar_costo_manual(db).items()}
+    plan = [planear_orden(v, cat, por_pub, mapeo, (lineas_ecom or {}).get(v.numero_orden), manual) for v in sorted(cero, key=lambda x: (x.fecha_creacion_venta or date.min, x.numero_orden))]
     vistas = {p["numero_orden"] for p in plan}
     en_sheet = filas_sheet or {}
     for p in plan:
