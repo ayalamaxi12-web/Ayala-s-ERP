@@ -142,6 +142,9 @@ Sidebar pages, grouped by what they do:
   - #265 Costo 0: unidades leídas de Ecom (solo lectura), guardadas al aplicar; carritos por línea.
   - #266 Flex: Aplicar también con filas pendientes solo en el Sheet; tablas por cuenta y mes de pendientes y fuera del censo.
   - #267 Cinco tarjetas nuevas (fechas, canceladas, sincronización y planes de Frávega, costo 0 con unidades; funciones `pt*`/`fvp*`).
+  - #268 Censo de envíos: reintenta las «sin Id Pago MP», `?solo_escalera=true`, escalera por mes; Flex dice por qué cada venta quedó fuera del censo.
+  - #270 Órdenes eliminadas en Ecom (`/eliminadas-ecom/*`, tarjeta `eli-sec`) y costo manual por orden en Costo 0 (`costo_manual_orden`).
+  - #271 Censo desde el ERP (`?desde_erp=true`, envío de ML vía Ecom), Flex solo-ERP si el Sheet ya está en 0, `POST /ml-costo-envio/censo/confirmar-ecom` para MERCADOECOMSA.
 - **Verificar Ecom / Táctica / ML** — the price-reconciliation pages described above (Ecom's
   comparison table has Web and Fravega price-list columns built in — those are not separate pages);
   each has its own `render*()` function, its own sort/pagination state on `S`, and (for Ecom/ML)
