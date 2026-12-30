@@ -35,7 +35,7 @@ _mem: dict = {}        # copia en memoria de lo ya consultado (si la base no res
 
 
 def _vacio() -> dict:
-    return {"res": {}, "envios": {}, "sin": {}}
+    return {"res": {}, "envios": {}, "sin": {}, "ecom_flex": {}}
 
 
 def cargar() -> dict:
@@ -120,6 +120,8 @@ def resumen(cands: list[dict], c: dict) -> dict:
                 e_["self_service"] += 1
             else:
                 e_["otros_tipos"][tipo[0]] = e_["otros_tipos"].get(tipo[0], 0) + 1
+    sin_detalle = [{"orden": f["orden"], "cuenta": f["cuenta"], "costo": f["costo"], "fecha": str(f.get("fecha") or ""), "motivo": c["sin"][f["orden"]], "fila": f.get("fila")}
+                   for f in cands if f["orden"] in c["sin"] and not (c["res"].get(f["orden"]) and c["envios"].get(c["res"].get(f["orden"])))][:100]
     totales = {}
     for cu, tipos in por.items():
         ss = [d for d in tipos.values() if d["self_service"]]
@@ -132,7 +134,7 @@ def resumen(cands: list[dict], c: dict) -> dict:
             "escalera_por_mes": {k: {**v, "pct_self_service_de_las_resueltas": (round(100 * v["self_service"] / (v["filas"] - v["sin_resolver"] - v["pendientes"]), 1) if v["filas"] - v["sin_resolver"] - v["pendientes"] else None)} for k, v in sorted(esc_mes.items())},
             "por_valor_de_costo_envio": por_valor,
             "valores_100_por_ciento_self_service": sorted(k for k, v in valores.items() if v["filas"] >= 5 and v["self_service"] == v["filas"]),
-            "candidatas": len(cands), "resueltas": resueltas, "pendientes": len(cands) - resueltas - sum(sin_motivo.values()), "sin_resolver_por_motivo": sin_motivo,
+            "candidatas": len(cands), "resueltas": resueltas, "pendientes": len(cands) - resueltas - sum(sin_motivo.values()), "sin_resolver_por_motivo": sin_motivo, "sin_resolver_detalle": sin_detalle,
             "por_cuenta_y_tipo": {cu: dict(sorted(t.items(), key=lambda x: -x[1]["filas"])) for cu, t in sorted(por.items())}, "totales_por_cuenta": totales,
             "completo": resueltas + sum(sin_motivo.values()) >= len(cands)}
 
@@ -208,6 +210,100 @@ def tanda(filas: list[dict], c: dict, mp: MA.ClienteMP, ml_get, n: int = TANDA_D
                                           "errores_transitorios": errores}}
 
 
+MOTIVO_SIN_ENVIO_ECOM = "Ecom no trae el envío de ML de la orden (o no la ubicó ese día)"
+
+
+def candidatas_erp(db) -> list[dict]:
+    """Ventas de ML de IT/MT que el ERP cuenta, con Costo Envio en la escalera de Flex (4491 / 6291 / 8091), de cualquier mes, EXISTAN O NO en el Sheet (el Sheet puede empezar después, o tener el envío en 0).
+    Mismo formato que `CE.leer_ventas` (orden, cuenta, costo, fecha) para que `resumen` y el resto sirvan igual."""
+    from rentabilidad.models import VentaEcom
+    from rentabilidad.rechequeo_ecom import norm_orden
+    out, vistas = [], set()
+    for v in db.query(VentaEcom).filter(VentaEcom.excluido == False).order_by(VentaEcom.fecha_creacion_venta, VentaEcom.numero_orden).all():  # noqa: E712
+        n = norm_orden(v.numero_orden)
+        cuenta = MA.cuenta_de(v.usuario_integracion)
+        costo = float(v.costo_envio or 0)
+        if n in vistas or not cuenta or "mercadolibre" not in (v.canal_de_venta or "").lower().replace(" ", "") or not any(abs(costo - e) < 0.01 for e in CE.ESCALERA):
+            continue
+        vistas.add(n)
+        out.append({"fila": None, "orden": n, "cuenta": cuenta, "costo": costo, "fecha": v.fecha_creacion_venta, "ids": [], "origen": "erp"})
+    return out
+
+
+def tanda_erp(cands: list[dict], c: dict, ml_get, envios_fn, n: int = TANDA_DEFECTO, tope_ml: int = TOPE_ML, guardar_fn: Callable[[dict], object] = lambda c: None,
+              progreso: Callable[[str], None] = lambda t: None, parar: Callable[[], bool] = lambda: False, avance: Callable[[int, int, int], None] = lambda a, b, c_: None) -> dict:
+    """Como `tanda`, pero partiendo de las órdenes del ERP: el envío de ML sale de Ecom (`envios_fn({orden: fecha}) → {orden: {envio, ...}}`, solo lectura) y el tipo logístico de `GET /shipments/{id}` en ML (una
+    consulta por envío; un envío ya consultado no se vuelve a pedir). Lo resuelto queda en `c` igual que en el censo del Sheet. Mismos topes de ML."""
+    pend = [f for f in cands if f["orden"] not in c["res"] and f["orden"] not in c["sin"]][:max(1, n)]
+    llamadas_ml, hechas, corte, errores = 0, 0, None, {}
+    if parar():
+        corte = "frenado por el usuario"
+        pend = []
+    ubicadas = envios_fn({f["orden"]: f["fecha"] for f in pend if f.get("fecha")}) if pend else {}
+    for f in pend:
+        if parar():
+            corte = "frenado por el usuario"
+            break
+        if llamadas_ml + 1 > tope_ml:
+            corte = "tope de consultas de la tanda (ML)"
+            break
+        info = ubicadas.get(f["orden"])
+        sid = (info or {}).get("envio")
+        if not sid:
+            c["sin"][f["orden"]] = MOTIVO_SIN_ENVIO_ECOM
+            continue
+        try:
+            if sid not in c["envios"]:
+                sh = ml_get(f"https://api.mercadolibre.com/shipments/{sid}", f["cuenta"]) or {}
+                llamadas_ml += 1
+                c["envios"][sid] = [sh.get("logistic_type") or (sh.get("logistic") or {}).get("type") or "sin_dato", (sh.get("logistic") or {}).get("mode") or "sin_dato"]
+            c["res"][f["orden"]] = sid
+        except Exception as e:  # noqa: BLE001 -- transitorio o de ML: no se guarda, se reintenta en la próxima tanda
+            nombre = type(e).__name__
+            errores[nombre] = errores.get(nombre, 0) + 1
+            if nombre == "MLCuotaAgotada":
+                corte = "ML respondió 429 seguido: se cortó la tanda"
+                break
+            continue
+        hechas += 1
+        avance(len(c["res"]), len(c["sin"]), len(cands))
+        if hechas % 25 == 0:
+            guardar_fn(c)
+            progreso(f"{hechas} órdenes de esta tanda, {llamadas_ml} consultas a ML")
+    if corte is None and len([f for f in cands if f["orden"] not in c["res"] and f["orden"] not in c["sin"]]) and hechas >= n:
+        corte = f"tanda de {n} filas completa"
+    guardar_fn(c)
+    return {**resumen(cands, c), "tanda": {"filas_procesadas": hechas + sum(1 for f in pend if c["sin"].get(f["orden"]) == MOTIVO_SIN_ENVIO_ECOM), "consultas_ml": llamadas_ml, "consultas_mp": 0, "tope_ml": tope_ml, "tope_mp": 0,
+                                          "corte": corte, "errores_transitorios": errores}}
+
+
+def confirmar_por_ecom(cands: list[dict], c: dict, flex_fn, n: int = TANDA_MAX) -> dict:
+    """Cuentas SIN token de ML (MERCADOECOMSA): le pregunta a Ecom (`flex_fn({orden: fecha}) → {orden: {flex}}`, filtro `logistic_type = self_service`, solo lectura) y lo guarda aparte en `c["ecom_flex"]`
+    (NO en `res`: es una confirmación para decidir, no el tipo confirmado por ML)."""
+    c.setdefault("ecom_flex", {})
+    pend = [f for f in cands if f["orden"] not in c["ecom_flex"]][:n]
+    for orden, r in flex_fn({f["orden"]: f["fecha"] for f in pend if f.get("fecha")}).items():
+        if r.get("flex") is not None:
+            c["ecom_flex"][orden] = bool(r["flex"])
+    hechas = [f for f in pend if f["orden"] in c["ecom_flex"]]
+    return {"consultadas": len(pend), "confirmadas_por_ecom": len(hechas), "flex": sum(1 for f in hechas if c["ecom_flex"][f["orden"]]), "no_flex": sum(1 for f in hechas if not c["ecom_flex"][f["orden"]]),
+            "sin_ubicar_en_ecom": [f["orden"] for f in pend if f["orden"] not in c["ecom_flex"]]}
+
+
+def candidatas_sin_token(db) -> list[dict]:
+    """Ventas de ML con envío en la escalera de Flex de cuentas SIN token de ML (MERCADOECOMSA, «otra»)."""
+    from rentabilidad.models import VentaEcom
+    from rentabilidad.rechequeo_ecom import norm_orden
+    out, vistas = [], set()
+    for v in db.query(VentaEcom).filter(VentaEcom.excluido == False).order_by(VentaEcom.fecha_creacion_venta, VentaEcom.numero_orden).all():  # noqa: E712
+        n, costo = norm_orden(v.numero_orden), float(v.costo_envio or 0)
+        if n in vistas or MA.cuenta_de(v.usuario_integracion) or "mercadolibre" not in (v.canal_de_venta or "").lower().replace(" ", "") or not any(abs(costo - e) < 0.01 for e in CE.ESCALERA):
+            continue
+        vistas.add(n)
+        out.append({"fila": None, "orden": n, "cuenta": v.usuario_integracion or "otra", "costo": costo, "fecha": v.fecha_creacion_venta})
+    return out
+
+
 def _correccion_corriendo() -> bool:
     return MA.correccion_costo_cero_corriendo()
 
@@ -216,7 +312,7 @@ def acreditacion_corriendo() -> bool:
     return bool(MA._estado.get("corriendo"))
 
 
-def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincrono: bool = False, reiniciar: bool = False, pausa: float | None = None, encadenar: bool = True, solo_escalera: bool = False) -> dict:
+def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincrono: bool = False, reiniciar: bool = False, pausa: float | None = None, encadenar: bool = True, solo_escalera: bool = False, desde_erp: bool = False, envios_fn=None) -> dict:
     """Arranca el censo en segundo plano y encadena tandas hasta «Censo completo» (o hasta que se frene). No arranca si hay una acreditación corriendo."""
     pausa = PAUSA_ENTRE_TANDAS_SEG if pausa is None else pausa
     with _lock:
@@ -239,18 +335,34 @@ def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincro
     def hilo():
         sin_progreso = seguidas_429 = 0
         try:
-            filas = CE.leer_ventas((hoja_fn or MA._hoja_real)())
-            if solo_escalera:               # solo las filas con el monto de la escalera de Flex (4491 / 6291 / 8091), de cualquier mes: las que importan para la corrección de Flex
+            if desde_erp:               # las órdenes del ERP (existan o no en el Sheet): el envío sale de Ecom, el tipo de ML
+                from rentabilidad import db as _db
+                with _db.sesion() as db_:
+                    filas = candidatas_erp(db_)
+            else:
+                filas = CE.leer_ventas((hoja_fn or MA._hoja_real)())
+            if solo_escalera and not desde_erp:               # solo las filas con el monto de la escalera de Flex (4491 / 6291 / 8091), de cualquier mes: las que importan para la corrección de Flex
                 filas = [f for f in filas if any(abs(f["costo"] - e) < 0.01 for e in CE.ESCALERA)]
             c = _vacio() if reiniciar else cargar()
-            mp = MA.ClienteMP(mp_get or MA.mp_real(), tope=TOPE_MP)
+            mp = None if desde_erp else MA.ClienteMP(mp_get or MA.mp_real(), tope=TOPE_MP)
             ml = (ml_fn or CE._ml_real)()
-            _estado["log"].append(f"{len(filas)} ventas de ML leídas del Sheet (solo lectura); ya resueltas: {len(c['res'])}.")
+            if desde_erp:
+                if envios_fn is None:
+                    from rentabilidad.envios_ecom import envios_de_ordenes
+                    from rentabilidad.ingesta_ecom_api import EcomApiClient
+                    cli = EcomApiClient()
+                    envios_fn = lambda ped: envios_de_ordenes(cli, ped)  # noqa: E731
+                _estado["log"].append(f"{len(filas)} ventas de ML con Costo Envio de la escalera leídas del ERP (solo lectura); ya resueltas: {len(c['res'])}.")
+            else:
+                _estado["log"].append(f"{len(filas)} ventas de ML leídas del Sheet (solo lectura); ya resueltas: {len(c['res'])}.")
             k = 0
             while True:
                 k += 1
-                mp.llamadas = 0
-                r = tanda(filas, c, mp, ml, max(1, min(int(n), TANDA_MAX)), guardar_fn=guardar, progreso=lambda t: _estado["log"].append(t), parar=_parar.is_set, avance=avance)
+                if desde_erp:
+                    r = tanda_erp(filas, c, ml, envios_fn, max(1, min(int(n), TANDA_MAX)), guardar_fn=guardar, progreso=lambda t: _estado["log"].append(t), parar=_parar.is_set, avance=avance)
+                else:
+                    mp.llamadas = 0
+                    r = tanda(filas, c, mp, ml, max(1, min(int(n), TANDA_MAX)), guardar_fn=guardar, progreso=lambda t: _estado["log"].append(t), parar=_parar.is_set, avance=avance)
                 _estado["resultado"] = r
                 avance(len(c["res"]), len(c["sin"]), r["candidatas"])
                 t = r["tanda"]
@@ -313,16 +425,37 @@ def estado() -> dict:
 
 
 @router.post("/censo")
-async def ep_censo(request: Request, tanda: int = TANDA_DEFECTO, reiniciar: bool = False, solo_escalera: bool = False):
+async def ep_censo(request: Request, tanda: int = TANDA_DEFECTO, reiniciar: bool = False, solo_escalera: bool = False, desde_erp: bool = False):
     """Arranca el censo por tipo logístico y encadena tandas hasta «Censo completo» (segundo plano; avance y resultado en GET /censo). Solo lectura, solo administrador."""
     import ml_consulta
     ml_consulta._admin(request)
     if not (1 <= tanda <= TANDA_MAX):
         raise HTTPException(status_code=422, detail=f"tanda: entre 1 y {TANDA_MAX}.")
-    r = await run_in_threadpool(lambda: lanzar(tanda, reiniciar=reiniciar, solo_escalera=solo_escalera))
+    r = await run_in_threadpool(lambda: lanzar(tanda, reiniciar=reiniciar, solo_escalera=solo_escalera, desde_erp=desde_erp))
     if r.get("status") == "bloqueada_por_acreditacion":
         raise HTTPException(status_code=409, detail=r["motivo"])
     return r
+
+
+@router.post("/censo/confirmar-ecom")
+async def ep_confirmar_ecom(request: Request):
+    """Solo lectura en Ecom: para las órdenes de ML de cuentas SIN token (MERCADOECOMSA) con envío en la escalera de Flex, dice qué tipo logístico tiene Ecom (filtro `logistic_type = self_service`). Se guarda aparte
+    (`ecom_flex`); no cambia el censo de ML ni corrige nada. Solo administrador."""
+    import ml_consulta
+    ml_consulta._admin(request)
+
+    def hacer():
+        from rentabilidad import db as _db
+        from rentabilidad.envios_ecom import flex_de_ordenes
+        from rentabilidad.ingesta_ecom_api import EcomApiClient
+        cli = EcomApiClient()
+        with _db.sesion() as db:
+            cands = candidatas_sin_token(db)
+        c = cargar()
+        r = confirmar_por_ecom(cands, c, lambda ped: flex_de_ordenes(cli, ped))
+        guardar(c)
+        return {**r, "candidatas": len(cands), "ordenes": [{"orden": f["orden"], "cuenta": f["cuenta"], "fecha": str(f["fecha"]), "envio": f["costo"], "ecom_flex": c["ecom_flex"].get(f["orden"])} for f in cands]}
+    return await run_in_threadpool(hacer)
 
 
 @router.post("/censo/frenar")

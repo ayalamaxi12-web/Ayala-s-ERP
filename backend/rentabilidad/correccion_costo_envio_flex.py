@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from datetime import date, datetime
+from collections import Counter
 from decimal import Decimal
 
 from fastapi import APIRouter, HTTPException
@@ -85,9 +86,12 @@ def _num_sheet(x) -> float:
     return float(x) if isinstance(x, (int, float)) else (MC.num_es(x) or 0.0)
 
 
-def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: date | None = None, celdas: dict | None = None, incluir: frozenset = frozenset()) -> dict:
+def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: date | None = None, celdas: dict | None = None, incluir: frozenset = frozenset(), incluir_ecom: bool = False) -> dict:
     """Arma el plan SIN escribir nada. `hoja_numeros`: números de orden del Sheet (None = no se pudo leer). `desde`: solo órdenes con fecha de venta >= esa fecha (None = todas)."""
     ss = ordenes_self_service(censo)
+    ecom_flex = censo.get("ecom_flex") or {}
+    if incluir_ecom:                         # cuentas sin token de ML (MERCADOECOMSA): Ecom confirmó self_service (solo si Maxx lo pide con ?incluir_ecom=1)
+        ss = ss | {norm_orden(o) for o, f in ecom_flex.items() if f}
     ya = {r.numero_orden for r in db.query(CorreccionCostoEnvio).filter(CorreccionCostoEnvio.estado == "completa").all()}
     todas = db.query(VentaEcom).all()
     if desde is not None:
@@ -113,7 +117,9 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: da
         base = {"numero_orden": v.numero_orden, "venta_id": v.id, "fecha": v.fecha_creacion_venta.isoformat() if v.fecha_creacion_venta else None, "cuenta": _cuenta(v), "canal": v.canal_de_venta,
                 "costo_envio_viejo": float(v.costo_envio or 0), "rentabilidad_vieja": float(v.rentabilidad) if v.rentabilidad is not None else None, "en_sheet": (n in hoja_numeros) if hoja_numeros is not None else None}
         if n in RECALCULAR_DESDE_ECOM and n not in incluir:
-            recalcular.append({**base, "motivo": "valor viejo guardado: recalcular desde Ecom; no se aplica hasta que lo confirmes", "en_censo_self_service": n in ss})
+            tipo = (censo.get("envios") or {}).get((censo.get("res") or {}).get(n) or "")
+            recalcular.append({**base, "motivo": "valor viejo guardado: recalcular desde Ecom; no se aplica hasta que lo confirmes", "en_censo_self_service": n in ss, "tipo_logistico_censo": f"{tipo[0]} / {tipo[1]}" if tipo else None,
+                               "regla_hoy": ("self_service (Flex): Costo Envio 0" if n in ss else "no es Flex según el censo: listCost − cost de Ecom, recalcular" if tipo else "sin tipo logístico en el censo")})
             continue
         if n not in ss:
             if not v.excluido:                                   # fuera del censo (p. ej. MERCADOECOMSA, sin token de ML): no se decide por tipo logístico, pero si el ERP ya está en 0 y el Sheet no, se sincroniza el Sheet
@@ -149,7 +155,8 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: da
         impacto = round(float(nuevo["rentabilidad"]) - float(v.rentabilidad or 0), 2)
         env = v.costo_envio or Decimal(0)
         por_envio = round(float(env / IVA_CARGOS if criterio_sin_iva(v.fecha_creacion_venta, v.cargos_sin_iva, v.canal_de_venta, v.usuario_integracion) else env), 2)       # lo que sale por quitar el envío (sin IVA si la fila ya tiene ese criterio)
-        corregir.append({**base, "incluida": n in RECALCULAR_DESDE_ECOM, "costo_envio_nuevo": 0.0, "neto_viejo": float(v.neto), "neto_nuevo": float(nuevo["neto"]), "rentabilidad_nueva": float(nuevo["rentabilidad"]),
+        sheet_en_0 = celdas is not None and n in celdas and _num_sheet(celdas[n].get("Costo Envio")) <= 0          # el Sheet ya tiene el envío en 0: se corrige solo el ERP
+        corregir.append({**base, "solo_erp": sheet_en_0, "incluida": n in RECALCULAR_DESDE_ECOM, "costo_envio_nuevo": 0.0, "neto_viejo": float(v.neto), "neto_nuevo": float(nuevo["neto"]), "rentabilidad_nueva": float(nuevo["rentabilidad"]),
                          "impacto_rentabilidad": impacto, "impacto_por_envio": por_envio, "impacto_otros_efectos": round(impacto - por_envio, 2)})
     por_cuenta: dict = {}
     por_mes: dict = {}
@@ -172,6 +179,9 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: da
                        "impacto_total_rentabilidad": round(sum(p["impacto_rentabilidad"] for p in corregir), 2), "por_cuenta": dict(sorted(por_cuenta.items())), "por_mes": dict(sorted(por_mes.items())),
                        "por_cuenta_y_mes": dict(sorted(por_cuenta_mes.items()))},
            "corregir": corregir, "a_mano": a_mano, "recalcular_desde_ecom": recalcular, "sheet_pendiente": sheet_pendiente, "candidatas_por_monto_fuera_del_censo": candidatas_monto, "en_censo_otro_tipo": en_censo_otro_tipo}
+    res["resumen"]["se_corrigen_solo_erp"] = sum(1 for p in corregir if p["solo_erp"])
+    res["resumen"]["se_corrigen_solo_erp_envio"] = round(sum(p["costo_envio_viejo"] for p in corregir if p["solo_erp"]), 2)
+    res["resumen"]["se_corrigen_y_no_estan_en_el_sheet_por_mes"] = dict(sorted(Counter(((p["fecha"] or "sin fecha")[:7]) for p in corregir if p.get("en_sheet") is False).items()))
     res["resumen"]["ya_en_0_en_erp_pendiente_en_el_sheet"] = len(sheet_pendiente)
     res["resumen"]["sheet_pendiente_envio"] = round(sum(p["costo_envio_sheet"] for p in sheet_pendiente), 2)
     res["resumen"]["sheet_pendiente_fuera_del_censo"] = sum(1 for p in sheet_pendiente if not p["en_censo_self_service"])
@@ -208,7 +218,10 @@ def _motivo_fuera_del_censo(v, n: str, censo: dict, hoja_numeros: set | None, ce
     if celdas is not None and n in celdas and _num_sheet(celdas[n].get("Costo Envio")) <= 0:
         return "en el Sheet tiene Costo Envio 0 (el censo solo toma filas con envío mayor que 0)", None
     if _cuenta(v) not in ("IT", "MT"):
-        return "cuenta no vinculada a Mercado Libre (sin token): el censo no la consulta", None
+        ef = (censo.get("ecom_flex") or {}).get(n)
+        if ef is not None:
+            return ("cuenta sin token de ML: Ecom la confirma self_service (Flex); se incluye con ?incluir_ecom=1" if ef else "cuenta sin token de ML: Ecom dice que NO es self_service (no se corrige)"), None
+        return "cuenta no vinculada a Mercado Libre (sin token): el censo no la consulta (confirmar con POST /ml-costo-envio/censo/confirmar-ecom)", None
     return "todavía sin consultar (el censo no llegó a esta fila o se interrumpió antes)", None
 
 
@@ -235,6 +248,8 @@ def informe(res: dict) -> str:
          "", f"De las {c['self_service']} self_service del censo no se corrigen {r['self_service_sin_fila_en_el_erp'] + sum(v['ordenes'] for v in r['descartadas'].values())} (más las {r['a_mano']} «a mano» y las recalcular desde Ecom):",
          f"  sin fila en el ERP: {r['self_service_sin_fila_en_el_erp']}"] + [f"  {k}: {v['ordenes']} órdenes · envío $ {_p(v['costo_envio'])}" for k, v in r["descartadas"].items()] + [
          f"Entre las que se corrigen, {r['no_estan_en_el_sheet']} no están en el Sheet (se corrigen solo en el ERP).",
+         "   por mes: " + (", ".join(f"{k} × {v}" for k, v in r["se_corrigen_y_no_estan_en_el_sheet_por_mes"].items()) or "ninguna"),
+         f"Entre las que se corrigen, {r['se_corrigen_solo_erp']} ya tienen Costo Envio 0 en el Sheet (envío en el ERP $ {_p(r['se_corrigen_solo_erp_envio'])}): se corrigen SOLO en el ERP, el Sheet no se escribe.",
          f"YA EN 0 EN EL ERP, PENDIENTES EN EL SHEET: {r['ya_en_0_en_erp_pendiente_en_el_sheet']} filas (envío en el Sheet $ {_p(r['sheet_pendiente_envio'])}; {r['sheet_pendiente_fuera_del_censo']} fuera del censo): «Aplicar» solo escribe el Sheet (envío, Neto, rentabilidad, %, SIN IVA), con el valor anterior en la auditoría.",
          f"Fuera del censo con monto exacto de Flex y ERP todavía con envío (NO se aplican, confirmar): {r['candidatas_por_monto_fuera_del_censo']}"] + [
          f"   · {k}: {v['filas']} filas · envío $ {_p(v['costo_envio'])}" for k, v in r["candidatas_por_motivo"].items()] + [
@@ -278,7 +293,7 @@ def preparar_lote(db: Session, plan: list[dict]) -> str:
             continue
         db.add(CorreccionCostoEnvio(lote=lote, numero_orden=p["numero_orden"], venta_id=p["venta_id"], cuenta=p["cuenta"], estado="pendiente", costo_envio_viejo=Decimal(str(p["costo_envio_viejo"])),
                                     costo_envio_nuevo=Decimal(0), neto_viejo=CC._num(p.get("neto_viejo")), neto_nuevo=CC._num(p.get("neto_nuevo")), rentabilidad_vieja=CC._num(p.get("rentabilidad_vieja")),
-                                    rentabilidad_nueva=CC._num(p.get("rentabilidad_nueva")), detalle={"tipo": "sheet_pendiente"} if solo_sheet else None, creado=_ahora(), actualizado=_ahora()))
+                                    rentabilidad_nueva=CC._num(p.get("rentabilidad_nueva")), detalle={"tipo": "sheet_pendiente"} if solo_sheet else ({"tipo": "solo_erp"} if p.get("solo_erp") else None), creado=_ahora(), actualizado=_ahora()))
     db.flush()
     return lote
 
@@ -328,7 +343,9 @@ def aplicar_tanda(db_factory, hoja, lote: str, n: int, costo_operacion_fn, parar
                 c.estado, c.actualizado = "erp_ok", _ahora()
                 db.commit()
                 filas_sheet = hoja.filas_por_numero.get(norm_orden(c.numero_orden), []) if hoja is not None else []
-                if hoja is None or not filas_sheet:
+                if (c.detalle or {}).get("tipo") == "solo_erp":                 # el Sheet ya tenía el envío en 0: no se escribe
+                    c.sheet_estado, c.estado = "ya_en_0_en_el_sheet", "completa"
+                elif hoja is None or not filas_sheet:
                     c.sheet_estado, c.estado = ("sin_sheet" if hoja is None else "no_esta_en_el_sheet"), "completa"
                 else:
                     f = _fila(v, cop)
@@ -441,7 +458,7 @@ def estado(db_factory=sesion) -> dict:
 
 
 # ───────────────────────── endpoints ─────────────────────────
-def _job_simular(job_id: str, desde: date | None = None, incluir: frozenset = frozenset()) -> None:
+def _job_simular(job_id: str, desde: date | None = None, incluir: frozenset = frozenset(), incluir_ecom: bool = False) -> None:
     j = _simulaciones[job_id]
     try:
         import ml_censo_envio
@@ -456,7 +473,7 @@ def _job_simular(job_id: str, desde: date | None = None, incluir: frozenset = fr
         except Exception as e:  # noqa: BLE001
             j["log"].append(f"No se pudo leer el Sheet ({type(e).__name__}): la simulación es solo del ERP.")
         with sesion() as db:
-            res = simular(db, censo, numeros, desde, celdas, incluir)
+            res = simular(db, censo, numeros, desde, celdas, incluir, incluir_ecom)
             db.rollback()
         j.update(status="done", result=res, en=time.time())
         j["log"].append(f"Listo: {res['resumen']['se_corrigen']} se corrigen.")
@@ -468,7 +485,7 @@ def _job_simular(job_id: str, desde: date | None = None, incluir: frozenset = fr
 
 
 @router.post("/simular")
-def ep_simular(desde: str | None = None, incluir: str | None = None) -> dict:
+def ep_simular(desde: str | None = None, incluir: str | None = None, incluir_ecom: bool = False) -> dict:
     """Simulación: no escribe nada. `?desde=YYYY-MM-DD` limita el plan a las órdenes de esa fecha en adelante (cola nueva tras el censo). `?incluir=1460157,1460159` suma a lo que se corrige esas órdenes
     de «recalcular desde Ecom» (solo si Maxx lo confirmó)."""
     try:
@@ -480,7 +497,7 @@ def ep_simular(desde: str | None = None, incluir: str | None = None) -> dict:
     job_id = f"ccef_{int(time.time() * 1000)}"
     _simulaciones[job_id] = {"status": "running", "log": [], "result": None, "en": time.time()}
     _simulando["job"] = job_id
-    threading.Thread(target=_job_simular, args=(job_id, d, frozenset(norm_orden(x) for x in (incluir or '').split(',') if x.strip())), daemon=True).start()
+    threading.Thread(target=_job_simular, args=(job_id, d, frozenset(norm_orden(x) for x in (incluir or '').split(',') if x.strip()), incluir_ecom), daemon=True).start()
     return {"job_id": job_id}
 
 
