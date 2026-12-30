@@ -320,6 +320,8 @@ def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincro
             return {"status": "ya_corriendo", **estado()}
         if acreditacion_corriendo():
             return {"status": "bloqueada_por_acreditacion", "motivo": "Hay una acreditación de MP corriendo: el censo no arranca mientras tanto (comparten el Sheet y las consultas a MP). Esperá a que termine.", **estado()}
+        if _confirmacion["corriendo"]:
+            return {"status": "bloqueada_por_acreditacion", "motivo": "Está corriendo la confirmación por Ecom (guarda en el mismo censo): el censo no arranca mientras tanto. Esperá a que termine.", **estado()}
         if _correccion_corriendo():
             return {"status": "bloqueada_por_acreditacion", "motivo": "Está corriendo la corrección de órdenes con costo 0 (escribe en el Sheet): el censo no arranca mientras tanto. Esperá a que termine.", **estado()}
         _parar.clear()
@@ -347,11 +349,12 @@ def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincro
             mp = None if desde_erp else MA.ClienteMP(mp_get or MA.mp_real(), tope=TOPE_MP)
             ml = (ml_fn or CE._ml_real)()
             if desde_erp:
-                if envios_fn is None:
+                envios = envios_fn            # no se reasigna `envios_fn`: dentro de `hilo` lo volvería local y daría UnboundLocalError
+                if envios is None:
                     from rentabilidad.envios_ecom import envios_de_ordenes
                     from rentabilidad.ingesta_ecom_api import EcomApiClient
                     cli = EcomApiClient()
-                    envios_fn = lambda ped: envios_de_ordenes(cli, ped)  # noqa: E731
+                    envios = lambda ped: envios_de_ordenes(cli, ped)  # noqa: E731
                 _estado["log"].append(f"{len(filas)} ventas de ML con Costo Envio de la escalera leídas del ERP (solo lectura); ya resueltas: {len(c['res'])}.")
             else:
                 _estado["log"].append(f"{len(filas)} ventas de ML leídas del Sheet (solo lectura); ya resueltas: {len(c['res'])}.")
@@ -359,7 +362,7 @@ def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincro
             while True:
                 k += 1
                 if desde_erp:
-                    r = tanda_erp(filas, c, ml, envios_fn, max(1, min(int(n), TANDA_MAX)), guardar_fn=guardar, progreso=lambda t: _estado["log"].append(t), parar=_parar.is_set, avance=avance)
+                    r = tanda_erp(filas, c, ml, envios, max(1, min(int(n), TANDA_MAX)), guardar_fn=guardar, progreso=lambda t: _estado["log"].append(t), parar=_parar.is_set, avance=avance)
                 else:
                     mp.llamadas = 0
                     r = tanda(filas, c, mp, ml, max(1, min(int(n), TANDA_MAX)), guardar_fn=guardar, progreso=lambda t: _estado["log"].append(t), parar=_parar.is_set, avance=avance)
@@ -437,25 +440,100 @@ async def ep_censo(request: Request, tanda: int = TANDA_DEFECTO, reiniciar: bool
     return r
 
 
+_confirmacion: dict = {"corriendo": False, "inicio": None, "termino": None, "error": None, "log": [], "progreso": None, "resultado": None, "frenando": False}
+_parar_confirmacion = threading.Event()
+CONFIRMAR_LOTE = 40            # órdenes por consulta a Ecom (rango de fechas corto = consulta liviana)
+
+
+def confirmacion_estado() -> dict:
+    return {**{k: v for k, v in _confirmacion.items() if k != "log"}, "log": _confirmacion["log"][-20:]}
+
+
+def lanzar_confirmacion(flex_fn=None, cands_fn=None, sincrono: bool = False, lote: int = CONFIRMAR_LOTE) -> dict:
+    """Confirmación por Ecom en SEGUNDO PLANO (solo lectura en Ecom): de a `lote` órdenes, guarda en `ecom_flex` después de cada lote (reanudable: lo ya confirmado no se vuelve a pedir). Avance y resultado:
+    GET /ml-costo-envio/censo/confirmar-ecom. No arranca con el censo corriendo (comparten lo guardado)."""
+    with _lock:
+        if _confirmacion["corriendo"]:
+            return {"status": "ya_corriendo", **confirmacion_estado()}
+        if _estado["corriendo"]:
+            return {"status": "bloqueada", "motivo": "El censo está corriendo (guarda en el mismo lugar): esperá a que termine o frenalo.", **confirmacion_estado()}
+        _parar_confirmacion.clear()
+        _confirmacion["corriendo"], _confirmacion["inicio"], _confirmacion["termino"], _confirmacion["error"] = True, datetime.now(timezone.utc).isoformat(), None, None
+        _confirmacion["log"], _confirmacion["progreso"], _confirmacion["resultado"], _confirmacion["frenando"] = ["Inicio de la confirmación por Ecom."], None, None, False
+
+    def hilo():
+        try:
+            from rentabilidad import db as _db
+            if cands_fn is None:
+                with _db.sesion() as db:
+                    cands = candidatas_sin_token(db)
+            else:
+                cands = cands_fn()
+            fn = flex_fn
+            if fn is None:
+                from rentabilidad.envios_ecom import flex_de_ordenes
+                from rentabilidad.ingesta_ecom_api import EcomApiClient
+                cli = EcomApiClient()
+                fn = lambda ped: flex_de_ordenes(cli, ped)  # noqa: E731
+            c = cargar()
+            c.setdefault("ecom_flex", {})
+            cands = sorted(cands, key=lambda f: (str(f.get("fecha") or ""), f["orden"]))
+            pend = [f for f in cands if f["orden"] not in c["ecom_flex"]]
+            _confirmacion["log"].append(f"{len(cands)} ventas de ML sin token con envío de la escalera; por confirmar: {len(pend)}.")
+            sin_ubicar: list[str] = []
+            for i in range(0, len(pend), max(1, lote)):
+                if _parar_confirmacion.is_set():
+                    _confirmacion["termino"] = "frenado"
+                    _confirmacion["log"].append("Frenado por el usuario: lo confirmado quedó guardado.")
+                    break
+                r = confirmar_por_ecom(pend[i:i + lote], c, fn, n=lote)
+                guardar(c)
+                sin_ubicar += r["sin_ubicar_en_ecom"]
+                hechas = sum(1 for f in cands if f["orden"] in c["ecom_flex"])
+                _confirmacion["progreso"] = {"confirmadas": hechas, "total": len(cands), "sin_ubicar_en_ecom": len(sin_ubicar)}
+                _confirmacion["log"].append(f"Lote {i // lote + 1}: {r['confirmadas_por_ecom']} confirmadas de {r['consultadas']}.")
+            else:
+                _confirmacion["termino"] = "completo"
+            _confirmacion["resultado"] = {"candidatas": len(cands), "confirmadas_por_ecom": sum(1 for f in cands if f["orden"] in c["ecom_flex"]), "flex": sum(1 for f in cands if c["ecom_flex"].get(f["orden"]) is True),
+                                          "no_flex": sum(1 for f in cands if c["ecom_flex"].get(f["orden"]) is False), "sin_ubicar_en_ecom": sin_ubicar,
+                                          "ordenes": [{"orden": f["orden"], "cuenta": f["cuenta"], "fecha": str(f["fecha"]), "envio": f["costo"], "ecom_flex": c["ecom_flex"].get(f["orden"])} for f in cands]}
+        except Exception as e:  # noqa: BLE001
+            _confirmacion["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+            _confirmacion["log"].append("Error: " + _confirmacion["error"])
+        finally:
+            _confirmacion["corriendo"], _confirmacion["frenando"] = False, False
+    if sincrono:
+        hilo()
+    else:
+        threading.Thread(target=hilo, name="ml-censo-confirmar-ecom", daemon=True).start()
+    return {"status": "started", **confirmacion_estado()}
+
+
 @router.post("/censo/confirmar-ecom")
 async def ep_confirmar_ecom(request: Request):
-    """Solo lectura en Ecom: para las órdenes de ML de cuentas SIN token (MERCADOECOMSA) con envío en la escalera de Flex, dice qué tipo logístico tiene Ecom (filtro `logistic_type = self_service`). Se guarda aparte
-    (`ecom_flex`); no cambia el censo de ML ni corrige nada. Solo administrador."""
+    """Solo lectura en Ecom, en SEGUNDO PLANO: para las órdenes de ML de cuentas SIN token (MERCADOECOMSA) con envío en la escalera de Flex, dice qué tipo logístico tiene Ecom (filtro `logistic_type = self_service`).
+    Responde enseguida; el avance y el resultado se ven en GET /ml-costo-envio/censo/confirmar-ecom; lo confirmado queda en el censo guardado (`ecom_flex`). No cambia el censo de ML ni corrige nada. Solo administrador."""
     import ml_consulta
     ml_consulta._admin(request)
+    return await run_in_threadpool(lanzar_confirmacion)
 
-    def hacer():
-        from rentabilidad import db as _db
-        from rentabilidad.envios_ecom import flex_de_ordenes
-        from rentabilidad.ingesta_ecom_api import EcomApiClient
-        cli = EcomApiClient()
-        with _db.sesion() as db:
-            cands = candidatas_sin_token(db)
-        c = cargar()
-        r = confirmar_por_ecom(cands, c, lambda ped: flex_de_ordenes(cli, ped))
-        guardar(c)
-        return {**r, "candidatas": len(cands), "ordenes": [{"orden": f["orden"], "cuenta": f["cuenta"], "fecha": str(f["fecha"]), "envio": f["costo"], "ecom_flex": c["ecom_flex"].get(f["orden"])} for f in cands]}
-    return await run_in_threadpool(hacer)
+
+@router.get("/censo/confirmar-ecom")
+async def ep_confirmar_ecom_estado(request: Request):
+    import ml_consulta
+    ml_consulta._admin(request)
+    return confirmacion_estado()
+
+
+@router.post("/censo/confirmar-ecom/frenar")
+async def ep_confirmar_ecom_frenar(request: Request):
+    import ml_consulta
+    ml_consulta._admin(request)
+    if not _confirmacion["corriendo"]:
+        return {"status": "no_corre", **confirmacion_estado()}
+    _parar_confirmacion.set()
+    _confirmacion["frenando"] = True
+    return {"status": "frenando", **confirmacion_estado()}
 
 
 @router.post("/censo/frenar")
