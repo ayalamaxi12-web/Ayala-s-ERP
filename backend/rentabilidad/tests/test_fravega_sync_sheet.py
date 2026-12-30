@@ -70,3 +70,57 @@ def test_aviso_de_mas_de_20_dias_sin_liquidar(db_session):
     db_session.commit()
     r = F.sin_liquidar(db_session, 20, hoy)
     assert [x["numero_orden"] for x in r] == ["1"] and r[0]["dias"] == 25
+
+
+def _hoja_con(filas):
+    """Sheet con varias filas: [(numero, neto, rentabilidad)]."""
+    cab = [t for t, _ in COLUMNAS]
+    i = {t: n for n, t in enumerate(cab)}
+    out = []
+    for numero, neto, rent in filas:
+        f = [""] * len(cab)
+        f[i["Numero Orden"]], f[i["Canal De Venta"]], f[i["Comision Venta"]], f[i["Costo Envio"]], f[i["Neto"]], f[i["Rentabilidad"]], f[i["Criterio de cargos"]] = numero, "Fravega", 100, 100, neto, rent, "como trae Ecom"
+        out.append(f)
+    ws = WS(cab, out)
+    return HojaSheet(ws), ws, i
+
+
+def test_la_rentabilidad_baja_mas_que_el_neto_solo_si_el_costo_del_sheet_no_es_el_del_erp(db_session):
+    """Rentabilidad = Neto − Costo Total: la diferencia «otros» sale de filas cuyo Sheet usó otro costo (acá: costo 0 en el Sheet, 789 hoy en el ERP; y otra con el mismo costo)."""
+    db_session.add_all([_venta("A", date(2026, 12, 10), orden_ext="vA", neto=D(0), rentabilidad=D(-789), costo_total=D(789)), _venta("B", date(2026, 12, 11), orden_ext="vB", neto=D(560000), rentabilidad=D(500000), costo_total=D(60000))])
+    db_session.commit()
+    hoja, ws, i = _hoja_con([("A", 0, 0), ("B", 400000, 340000)])                  # A: Sheet con costo 0 · B: Sheet con costo 60.000 (igual al ERP)
+    r = F.simular(db_session, hoja, costo_operacion=D("149.12"))
+    por = {p["numero_orden"]: p for p in r["plan"]}
+    assert por["A"]["diferencia_neto"] == 0 or "Neto" not in por["A"]["columnas"]
+    assert por["A"]["diferencia_otros"] == -789.0 and por["A"]["costo_total_sheet"] == 0.0 and "costo 0" in por["A"]["causa_otros"]
+    assert por["B"]["diferencia_otros"] == 0.0 and por["B"]["costo_total_sheet"] == 60000.0 and por["B"]["diferencia_rentabilidad"] == por["B"]["diferencia_neto"] == 160000.0
+    o = r["desglose"]["otros_efectos"]
+    assert o["filas_con_diferencia"] == 1 and o["diferencia_total"] == -789.0 and [m["numero_orden"] for m in o["mayores"]] == ["A"] and r["resumen"]["diferencia_otros"] == -789.0
+
+
+def test_estimadas_con_la_quincena_cargada_y_sin_liquidar_por_mes_y_estado(db_session):
+    hoy = date(2026, 12, 29)
+    est = "estimado por promedio"
+    db_session.add_all([_venta("E1", date(2026, 9, 5), orden_ext="vE1", fuente_cargos=est, origen_comision="ESTIMADO_FRAVEGA"), _venta("E2", date(2026, 10, 20), orden_ext="vE2", fuente_cargos=est, origen_comision="ESTIMADO_FRAVEGA"),
+                        _venta("L1", date(2026, 9, 6), orden_ext="vL1"), _venta("R", date(2026, 9, 7), orden_ext="vR", fuente_cargos=est, estado_pago="Reembolsado", estado_venta="Cancelada")])
+    db_session.add_all([LiquidacionFravega(orden="vL1", valor_sku=D(1), comision=D(1), fee_logistico=D(1), liquidacion_desde=date(2026, 9, 1), liquidacion_hasta=date(2026, 9, 15), archivo="x")])
+    db_session.commit()
+    hoja, _, _ = _hoja("zzz")
+    r = F.simular(db_session, hoja, costo_operacion=D("149.12"))
+    e = r["desglose"]["estimadas_con_quincena_cargada"]
+    assert sorted(x["numero_orden"] for x in e["lista"]) == ["E1", "R"] and e["total"] == 2 and e["por_mes"]["2026-09"]["ordenes"] == 2        # E2 (octubre): su quincena no está cargada
+    assert e["quincenas_cargadas"] == ["01/09/2026–15/09/2026"] and "Reembolsado / Cancelada" in e["por_estado_pago_y_venta"]
+    sl = F.sin_liquidar(db_session, 20, hoy)
+    d = F._desglose(db_session, [], [], sl)["sin_liquidar"]
+    assert d["total"] == len(sl) == 3 and d["por_mes"]["2026-09"]["ordenes"] == 2 and d["por_mes"]["2026-10"]["ordenes"] == 1 and d["por_estado_pago_y_venta"]["Reembolsado / Cancelada"]["ordenes"] == 1
+
+
+def test_csv_del_plan_trae_todas_las_filas_con_la_fuente(db_session):
+    db_session.add_all([_venta("1464180", date(2026, 12, 10), orden_ext="v1"), _venta("2", date(2026, 12, 11), orden_ext="v2", fuente_cargos="estimado por promedio")])
+    db_session.commit()
+    hoja, _, _ = _hoja_con([("1464180", 1, 1), ("2", 1, 1)])
+    r = F.simular(db_session, hoja, costo_operacion=D("149.12"))
+    filas = F.csv_de(r).strip().splitlines()
+    assert len(filas) == 1 + len(r["plan"]) == 3 and filas[0].split(";")[:6] == ["numero_orden", "orden_externa", "fecha", "mes", "cuenta", "fuente"] and "estimado por promedio" in filas[2]
+    assert F.csv_de(r, "estimadas").startswith("numero_orden;") and F.csv_de(r, "sin_liquidar").startswith("numero_orden;")

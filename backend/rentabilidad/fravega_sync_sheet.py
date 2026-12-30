@@ -13,6 +13,8 @@ También informa las órdenes de Frávega con más de 20 días sin liquidar (`si
 """
 from __future__ import annotations
 
+import csv
+import io
 import threading
 import time
 import unicodedata
@@ -21,6 +23,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from . import correccion_costo_cero as CC
@@ -98,7 +101,7 @@ def sin_liquidar(db: Session, dias: int = DIAS_SIN_LIQUIDAR, hoy: date | None = 
         if v.orden_externa and v.orden_externa in con_liq:
             continue
         out.append({"numero_orden": v.numero_orden, "orden_externa": v.orden_externa, "fecha": v.fecha_creacion_venta.isoformat(), "dias": ((hoy or date.today()) - v.fecha_creacion_venta).days,
-                    "precio_final": float(v.precio_final or 0), "estado_pago": v.estado_pago, "fuente_actual": v.fuente_cargos, "observacion": v.observacion})
+                    "precio_final": float(v.precio_final or 0), "estado_pago": v.estado_pago, "estado_venta": v.estado_venta, "fuente_actual": v.fuente_cargos, "observacion": v.observacion})
     return sorted(out, key=lambda x: x["fecha"])
 
 
@@ -127,6 +130,93 @@ def _distinto(titulo: str, sheet, erp) -> bool:
     if a is None and b is None:
         return False
     return abs((a or 0.0) - (b or 0.0)) > (0.0001 if "%" in titulo else TOLERANCIA)
+
+
+def _celda(celdas: dict, titulo: str, ref):
+    return _numero(celdas[titulo][ref - 1]) if (ref is not None and titulo in celdas and ref - 1 < len(celdas[titulo])) else None
+
+
+def _otros_efectos(f: dict) -> dict:
+    """Rentabilidad = Neto − Costo Total. Por eso la rentabilidad baja MÁS (o menos) que el Neto solo cuando el Costo Total que usó la fila del Sheet no es el que tiene hoy el ERP: `otros = Δrentabilidad − Δneto = −Δcosto`.
+    El costo que usó el Sheet se deduce de sus propias celdas (Neto viejo − Rentabilidad vieja); no se lee la columna «Costo Total» (esta herramienta no la sincroniza)."""
+    nv, rv = f.get("neto_sheet"), f.get("rentabilidad_sheet")
+    otros = round(f["diferencia_rentabilidad"] - f["diferencia_neto"], 2)
+    if nv is None or rv is None:
+        causa = "el Sheet no tiene Neto o Rentabilidad numéricos en la fila (no se puede deducir su costo)"
+        return {"diferencia_otros": otros, "costo_total_sheet": None, "causa_otros": causa}
+    costo_sheet = round(nv - rv, 2)
+    c_erp = f["costo_total_erp"]
+    if abs(otros) <= 0.01:
+        causa = "sin diferencia: el costo del Sheet coincide con el del ERP"
+    elif abs(costo_sheet) <= 0.01 and c_erp > 0:
+        causa = "el Sheet tenía costo 0 (la fila se escribió antes de resolver el costo del producto) y el ERP hoy usa costo"
+    elif costo_sheet > 0 and c_erp <= 0.01:
+        causa = "el Sheet tenía costo y el ERP hoy tiene costo 0"
+    else:
+        causa = "el costo del producto cambió en el ERP desde que se escribió la fila (costo, tipo de cambio o unidades)"
+    return {"diferencia_otros": otros, "costo_total_sheet": costo_sheet, "causa_otros": causa}
+
+
+def _desglose(db: Session, plan: list[dict], ventas: list, sl: list[dict], hoy: date | None = None) -> dict:
+    """Tablas del desglose (solo lectura): de dónde sale la diferencia entre rentabilidad y Neto, estimadas con la quincena ya cargada y sin liquidar por mes y estado."""
+    from .persistencia import ARCHIVO_PROXIMA_LIQUIDACION
+    # 1) otros efectos
+    con = [f for f in plan if abs(f["diferencia_otros"]) > 0.01]
+    por_causa: dict = {}
+    for f in con:
+        d = por_causa.setdefault(f["causa_otros"], {"filas": 0, "diferencia_otros": 0.0})
+        d["filas"] += 1
+        d["diferencia_otros"] = round(d["diferencia_otros"] + f["diferencia_otros"], 2)
+    por_mes: dict = {}
+    for f in con:
+        d = por_mes.setdefault(f["fecha"][:7], {"filas": 0, "diferencia_otros": 0.0})
+        d["filas"] += 1
+        d["diferencia_otros"] = round(d["diferencia_otros"] + f["diferencia_otros"], 2)
+    otros = {"diferencia_total": round(sum(f["diferencia_otros"] for f in plan), 2), "filas_con_diferencia": len(con), "por_causa": por_causa, "por_mes": dict(sorted(por_mes.items())),
+             "mayores": [{k: f[k] for k in ("numero_orden", "fecha", "fuente", "neto_viejo", "neto_nuevo", "rentabilidad_vieja", "rentabilidad_nueva", "diferencia_neto", "diferencia_rentabilidad", "diferencia_otros", "costo_total_sheet", "costo_total_erp", "causa_otros")}
+                         for f in sorted(con, key=lambda x: -abs(x["diferencia_otros"]))[:50]]}
+    # 2) estimadas cuya quincena ya está cargada y la orden no figura en la liquidación
+    liqs = db.query(LiquidacionFravega.liquidacion_desde, LiquidacionFravega.liquidacion_hasta, LiquidacionFravega.archivo).distinct().all()
+    quincenas = sorted({(d, h) for d, h, a in liqs if (a or "") != ARCHIVO_PROXIMA_LIQUIDACION})
+    con_liq = {f[0] for f in db.query(LiquidacionFravega.orden).distinct().all()}
+    est = []
+    for v in ventas:
+        fuente = v.fuente_cargos or ""
+        if fuente.startswith("liquidación real") or not v.fecha_creacion_venta or (v.orden_externa and v.orden_externa in con_liq):
+            continue
+        q = next(((d, h) for d, h in quincenas if d <= v.fecha_creacion_venta <= h), None)
+        if q is None:
+            continue
+        est.append({"numero_orden": v.numero_orden, "orden_externa": v.orden_externa, "fecha": v.fecha_creacion_venta.isoformat(), "quincena": f"{q[0]:%d/%m}–{q[1]:%d/%m/%Y}", "cuenta": v.usuario_integracion,
+                    "estado_pago": v.estado_pago, "estado_venta": v.estado_venta, "fuente": fuente, "precio_final": float(v.precio_final or 0), "neto": float(v.neto or 0), "observacion": v.observacion})
+    est.sort(key=lambda x: (x["fecha"], x["numero_orden"]))
+    e_mes: dict = {}
+    for x in est:
+        d = e_mes.setdefault(x["fecha"][:7], {"ordenes": 0, "facturacion": 0.0})
+        d["ordenes"] += 1
+        d["facturacion"] = round(d["facturacion"] + x["precio_final"], 2)
+    e_est: dict = {}
+    for x in est:
+        k = f"{x['estado_pago'] or '—'} / {x['estado_venta'] or '—'}"
+        e_est[k] = e_est.get(k, 0) + 1
+    estimadas = {"total": len(est), "por_mes": dict(sorted(e_mes.items())), "por_estado_pago_y_venta": dict(sorted(e_est.items(), key=lambda kv: -kv[1])), "quincenas_cargadas": [f"{d:%d/%m/%Y}–{h:%d/%m/%Y}" for d, h in quincenas], "lista": est}
+    # 3) sin liquidar por mes y por estado
+    m: dict = {}
+    for x in sl:
+        d = m.setdefault(x["fecha"][:7], {"ordenes": 0, "facturacion": 0.0, "por_estado": {}})
+        d["ordenes"] += 1
+        d["facturacion"] = round(d["facturacion"] + x["precio_final"], 2)
+        k = f"{x.get('estado_pago') or '—'} / {x.get('estado_venta') or '—'}"
+        d["por_estado"][k] = d["por_estado"].get(k, 0) + 1
+    por_estado: dict = {}
+    for x in sl:
+        k = f"{x.get('estado_pago') or '—'} / {x.get('estado_venta') or '—'}"
+        e = por_estado.setdefault(k, {"ordenes": 0, "facturacion": 0.0})
+        e["ordenes"] += 1
+        e["facturacion"] = round(e["facturacion"] + x["precio_final"], 2)
+    sin = {"total": len(sl), "por_mes": dict(sorted(m.items())), "por_estado_pago_y_venta": dict(sorted(por_estado.items(), key=lambda kv: -kv[1]["ordenes"])),
+           "nota": "«Estado» = el que Ecom trajo al ingresar la orden (estado de pago / estado de venta guardados en el ERP). Para el estado ACTUAL en Ecom: tarjeta «Reembolsadas o canceladas en Ecom»."}
+    return {"otros_efectos": otros, "estimadas_con_quincena_cargada": estimadas, "sin_liquidar": sin}
 
 
 def simular(db: Session, hoja, costo_operacion=None, dias: int = DIAS_SIN_LIQUIDAR) -> dict:
@@ -162,7 +252,10 @@ def simular(db: Session, hoja, costo_operacion=None, dias: int = DIAS_SIN_LIQUID
         fila = {"numero_orden": v.numero_orden, "venta_id": v.id, "categoria": CAT_SYNC, "cuenta": v.usuario_integracion, "fecha": (v.fecha_creacion_venta or date.min).isoformat(), "fuente": fuente, "filas_sheet": filas,
                 "columnas": dif, "antes": {k: (x if isinstance(x, (int, float)) or x is None else str(x)) for k, x in antes.items()}, "despues": {k: (float(x) if isinstance(x, Decimal) else x) for k, x in despues.items()},
                 "diferencia_comision": d("Comision Venta"), "diferencia_envio": d("Costo Envio"), "diferencia_neto": d("Neto"), "diferencia_rentabilidad": d("Rentabilidad"),
-                "neto_viejo": _numero(antes.get("Neto")), "neto_nuevo": float(v.neto), "rentabilidad_vieja": _numero(antes.get("Rentabilidad")), "rentabilidad_nueva": float(v.rentabilidad or 0)}
+                "neto_viejo": _numero(antes.get("Neto")), "neto_nuevo": float(v.neto), "rentabilidad_vieja": _numero(antes.get("Rentabilidad")), "rentabilidad_nueva": float(v.rentabilidad or 0),
+                "orden_externa": v.orden_externa, "estado_pago": v.estado_pago, "estado_venta": v.estado_venta, "costo_total_erp": float(v.costo_total or 0),
+                "neto_sheet": _celda(celdas, "Neto", ref), "rentabilidad_sheet": _celda(celdas, "Rentabilidad", ref)}
+        fila.update(_otros_efectos(fila))
         plan.append(fila)
         base = fuente.split(" (")[0].split(" · ")[0]
         pf = por_fuente.setdefault(base, {"filas": 0, "diferencia_comision": 0.0, "diferencia_envio": 0.0, "diferencia_neto": 0.0, "diferencia_rentabilidad": 0.0})
@@ -176,6 +269,10 @@ def simular(db: Session, hoja, costo_operacion=None, dias: int = DIAS_SIN_LIQUID
                        "sin_liquidar_mas_de_dias": len(sl), **tot}}
     res["informe"] = informe(res)
     res["plan"] = plan
+    res["desglose"] = _desglose(db, plan, ventas, sl)
+    r = res["desglose"]
+    res["resumen"]["diferencia_otros"] = r["otros_efectos"]["diferencia_total"]
+    res["resumen"]["estimadas_con_quincena_cargada"] = r["estimadas_con_quincena_cargada"]["total"]
     return res
 
 
@@ -405,6 +502,54 @@ def ep_simular() -> dict:
 @router.get("/simular/{job_id}")
 def ep_simular_estado(job_id: str) -> dict:
     return _simulaciones.get(job_id) or {"status": "not_found"}
+
+
+def _simulacion_lista(job_id: str) -> dict:
+    j = _simulaciones.get(job_id)
+    if j is None or j.get("status") != "done":
+        raise HTTPException(404, "Esa simulación no existe, no terminó o ya se usó (vale 60 minutos y se borra al aplicar): bajá el CSV antes de aplicar.")
+    return j["result"]
+
+
+@router.get("/simular/{job_id}/desglose")
+def ep_desglose(job_id: str) -> dict:
+    """Solo lectura: de dónde sale la diferencia entre rentabilidad y Neto, las estimadas con la quincena ya cargada y las sin liquidar por mes y estado (de la simulación `job_id`)."""
+    return _simulacion_lista(job_id)["desglose"]
+
+
+def csv_de(res: dict, que: str = "plan") -> str:
+    """CSV (`;`, UTF-8 con BOM) de la simulación: `plan` = las filas a sincronizar con la columna de fuente; `estimadas` = estimadas con la quincena cargada; `sin_liquidar` = más de N días sin liquidar."""
+    out = io.StringIO()
+    w = csv.writer(out, delimiter=";")
+    if que == "estimadas":
+        cab = ["numero_orden", "orden_externa", "fecha", "quincena_cargada", "cuenta", "estado_pago", "estado_venta", "fuente", "precio_final", "neto", "observacion"]
+        w.writerow(cab)
+        for x in res["desglose"]["estimadas_con_quincena_cargada"]["lista"]:
+            w.writerow([x[k] if x[k] is not None else "" for k in cab])
+    elif que == "sin_liquidar":
+        cab = ["numero_orden", "orden_externa", "fecha", "dias", "estado_pago", "estado_venta", "fuente_actual", "precio_final", "observacion"]
+        w.writerow(cab)
+        for x in res["sin_liquidar"]:
+            w.writerow([x.get(k) if x.get(k) is not None else "" for k in cab])
+    else:
+        cab = ["numero_orden", "orden_externa", "fecha", "mes", "cuenta", "fuente", "columnas_que_cambian", "filas_sheet", "estado_pago", "estado_venta", "comision_antes", "comision_despues", "diferencia_comision", "envio_antes",
+               "envio_despues", "diferencia_envio", "neto_viejo", "neto_nuevo", "diferencia_neto", "rentabilidad_vieja", "rentabilidad_nueva", "diferencia_rentabilidad", "diferencia_otros", "costo_total_sheet", "costo_total_erp", "causa_otros"]
+        w.writerow(cab)
+        for f in res["plan"]:
+            a, d = f["antes"], f["despues"]
+            w.writerow([f["numero_orden"], f.get("orden_externa") or "", f["fecha"], f["fecha"][:7], f.get("cuenta") or "", f["fuente"], " | ".join(f["columnas"]), ",".join(str(x) for x in f["filas_sheet"]),
+                        f.get("estado_pago") or "", f.get("estado_venta") or "", a.get("Comision Venta", ""), d.get("Comision Venta", ""), f["diferencia_comision"], a.get("Costo Envio", ""), d.get("Costo Envio", ""), f["diferencia_envio"],
+                        f["neto_viejo"] if f["neto_viejo"] is not None else "", f["neto_nuevo"], f["diferencia_neto"], f["rentabilidad_vieja"] if f["rentabilidad_vieja"] is not None else "", f["rentabilidad_nueva"],
+                        f["diferencia_rentabilidad"], f["diferencia_otros"], f["costo_total_sheet"] if f["costo_total_sheet"] is not None else "", f["costo_total_erp"], f["causa_otros"]])
+    return out.getvalue()
+
+
+@router.get("/simular/{job_id}/csv")
+def ep_csv(job_id: str, que: str = "plan") -> Response:
+    """CSV de la simulación (`?que=plan|estimadas|sin_liquidar`). Solo lectura; hay que bajarlo antes de Aplicar (la simulación se usa una sola vez)."""
+    if que not in ("plan", "estimadas", "sin_liquidar"):
+        raise HTTPException(422, "que: plan, estimadas o sin_liquidar.")
+    return Response("\ufeff" + csv_de(_simulacion_lista(job_id), que), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="fravega_sync_{que}.csv"'})
 
 
 @router.post("/aplicar")
