@@ -281,3 +281,23 @@ def test_aplicar_leyenda_solo_notas_y_pestana_sin_pisar_notas_ajenas():
     assert all(p["updateCells"]["range"]["startRowIndex"] == 0 and p["updateCells"]["range"]["sheetId"] == 7 for p in api.pedidos) and hoja.ws.escrituras == []
     assert api.hojas[LS.PESTANA].datos[0] == list(LS.CAB)
     assert LS.aplicar(hoja)["pestana_creada"] is False                                                           # idempotente
+
+
+def test_simular_y_aplicar_por_mes_tocan_solo_ese_mes(db_session):
+    """Septiembre, octubre y noviembre, cada uno con su Simular y su Aplicar: el plan de un mes no incluye ventas de otro."""
+    db_session.add_all([_v("S1", date(2026, 9, 10), periodo="2026-09"), _v("S2", date(2026, 9, 20), periodo="2026-09"), _v("O1", date(2026, 10, 5), periodo="2026-10"), _v("N1", date(2026, 11, 3), periodo="2026-11")])
+    db_session.commit()
+    for v in db_session.query(VentaEcom).all():
+        recalcular_venta_ecom(db_session, v)
+    todo = V.simular(db_session, None)
+    sep, octu = V.simular(db_session, None, solo_mes="2026-09"), V.simular(db_session, None, "2026-10")
+    assert {p["numero_orden"] for p in todo["corregir"]} == {"S1", "S2", "O1", "N1"} and todo["mes"] is None
+    assert {p["numero_orden"] for p in sep["corregir"]} == {"S1", "S2"} and sep["mes"] == "2026-09" and set(sep["resumen"]["por_mes"]) == {"2026-09"}
+    assert {p["numero_orden"] for p in octu["corregir"]} == {"O1"} and "solamente" in V.informe(octu)
+    lote = V.preparar_lote(db_session, sep["corregir"])
+    db_session.commit()
+    V.aplicar_tanda(_factory(db_session), None, lote, 100, lambda db: D("149.12"))
+    est = {v.numero_orden: v.cargos_sin_iva for v in db_session.query(VentaEcom).all()}
+    assert est["S1"] is True and est["S2"] is True and not est["O1"] and not est["N1"]
+    assert {p["numero_orden"] for p in V.simular(db_session, None, solo_mes="2026-09")["corregir"]} == set()             # septiembre ya quedó consistente
+    assert {p["numero_orden"] for p in V.simular(db_session, None, "2026-10")["corregir"]} == {"O1"}

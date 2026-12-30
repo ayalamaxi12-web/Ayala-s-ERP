@@ -600,3 +600,42 @@ async def ep_censo_estado(request: Request):
     import ml_consulta
     ml_consulta._admin(request)
     return estado()
+
+
+def ventas_con_envio(db, c: dict, monto: float = 8990.0, desde=None) -> dict:
+    """Solo lectura: las ventas del ERP con ese Costo Envio exacto (por defecto $8.990) y lo que el censo sabe de cada una. $8.990 NO es un escalón de la escalera que el censo consulta (4491 / 6291 / 8091, `ml_costo_envio.ESCALERA`),
+    pero SÍ está en la lista de montos «Flex por monto exacto» de la ingesta y de la corrección de Flex: por eso no se resuelve sola y aparece, si es de ML, como «candidata por monto fuera del censo»."""
+    import mp_acreditacion as MA
+    from datetime import date as _d
+    from rentabilidad.models import VentaEcom
+    from rentabilidad.rechequeo_ecom import norm_orden
+    filas = []
+    for v in db.query(VentaEcom).all():
+        if abs(float(v.costo_envio or 0) - monto) > 0.01 or (desde and (not v.fecha_creacion_venta or v.fecha_creacion_venta < desde)):
+            continue
+        n = norm_orden(v.numero_orden)
+        sid = (c.get("res") or {}).get(n)
+        tipo = (c.get("envios") or {}).get(sid or "")
+        filas.append({"numero_orden": v.numero_orden, "fecha": v.fecha_creacion_venta.isoformat() if v.fecha_creacion_venta else None, "canal": v.canal_de_venta, "cuenta": MA.cuenta_de(v.usuario_integracion) or (v.usuario_integracion or "otra"),
+                      "excluida": bool(v.excluido), "estado_pago": v.estado_pago, "costo_envio": float(v.costo_envio or 0), "en_censo": sid is not None, "tipo_logistico": f"{tipo[0]} / {tipo[1]}" if tipo else None,
+                      "motivo_sin_resolver": (c.get("sin") or {}).get(n), "ecom_flex": (c.get("ecom_flex") or {}).get(n)})
+    return {"monto": monto, "desde": desde.isoformat() if desde else None, "cantidad": len(filas), "filas": sorted(filas, key=lambda x: (x["fecha"] or "", x["numero_orden"])),
+            "por_que": "El censo solo consulta los montos de la escalera (4491 / 6291 / 8091); $8.990 queda afuera aunque la ingesta lo trate como Flex por monto exacto cuando no pudo saber el tipo logístico."}
+
+
+@router.get("/censo/ventas-con-envio")
+async def ep_ventas_con_envio(request: Request, monto: float = 8990.0, desde: str | None = "2026-09-01"):
+    """Solo lectura, solo administrador: qué ventas tienen ese Costo Envio (por defecto $8.990) y qué sabe el censo de cada una."""
+    import ml_consulta
+    from datetime import date as _d
+    ml_consulta._admin(request)
+    try:
+        d = _d.fromisoformat(desde) if desde else None
+    except ValueError:
+        raise HTTPException(422, "desde: YYYY-MM-DD.")
+
+    def hacer():
+        from rentabilidad import db as _db
+        with _db.sesion() as db:
+            return ventas_con_envio(db, cargar(), monto, d)
+    return await run_in_threadpool(hacer)

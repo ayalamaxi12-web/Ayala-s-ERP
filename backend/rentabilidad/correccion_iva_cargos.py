@@ -12,6 +12,7 @@ el Sheet, SOLO las columnas que dependen de los cargos, por «Numero Orden» (si
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
 import uuid
@@ -63,13 +64,13 @@ def recalcular_sin_iva(calc: RentabilidadEcomCalculator, v):
                                         precio_final=v.precio_final, tc=v.tc, fecha=v.fecha_creacion_venta, cargos_sin_iva=True))
 
 
-def simular(db: Session, hoja_numeros: set | None = None) -> dict:
-    """Arma el plan SIN escribir nada. `hoja_numeros`: números de orden del Sheet (None = no se pudo leer)."""
+def simular(db: Session, hoja_numeros: set | None = None, solo_mes: str | None = None) -> dict:
+    """Arma el plan SIN escribir nada. `hoja_numeros`: números de orden del Sheet (None = no se pudo leer). `solo_mes` («2026-09»): solo las ventas de ese mes (Simular y Aplicar propios de cada mes); None = todo el histórico."""
     calc = RentabilidadEcomCalculator(db)
     corregir: list[dict] = []
     ya = no_ml = 0
     for v in sorted(db.query(VentaEcom).all(), key=lambda x: (x.fecha_creacion_venta or date.min, x.numero_orden)):
-        if v.neto is None:
+        if v.neto is None or (solo_mes and _mes(v.fecha_creacion_venta) != solo_mes):
             continue
         if not canal_divide_cargos(v.canal_de_venta, v.usuario_integracion):      # el ÷ 1,21 es solo de Mercado Libre IT / MT (Frávega, Web, OnCity, MERCADOECOMSA… no se tocan)
             no_ml += 1
@@ -109,7 +110,7 @@ def simular(db: Session, hoja_numeros: set | None = None) -> dict:
         sumar(por["mes"], mes, p)
         sumar(por["cuenta_y_mes"], f"{p['cuenta']} · {mes}", p)
     desde = [p for p in corregir if p["categoria"] == "desde_el_corte_no_coincide"]
-    res = {"sheet_leido": hoja_numeros is not None, "corte": CORTE_CARGOS_SIN_IVA.isoformat(),
+    res = {"mes": solo_mes, "sheet_leido": hoja_numeros is not None, "corte": CORTE_CARGOS_SIN_IVA.isoformat(),
            "resumen": {"se_reexpresan": len(corregir), "ya_consistentes": ya, "no_es_ml_it_mt_no_se_toca": no_ml, "excluidas_no_cuentan": len(corregir) - len(cuentan), "anterior_al_corte": sum(1 for p in corregir if p["categoria"] == "anterior_al_corte"),
                        "desde_el_corte_no_coincide": len(desde), "impacto_total_rentabilidad": round(sum(p["impacto_rentabilidad"] for p in cuentan), 2),
                        "por_comision": round(sum(p["por_comision"] for p in cuentan), 2), "por_envio": round(sum(p["por_envio"] for p in cuentan), 2), "otros_efectos": round(sum(p["otros_efectos"] for p in cuentan), 2),
@@ -127,7 +128,7 @@ def _p(x: float) -> str:
 def informe(res: dict) -> str:
     r = res["resumen"]
     L = ["REEXPRESIÓN DE COMISIÓN Y ENVÍO SIN IVA (÷ 1,21) — SIMULACIÓN, no se escribió nada",
-         f"Criterio vigente desde {res['corte']}; acá se aplica a TODO el histórico. El impuesto al cheque (1,2 % sobre precio con IVA) y el costo por operación de Ecom NO cambian.",
+         f"Criterio vigente desde {res['corte']}; acá se aplica a " + (f"las ventas de {res['mes']} solamente" if res.get("mes") else "TODO el histórico") + f". El impuesto al cheque (1,2 % sobre precio con IVA) y el costo por operación de Ecom NO cambian.",
          f"Se reexpresan: {r['se_reexpresan']} ventas ({r['anterior_al_corte']} anteriores al corte · {r['desde_el_corte_no_coincide']} desde el corte con Neto que no coincide) · ya consistentes: {r['ya_consistentes']} · de las que {r['excluidas_no_cuentan']} están excluidas (no cuentan).",
          f"Impacto en la rentabilidad (solo ventas que cuentan): $ {_p(r['impacto_total_rentabilidad'])} = por comisión {_p(r['por_comision'])} + por envío {_p(r['por_envio'])} + otros efectos del recálculo {_p(r['otros_efectos'])}", "", "Por cuenta:"]
     L += [f"  {k}: {v['filas']} filas · rentabilidad {_p(v['impacto_rentabilidad'])} (comisión {_p(v['por_comision'])} · envío {_p(v['por_envio'])} · otros {_p(v['otros_efectos'])})" for k, v in r["por_cuenta"].items()]
@@ -323,7 +324,7 @@ def estado(db_factory=sesion) -> dict:
 
 
 # ───────────────────────── endpoints ─────────────────────────
-def _job_simular(job_id: str) -> None:
+def _job_simular(job_id: str, mes: str | None = None) -> None:
     j = _simulaciones[job_id]
     try:
         numeros = None
@@ -333,10 +334,10 @@ def _job_simular(job_id: str) -> None:
         except Exception as e:  # noqa: BLE001
             j["log"].append(f"No se pudo leer el Sheet ({type(e).__name__}): la simulación es solo del ERP.")
         with sesion() as db:
-            res = simular(db, numeros)
+            res = simular(db, numeros, mes)
             db.rollback()
         j.update(status="done", result=res, en=time.time())
-        j["log"].append(f"Listo: {res['resumen']['se_reexpresan']} ventas se reexpresan.")
+        j["log"].append(f"Listo{(' (' + mes + ')') if mes else ''}: {res['resumen']['se_reexpresan']} ventas se reexpresan.")
     except Exception as e:  # noqa: BLE001
         j["status"] = "error"
         j["log"].append(f"Error: {type(e).__name__}: {str(e)[:200]}")
@@ -345,14 +346,16 @@ def _job_simular(job_id: str) -> None:
 
 
 @router.post("/simular")
-def ep_simular() -> dict:
-    """Simulación: no escribe nada."""
+def ep_simular(mes: str | None = None) -> dict:
+    """Simulación: no escribe nada. `?mes=2026-09` limita a ese mes (el Aplicar de esa simulación toca solo ese mes)."""
+    if mes is not None and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", mes):
+        raise HTTPException(422, "mes: AAAA-MM (por ejemplo 2026-09).")
     if _simulando["job"]:
         return {"job_id": _simulando["job"]}
     job_id = f"cciv_{int(time.time() * 1000)}"
     _simulaciones[job_id] = {"status": "running", "log": [], "result": None, "en": time.time()}
     _simulando["job"] = job_id
-    threading.Thread(target=_job_simular, args=(job_id,), daemon=True).start()
+    threading.Thread(target=_job_simular, args=(job_id, mes), daemon=True).start()
     return {"job_id": job_id}
 
 
