@@ -40,3 +40,67 @@ def _censo_erp(db_session, K, IT, MT, date):
     tope = K.tanda_erp([f for f in cands[:2]], K._vacio(), ml, envios, n=50, tope_ml=0)
     assert tope["tanda"]["corte"] == "tope de consultas de la tanda (ML)"
 
+
+
+def _preparar(monkeypatch, db_session):
+    """El censo corre contra el ERP de pruebas; lo guardado va a un dict (sin base de fotos)."""
+    from datetime import date
+    from decimal import Decimal as D
+    import ml_censo_envio as K
+    from contextlib import contextmanager
+    from rentabilidad.models import VentaEcom
+    db_session.add(VentaEcom(periodo="2026-09", numero_orden="S1", skus_vendidos="A", fecha_creacion_venta=date(2026, 9, 3), costo_sin_iva=D(10), comision_venta=D(1), costo_envio=D(8091), precio_final=D(1000),
+                             precio_sin_iva=D(800), tc=D(1500), unidades=1, usuario_integracion="GLOBALELECTRONICSGROUP", canal_de_venta="Mercadolibre", origen_comision="API"))
+    db_session.commit()
+    memoria = {"c": K._vacio()}
+    monkeypatch.setattr(K, "cargar", lambda: memoria["c"])
+    monkeypatch.setattr(K, "guardar", lambda c: memoria.__setitem__("c", c) or True)
+    import rentabilidad.db as _db
+
+    @contextmanager
+    def sesion():
+        yield db_session
+    monkeypatch.setattr(_db, "sesion", sesion)
+    K._estado.update(corriendo=False)
+    return K, memoria
+
+
+def test_lanzar_desde_erp_sin_el_sheet_ni_envios_fn_no_da_unbound_local_error(monkeypatch, db_session):
+    """Regresión de #271: `envios_fn` se reasignaba dentro de `hilo` y el censo cortaba con UnboundLocalError sin leer ninguna orden. Camino exacto: desde_erp=true, sin Sheet y con el lector de Ecom por defecto."""
+    K, memoria = _preparar(monkeypatch, db_session)
+    import rentabilidad.envios_ecom as EE
+    import rentabilidad.ingesta_ecom_api as IA
+    monkeypatch.setattr(IA, "EcomApiClient", lambda: object())
+    monkeypatch.setattr(EE, "envios_de_ordenes", lambda cli, ped: {"S1": {"envio": "500"}})
+
+    def sheet_prohibido():
+        raise AssertionError("desde_erp no debe leer el Sheet")
+    ml = lambda url, cuenta: {"logistic_type": "self_service", "logistic": {"mode": "me2"}}
+    r = K.lanzar(50, hoja_fn=sheet_prohibido, ml_fn=lambda: ml, sincrono=True, pausa=0, desde_erp=True)
+    assert r["status"] == "started"
+    e = K.estado()
+    assert e["error"] is None and e["termino"] == "completo" and any("leídas del ERP" in t for t in e["log"])
+    assert memoria["c"]["res"] == {"S1": "500"} and memoria["c"]["envios"]["500"][0] == "self_service"
+
+
+def test_confirmacion_por_ecom_corre_en_segundo_plano_con_avance_y_es_reanudable(monkeypatch, db_session):
+    from datetime import date
+    K, memoria = _preparar(monkeypatch, db_session)
+    cands = [{"orden": f"M{i}", "cuenta": "MERCADOECOMSA", "costo": 8091.0, "fecha": date(2026, 9, 1 + i % 20)} for i in range(5)]
+    pedidos = []
+
+    def flex(ped):
+        pedidos.append(sorted(ped))
+        return {o: {"flex": o != "M3"} for o in ped}
+    r = K.lanzar_confirmacion(flex_fn=flex, cands_fn=lambda: cands, sincrono=True, lote=2)
+    e = K.confirmacion_estado()
+    assert r["status"] == "started" and e["termino"] == "completo" and e["error"] is None and not e["corriendo"]
+    assert e["progreso"]["confirmadas"] == 5 and len(pedidos) == 3                                   # 5 órdenes en lotes de 2
+    assert e["resultado"]["flex"] == 4 and e["resultado"]["no_flex"] == 1 and memoria["c"]["ecom_flex"]["M3"] is False
+    K.lanzar_confirmacion(flex_fn=flex, cands_fn=lambda: cands, sincrono=True, lote=2)
+    assert len(pedidos) == 3                                                                          # lo ya confirmado no se vuelve a pedir
+    K._estado["corriendo"] = True
+    try:
+        assert K.lanzar_confirmacion(flex_fn=flex, cands_fn=lambda: cands, sincrono=True)["status"] == "bloqueada"
+    finally:
+        K._estado["corriendo"] = False
