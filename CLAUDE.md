@@ -131,6 +131,17 @@ Sidebar pages, grouped by what they do:
 - **Ventas & Rentabilidad / Histórico / Cobranzas / Brasil** — sales dashboards built from the
   `DASH_SHEET_ID` sheet (multiple monthly tabs listed in `DASH_SHEETS`), with client-side filtering
   (date range, canal, categoria, PM, SKU) and Chart.js visualizations.
+- **Herramientas del Sheet de ventas (tarjetas en Ventas & Rentabilidad; todas con Simular → Aplicar → Reanudar/Frenar, valor anterior guardado, y exclusión mutua entre las que escriben el Sheet; orden y qué no corre junto en `docs/operations/PANTALLAS_TAREAS_PESADAS.md`):**
+  - #257 Devoluciones de Frávega: Simular/Aplicar con motivo «Devolución Frávega».
+  - #258 Frávega sin liquidación: se estima con el promedio ponderado real (28,7 %), no con 25,6 % fijo.
+  - #260 Frávega desde el minuto 0: tabla de planes por SKU (`/fravega-planes`), última liquidada del SKU, fuente por fila en «Criterio de cargos» y sincronización del Sheet (`/fravega-sync-sheet`).
+  - #261 Cierre: paso aparte «Cancelada (cierre)» en EstadoPago (`/cierre-erp-sheet/canceladas/*`).
+  - #262 Verificar Táctica: un 0 cargado en el Sheet del PM es un valor real.
+  - #263 Flex: «ya en 0 en el ERP» también mira el Sheet (pendientes solo-Sheet) y lista candidatas fuera del censo.
+  - #264 Fechas del Sheet: el ERP escribe fecha real (número de serie + formato) y Simular/Aplicar convierte las de texto (`/fechas-sheet/*`).
+  - #265 Costo 0: unidades leídas de Ecom (solo lectura), guardadas al aplicar; carritos por línea.
+  - #266 Flex: Aplicar también con filas pendientes solo en el Sheet; tablas por cuenta y mes de pendientes y fuera del censo.
+  - #267 Cinco tarjetas nuevas (fechas, canceladas, sincronización y planes de Frávega, costo 0 con unidades; funciones `pt*`/`fvp*`).
 - **Verificar Ecom / Táctica / ML** — the price-reconciliation pages described above (Ecom's
   comparison table has Web and Fravega price-list columns built in — those are not separate pages);
   each has its own `render*()` function, its own sort/pagination state on `S`, and (for Ecom/ML)
