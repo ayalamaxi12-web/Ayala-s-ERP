@@ -330,6 +330,24 @@ input[type=date]:focus,input[type=text]:focus,select.fi:focus{border-color:var(-
 .ofm-sec{margin-top:16px;border:1px solid var(--borde);border-radius:var(--r-recuadro);background:var(--superficie)}
 .ofm-sec>summary{cursor:pointer;padding:14px 16px;font-size:14px;font-weight:600;color:var(--tinta)}
 .ofm-sec-c{padding:0 16px 16px}
+.cierres-banner{margin:10px 0;padding:10px 14px;border-radius:var(--r-recuadro);font-size:13px;border:1px solid var(--borde)}
+.cierres-banner.ok{background:rgba(46,160,67,.10)}.cierres-banner.busy{background:rgba(217,164,0,.14)}
+.cierres-colabar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 12px}
+.cierres-paso{margin:0 0 8px;border:1px solid var(--borde);border-radius:var(--r-recuadro);background:var(--superficie)}
+.cierres-paso>summary{cursor:pointer;padding:12px 14px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.cierres-paso .cz-n{width:26px;height:26px;border-radius:50%;background:var(--borde);display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex:none}
+.cierres-paso .cz-t{display:flex;flex-direction:column;flex:1;min-width:220px}.cierres-paso .cz-t small{opacity:.7;font-weight:400}
+.cierres-paso .cz-badge{font-size:12px;padding:3px 10px;border-radius:999px;border:1px solid var(--borde)}
+.cierres-paso .cz-ok{background:rgba(46,160,67,.15)}.cierres-paso .cz-sim,.cierres-paso .cz-apl{background:rgba(217,164,0,.16)}
+.cierres-paso .cz-cola{font-size:12px;display:inline-flex;gap:4px;align-items:center}
+.cierres-cuerpo{padding:0 14px 14px}
+.cierres-cuerpo .cierres-card{margin:0 0 10px!important;border:0!important;background:none!important}
+.cierres-cuerpo>.ofm-sec:only-child>summary,.cierres-cuerpo>.card:only-child>.card-title{display:none}
+.cierres-cuerpo .ofm-sec>summary{pointer-events:none;list-style:none;padding:8px 0}.cierres-cuerpo .ofm-sec>summary::-webkit-details-marker{display:none}
+.cierres-avanzado,.cierres-detalle{margin:8px 0;border:1px dashed var(--borde);border-radius:var(--r-recuadro);padding:0 10px}
+.cierres-avanzado>summary,.cierres-detalle>summary{cursor:pointer;padding:6px 0;font-size:12px;opacity:.8}
+.cierres-avanzado-c{display:flex;flex-direction:column;gap:8px;padding:6px 0 10px}
+.cierres-nota{display:block!important}.cierres-detalle:has(>[id$="-res"]:empty),.cierres-detalle:has(>#mpa:empty),.cierres-detalle:has(>#cenv:empty){display:none}
 .ofm-sec-c,.ofm-sec-c *{font-family:var(--fuente)!important}
 .ofm-sec-c div,.ofm-sec-c span,.ofm-sec-c label{font-size:13px!important}
 .ofm-sec-c [style*="margin-bottom:6px"]{margin-bottom:10px!important}
@@ -1153,6 +1171,10 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
   <div class="sidebar-section">
     <div class="sidebar-section-label">Compras</div>
     <a href="#" class="sidebar-item" data-page="proyeccion" onclick="goPage('proyeccion',this);return false;"><span class="icon" data-ico="calendar" aria-hidden="true"></span>Proyección 2027</a>
+  </div>
+  <div class="sidebar-section">
+    <div class="sidebar-section-label">Cierres</div>
+    <a href="#" class="sidebar-item" data-page="cierres" onclick="goPage('cierres',this);return false;"><span class="icon" data-ico="check-circle" aria-hidden="true"></span>Cierres del Sheet</a>
   </div>
   <div class="sidebar-section">
     <div class="sidebar-section-label">Distribución</div>
@@ -2155,6 +2177,12 @@ body[data-nuevo] #page-full-ml .fr-filtro[aria-pressed="true"]{background:var(--
   <div id="lm-sync" class="cr-sub" style="margin-bottom:8px"></div>
   <div id="lm-tabs" class="lm-tabs" role="tablist"></div>
   <div id="lm-cola"></div>
+</div>
+<div id="page-cierres" class="page">
+  <div class="cr-cab"><div><h2 class="cr-tit" style="color:var(--text)">Cierres</h2><p class="cr-sub">Todas las herramientas de cierre del Sheet «Historial Automatizaciones», en el orden recomendado. En cada paso: <b>Simular</b> (no escribe nada) y <b>Aplicar</b>; el diagnóstico, los informes para copiar y los casos especiales están en «Avanzado». Cada simulación vale 60 minutos y se usa una sola vez. Solo se reubicó la interfaz: ningún cálculo ni endpoint cambió.</p></div></div>
+  <div id="cierres-banner" class="cierres-banner ok" role="status" aria-live="polite">Leyendo las tareas…</div>
+  <div class="cierres-colabar"><button type="button" class="btn primary" id="cz-btn-cola" onclick="czAplicarCola()" disabled>Aplicar la cola (0)</button><button type="button" class="btn" id="cz-btn-frenar-cola" style="display:none" onclick="czFrenarCola()">Frenar la cola</button><button type="button" class="btn" onclick="czTareas()">Actualizar estado</button><span id="cz-cola-txt" class="cr-sub" role="status" aria-live="polite"></span></div>
+  <div id="cierres-pasos"></div>
 </div>
 <div id="page-consulta-ml" class="page">
   <div class="cr-cab"><div><h2 class="cr-tit" style="color:var(--text)">Consulta ML</h2><p class="cr-sub">Solo administrador y solo lectura: no escribe en Mercado Libre ni en Ecom, no cambia ningún cálculo y no muestra tokens ni claves. Cada dato dice si está CONFIRMADO (lo devolvió ML en esta consulta o salió de órdenes reales) o es un SUPUESTO por confirmar.</p></div></div>
@@ -3365,6 +3393,165 @@ PT.epe={base:'/estado-pago-ecom',sim:'/simular',poll:'/estado-pago-ecom',body:fu
 async function epeAplicar(){const c=PT.epe,m=c.res&&c.res.resumen;if(!m||!c.rev)return;if(!confirm('Vas a actualizar el estado de pago de '+m.a_actualizar+' órdenes del ERP según Ecom y a excluirlas (el motivo es ese estado; no se borra nada y queda guardado el valor anterior). Dejan de contar en facturación y rentabilidad. El Sheet se actualiza después con el Cierre ERP vs Sheet. ¿Aplicar?'))return;try{const d=await ptPost('epe',c.base,'/aplicar',{revision_id:c.rev});qs('epe-apl').style.display='none';qs('epe-estado').innerHTML='<b>Aplicado.</b> Actualizadas '+d.actualizadas.length+': '+acEsc(d.actualizadas.join(', '))+(d.sin_ventas_vivas.length?' · sin ventas vivas: '+acEsc(d.sin_ventas_vivas.join(', ')):'')+'. Para el Sheet: tarjeta «Cierre ERP vs Sheet» (Simular → Aplicar).';}catch(e){ptErr('epe',e);}}
 async function epeAplicadas(){const bu=getBackendUrl();if(!bu){toast('Falta la URL del backend en Configuración.','error');return;}try{const d=await (await fetch(bu+'/estado-pago-ecom/aplicadas')).json();qs('epe-res').innerHTML='<b>Actualizadas por «estado de pago de Ecom» ('+d.filas.length+')</b>'+cenvTabla(['Orden','Estado','Lote','Pago anterior','Pago nuevo',''],d.filas.map(f=>[f.numero_orden,f.estado,f.lote,f.estado_pago_anterior,f.estado_pago_nuevo,f.estado==='aplicada'?'<button type="button" class="btn" onclick="epeRevertir(\''+f.numero_orden+'\')">Revertir</button>':'']));}catch(e){ptErr('epe',e);}}
 async function epeRevertir(n){if(!confirm('Se devuelve la orden '+n+' al estado de pago y la exclusión anteriores. ¿Revertir?'))return;try{await ptPost('epe','/estado-pago-ecom','/revertir',{numero_orden:n});epeAplicadas();}catch(e){ptErr('epe',e);}}
+// ══ CIERRES: una sola sección con TODAS las herramientas de cierre. Solo interfaz: mueve (con sus ids) las tarjetas que antes colgaban de todas las pantallas y los bloques de Consulta ML; no cambia ningún cálculo ni endpoint.
+// Pasos en el orden recomendado; cada fila plegada con estado (pendiente / simulado / aplicado, fecha y hora), «Simular» y «Aplicar» a la vista y el resto bajo «Avanzado». Cola de Aplicar y aviso de la tarea pesada en curso.
+var CZ_VIGENCIA_MS=3600000;
+var CZ_PASOS=[
+ {id:'rq',n:'Agregar / Rechequear ventas contra Ecom',d:'Trae a la base las ventas que faltan.',cards:['rq-sec'],prim:/^Revisar/},
+ {id:'c0',n:'Costo 0 (SKU madre, unidades y costo manual)',d:'Corrige las órdenes con costo 0.',cards:['ccc-sec','c0u-sec'],extra:['c0u-manual'],cola:true,apl:['c0u-apl','ccc-apl'],ren:['c0u-ren','ccc-ren'],fre:['c0u-fre','ccc-fre'],prog:'/correccion-costo-cero/progreso'},
+ {id:'ac',n:'Acreditación de Mercado Pago',d:'Completa «Id Pago MP» y la acreditación en el Sheet.',cards:[['mpa-x','.card']],res:['mpa'],prim:/^(Correr PRUEBA|Ejecutar y escribir)/},
+ {id:'fx',n:'Flex y censo por tipo logístico',d:'Costo Envio 0 en las ventas Flex (self_service).',cards:['cef-sec',['cenv','.card']],res:['cenv'],prim:/^(Simular|Aplicar|Censo por tipo)/,extra:['cenv-muestra'],cola:true,apl:['cef-apl'],ren:['cef-ren'],fre:['cef-fre'],prog:'/correccion-costo-envio-flex/progreso'},
+ {id:'iva',n:'IVA de cargos (comisión y envío sin IVA)',d:'Reexpresa comisión y envío ÷ 1,21 en el historial.',cards:['civ-sec'],cola:true,apl:['civ-apl'],ren:['civ-ren'],fre:['civ-fre'],prog:'/correccion-iva-cargos/progreso'},
+ {id:'fcom',n:'Frávega: comisión y fee logístico',d:'Corrige comisión y fee de Frávega (sin ÷ 1,21).',cards:['cfv-sec'],cola:true,apl:['cfv-apl'],ren:['cfv-ren'],fre:['cfv-fre'],prog:'/correccion-cargos-fravega/progreso'},
+ {id:'fpl',n:'Frávega: planes por SKU y estimadas',d:'Planes, estimación contra real y fee por SKU.',cards:['fvp-sec'],prim:/^Recalcular estimadas/},
+ {id:'fsy',n:'Frávega: sincronizar el Sheet',d:'Escribe en el Sheet lo que usó el Neto.',cards:['syn-sec'],cola:true,apl:['syn-apl'],ren:['syn-ren'],fre:['syn-fre'],prog:'/fravega-sync-sheet/progreso'},
+ {id:'fdv',n:'Frávega: devoluciones',d:'Excluye del ERP las devoluciones de Frávega.',cards:['dfv-sec']},
+ {id:'fcr',n:'Frávega: cruce con la liquidación',d:'Canceladas / sin facturar según la liquidación.',cards:['cfq-sec']},
+ {id:'eli',n:'Órdenes eliminadas en Ecom',d:'Excluye las que Ecom tiene en «Eliminadas».',cards:['eli-sec'],cola:true,apl:['eli-apl']},
+ {id:'epe',n:'Reembolsadas o canceladas en Ecom (estado de pago)',d:'Actualiza el estado de pago y excluye.',cards:['epe-sec'],cola:true,apl:['epe-apl']},
+ {id:'cie',n:'Cierre ERP vs Sheet',d:'Columna «Excluida en ERP» y estados en el Sheet.',cards:['cie-sec'],cola:true,apl:['cie-apl'],ren:['cie-ren'],fre:['cie-fre'],prog:'/cierre-erp-sheet/progreso'},
+ {id:'can',n:'Canceladas (cierre)',d:'«Cancelada (cierre)» en EstadoPago de las que no existen en Ecom.',cards:['can-sec'],cola:true,apl:['can-apl'],ren:['can-ren'],fre:['can-fre'],prog:'/cierre-erp-sheet/progreso'},
+ {id:'fec',n:'Fechas del Sheet (texto → fecha real)',d:'Convierte las fechas de texto del Sheet.',cards:['fec-sec'],cola:true,apl:['fec-apl'],ren:['fec-ren'],fre:['fec-fre'],prog:'/cierre-erp-sheet/progreso'},
+ {id:'ces',n:'Comparar ERP vs Sheet',d:'Solo lectura.',cards:['ces-sec'],prim:/^Comparar/,lectura:true},
+ {id:'dn',n:'Desglose de neto por orden',d:'Solo lectura.',cards:['dn-sec'],prim:/^Ver desglose/,lectura:true},
+ {id:'ley',n:'Leyenda de columnas del Sheet',d:'Crea la leyenda y las notas.',cards:['ley-sec'],prim:/^(Ver qué se escribiría|Crear leyenda)/,lectura:true}
+];
+var CZ_TAREAS=[
+ {id:'ac',n:'Acreditación de MP',url:'/mp-acreditacion/estado'},
+ {id:'censo',n:'Censo por tipo logístico',url:'/ml-costo-envio/censo',fre:function(){return czFrenarPost('/ml-costo-envio/censo/frenar');}},
+ {id:'conf',n:'Confirmación por Ecom (MERCADOECOMSA)',url:'/ml-costo-envio/censo/confirmar-ecom',fre:function(){return czFrenarPost('/ml-costo-envio/censo/confirmar-ecom/frenar');}},
+ {id:'c0',n:'Aplicar: costo 0',url:'/correccion-costo-cero/progreso',paso:'c0'},
+ {id:'fx',n:'Aplicar: Flex',url:'/correccion-costo-envio-flex/progreso',paso:'fx'},
+ {id:'iva',n:'Aplicar: IVA de cargos',url:'/correccion-iva-cargos/progreso',paso:'iva'},
+ {id:'fcom',n:'Aplicar: comisión de Frávega',url:'/correccion-cargos-fravega/progreso',paso:'fcom'},
+ {id:'fsy',n:'Aplicar: sincronización de Frávega',url:'/fravega-sync-sheet/progreso',paso:'fsy'},
+ {id:'cierre',n:'Aplicar: cierre / canceladas / fechas',url:'/cierre-erp-sheet/progreso',paso:'cie'}
+];
+var CZ={est:{},cola:{},colaCorriendo:false,colaParar:false,corriendo:[],ultApl:null,montado:false,poll:null,sinConexion:false};
+try{CZ.est=JSON.parse(localStorage.getItem('erp_cierres_estado')||'{}')||{};}catch(e){CZ.est={};}
+function czPaso(id){return CZ_PASOS.find(function(p){return p.id===id;});}
+function czGuardar(){try{localStorage.setItem('erp_cierres_estado',JSON.stringify(CZ.est));}catch(e){}}
+function czSet(id,e,extra){CZ.est[id]=Object.assign({e:e,t:Date.now()},extra||{});czGuardar();czPintarPaso(id);}
+function czHora(t){return new Date(t).toLocaleString('es-AR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});}
+function czVigente(id){const s=CZ.est[id];return !!(s&&s.e==='simulado'&&Date.now()-s.t<CZ_VIGENCIA_MS);}
+function czEtiqueta(id){const s=CZ.est[id];if(!s)return{c:'pend',t:'pendiente'};
+ if(s.e==='simulado'){return Date.now()-s.t<CZ_VIGENCIA_MS?{c:'sim',t:'simulado '+czHora(s.t)+' (vale hasta '+new Date(s.t+CZ_VIGENCIA_MS).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit',hour12:false})+')'}:{c:'pend',t:'simulación vencida ('+czHora(s.t)+'): hay que simular de nuevo'};}
+ if(s.e==='simulando')return{c:'sim',t:'simulando… '+czHora(s.t)};
+ if(s.e==='aplicando')return{c:'apl',t:'aplicando… desde '+czHora(s.t)};
+ if(s.e==='aplicado')return{c:'ok',t:'aplicado '+czHora(s.t)};
+ if(s.e==='parcial')return{c:'sim',t:'aplicación detenida '+czHora(s.t)+' (Avanzado → Reanudar)'};
+ return{c:'pend',t:'pendiente'};}
+function czEl(id){return document.getElementById(id);}
+function czBuscarEl(ref){return Array.isArray(ref)?(czEl(ref[0])||{closest:function(){return null;}}).closest(ref[1]):czEl(ref);}
+function czBoton(p,que){const ids=p[que]||[];for(const i of ids){const b=czEl(i);if(b&&b.style.display!=='none')return b;}
+ if(que==='apl'){const card=czBuscarEl(p.cards[0]);if(card){return [].slice.call(card.querySelectorAll('button')).find(function(b){return /^Aplicar/.test(b.textContent.trim())&&b.style.display!=='none'&&!b.closest('details.cierres-avanzado');})||null;}}return null;}
+function czBackend(){try{return getBackendUrl();}catch(e){return '';}}
+// ── armado: mueve las tarjetas a sus pasos, manda lo avanzado a «Avanzado» y pliega los resultados
+function czAvanzado(card,p){
+ const cont=card.querySelector('.ofm-sec-c')||card;const prim=p.prim||/^(Simular|Aplicar)/;
+ const av=document.createElement('details');av.className='cierres-avanzado';av.innerHTML='<summary>Avanzado</summary><div class="cierres-avanzado-c"></div>';const dentro=av.lastChild;let usa=false;
+ [].slice.call(cont.children).forEach(function(row){
+  if(row.tagName!=='DIV'||row.id||row.classList.contains('cierres-avanzado'))return;
+  const bs=[].slice.call(row.querySelectorAll('button'));if(!bs.length)return;
+  const pr=bs.filter(function(b){return prim.test(b.textContent.trim());});
+  if(!pr.length){dentro.appendChild(row);usa=true;}
+  else bs.filter(function(b){return pr.indexOf(b)<0;}).forEach(function(b){dentro.appendChild(b);usa=true;});});
+ [].slice.call(cont.children).forEach(function(n){if(n.tagName==='P'&&n.classList.contains('ofx-nota')){const d=document.createElement('details');d.className='cierres-detalle cierres-nota';d.innerHTML='<summary>Qué hace este paso</summary>';cont.insertBefore(d,n);d.appendChild(n);}});
+ (p.extra||[]).forEach(function(i){const e=czEl(i);if(e&&card.contains(e)){dentro.appendChild(e);usa=true;}});
+ // lo que no es de la fila (resultado de un diagnóstico)
+ [].slice.call(cont.querySelectorAll('[id$="-sl"]')).forEach(function(e){dentro.appendChild(e);usa=true;});
+ if(usa){const ref=cont.querySelector('[id$="-estado"]');if(ref&&ref.parentNode===cont)cont.insertBefore(av,ref);else cont.appendChild(av);}
+ (p.res||[]).map(czEl).concat([].slice.call(cont.querySelectorAll('[id$="-res"]'))).forEach(function(e){if(!e||e.parentNode!==cont)return;
+  const d=document.createElement('details');d.className='cierres-detalle';d.innerHTML='<summary>Ver detalle</summary>';cont.insertBefore(d,e);d.appendChild(e);});}
+function czMontar(){
+ if(CZ.montado)return;const cont=czEl('cierres-pasos');if(!cont)return;CZ.montado=true;
+ CZ_PASOS.forEach(function(p,i){
+  const det=document.createElement('details');det.className='cierres-paso';det.id='cz-'+p.id;
+  det.innerHTML='<summary><span class="cz-n">'+(i+1)+'</span><span class="cz-t"><b>'+acEsc(p.n)+'</b><small>'+acEsc(p.d||'')+'</small></span><span class="cz-badge" id="cz-b-'+p.id+'"></span>'+(p.cola?'<label class="cz-cola" title="Marcá los pasos ya simulados para aplicarlos en cola" onclick="event.stopPropagation()"><input type="checkbox" id="cz-c-'+p.id+'" onchange="czMarcar(\''+p.id+'\',this.checked)"> en cola</label>':'')+'</summary><div class="cierres-cuerpo" id="cz-cu-'+p.id+'"></div>';
+  const cuerpo=det.lastChild;
+  p.cards.forEach(function(ref){const card=czBuscarEl(ref);if(!card)return;card.classList.add('cierres-card');cuerpo.appendChild(card);czAvanzado(card,p);});
+  det.addEventListener('toggle',function(){if(!det.open)return;[].slice.call(cuerpo.querySelectorAll('details.ofm-sec')).forEach(function(c){c.open=true;});});
+  cont.appendChild(det);czPintarPaso(p.id);});
+ czPintarCola();}
+function czPintarPaso(id){const b=czEl('cz-b-'+id);if(!b)return;const e=czEtiqueta(id);b.className='cz-badge cz-'+e.c;b.textContent=e.t;
+ const c=czEl('cz-c-'+id);if(c){const ok=czVigente(id);c.disabled=!ok||CZ.colaCorriendo;if(!ok){c.checked=false;delete CZ.cola[id];}}czPintarCola();}
+function czMarcar(id,on){if(on)CZ.cola[id]=1;else delete CZ.cola[id];czPintarCola();}
+function czPintarCola(){const n=CZ_PASOS.filter(function(p){return CZ.cola[p.id];}).length,b=czEl('cz-btn-cola'),f=czEl('cz-btn-frenar-cola'),t=czEl('cz-cola-txt');
+ if(b){b.disabled=CZ.colaCorriendo||!n;b.textContent='Aplicar la cola ('+n+')';}if(f)f.style.display=CZ.colaCorriendo?'':'none';}
+// ── seguimiento: observa los pedidos que ya hacen las tarjetas (no modifica ninguna función) para marcar simulado / aplicado
+var CZ_RUTAS=[
+ ['/cierre-erp-sheet/canceladas/','can'],['/cierre-erp-sheet/','cie'],['/fechas-sheet/','fec'],['/correccion-costo-cero/','c0'],['/correccion-costo-envio-flex/','fx'],['/correccion-iva-cargos/','iva'],
+ ['/correccion-cargos-fravega/','fcom'],['/fravega-sync-sheet/','fsy'],['/devolucion-fravega/cruce-liquidacion','fcr'],['/devolucion-fravega/aplicar-cancel','fcr'],['/devolucion-fravega/','fdv'],
+ ['/eliminadas-ecom/','eli'],['/estado-pago-ecom/','epe'],['/fravega-planes/recalcular-estimadas','fpl'],['/mp-acreditacion/prueba','ac'],['/mp-acreditacion/ejecutar','ac'],['/rentabilidad/rechequeo/ecom','rq']];
+function czClasifica(path,met,body){
+ const q=path.split('?')[0];let paso=null;for(const r of CZ_RUTAS){if(q.indexOf(r[0])===0||q===r[0].replace(/\/$/,'')){paso=r[1];break;}}if(!paso)return null;
+ if(/\/(progreso|reanudar|frenar|estado)(\/|$)/.test(q))return null;
+ if(paso==='ac')return{paso:paso,tipo:/\/prueba$/.test(q)?'sim':'apl'};
+ if(paso==='rq'){let b={};try{b=JSON.parse(body||'{}');}catch(e){}return{paso:paso,tipo:b.ejecutar?'apl':'sim'};}
+ if(paso==='fpl')return{paso:paso,tipo:'apl'};
+ if(met==='GET'&&/\/simular\/[^/]+$/.test(q))return{paso:paso,tipo:'simfin'};
+ if(met==='POST'&&/aplicar/.test(q))return{paso:paso,tipo:'apl'};
+ if(met==='POST'&&/simular|cruce-liquidacion/.test(q))return{paso:paso,tipo:'sim'};return null;}
+function czObservar(u,i,p){
+ const bu=czBackend();const url=String(u&&u.url?u.url:u);if(!bu||url.indexOf(bu)!==0)return;
+ const met=String((i&&i.method)||(u&&u.method)||'GET').toUpperCase();const c=czClasifica(url.slice(bu.length),met,i&&typeof i.body==='string'?i.body:'');if(!c)return;
+ p.then(function(r){
+  if(c.tipo==='sim'){if(r.ok)czSet(c.paso,(c.paso==='rq'||c.paso==='ac'||c.paso==='fcr'||c.paso==='fdv')?'simulado':'simulando');return;}
+  if(c.tipo==='simfin'){r.clone().json().then(function(d){if(d&&d.status==='done')czSet(c.paso,'simulado');else if(d&&(d.status==='error'||d.status==='not_found')&&CZ.est[c.paso]&&CZ.est[c.paso].e==='simulando'){delete CZ.est[c.paso];czGuardar();czPintarPaso(c.paso);}}).catch(function(){});return;}
+  if(c.tipo==='apl'){r.clone().json().catch(function(){return{};}).then(function(d){
+   CZ.ultApl={paso:c.paso,status:r.status,detalle:(d&&d.detail)||'',t:Date.now()};
+   if(r.ok){const pp=czPaso(c.paso);czSet(c.paso,pp&&pp.prog?'aplicando':'aplicado');czTareas();}});}
+ }).catch(function(){});}
+(function(){if(window.__czFetch)return;window.__czFetch=1;const f=window.fetch;window.fetch=function(u,i){const p=f.apply(this,arguments);try{czObservar(u,i,p);}catch(e){}return p;};})();
+// ── C5: qué tarea pesada está corriendo ahora
+async function czTareas(){
+ const bu=czBackend();if(!bu)return;const vivas=[];
+ for(const t of CZ_TAREAS){try{const r=await fetch(bu+t.url);if(!r.ok)continue;const d=await r.json();
+   if(t.paso){const p=czPaso(t.paso),s=CZ.est[t.paso];if(s&&s.e==='aplicando'&&!d.corriendo){if(d.termino==='completo')czSet(t.paso,'aplicado');else if(d.termino)czSet(t.paso,'parcial');}}
+   if(d&&d.corriendo){const n=d.conteo||{},pr=d.progreso;let av='';if(n.total)av=' · '+((n.completa||0)+(n.omitida||0)+(n.error||0))+' de '+n.total;else if(pr&&pr.total)av=' · '+(pr.resueltas||pr.confirmadas||0)+' de '+pr.total;vivas.push({t:t,txt:t.n+av});}
+  }catch(e){}}
+ CZ.corriendo=vivas;czBanner();return vivas;}
+function czBanner(){const b=czEl('cierres-banner');if(!b)return;const v=CZ.corriendo;
+ if(!v.length){b.className='cierres-banner ok';b.innerHTML='<b>No hay ninguna tarea pesada corriendo.</b> Ningún Aplicar debería responder 409.';return;}
+ b.className='cierres-banner busy';b.innerHTML='<b>Corriendo ahora:</b> '+v.map(function(x,i){return acEsc(x.txt)+(x.t.fre||x.t.paso?' <button type="button" class="btn" onclick="czFrenarTarea('+i+')">Frenar</button>':'');}).join(' · ')+'<br><small>Mientras tanto, un Aplicar de otro paso responde 409 (comparten el Sheet y las consultas): la cola espera sola.</small>';}
+async function czFrenarPost(ruta){const bu=czBackend();try{await fetch(bu+ruta,{method:'POST'});toast('Frenando: termina la tanda en curso.','ok');}catch(e){toast('No se pudo frenar.','error');}}
+function czFrenarTarea(i){const x=CZ.corriendo[i];if(!x)return;if(x.t.fre){x.t.fre();return;}const p=czPaso(x.t.paso);const b=p&&czBoton(p,'fre');if(b)b.click();else if(p&&p.fre)czFrenarPost((p.prog||'').replace('/progreso','')+'/frenar');}
+function czIniciarSondeo(){if(CZ.poll)return;CZ.poll=setInterval(function(){if(!czEl('page-cierres').classList.contains('active')){clearInterval(CZ.poll);CZ.poll=null;return;}czTareas();CZ_PASOS.forEach(function(p){czPintarPaso(p.id);});},8000);}
+// ── C4: cola de Aplicar (de a uno y en orden; espera los 409 y reanuda los cortes por 429)
+function czDormir(ms){return new Promise(function(r){setTimeout(r,ms);});}
+function czMsg(t){const e=czEl('cz-cola-txt');if(e)e.textContent=t;}
+async function czEsperarLibre(){for(let k=0;k<120;k++){if(CZ.colaParar)return false;const v=await czTareas();if(!v||!v.length)return true;czMsg('En cola: espera a que termine '+v.map(function(x){return x.t.n;}).join(', ')+'…');await czDormir(10000);}return false;}
+async function czAplicarUno(p){
+ for(let intento=0;intento<40;intento++){
+  if(CZ.colaParar)return false;
+  if(!(await czEsperarLibre()))return false;
+  const b=czBoton(p,'apl');if(!b||b.disabled){czMsg('«'+p.n+'»: no hay una simulación vigente (el botón Aplicar no está disponible). La cola se detuvo.');return false;}
+  CZ.ultApl=null;const antes=window.confirm;window.confirm=function(){return true;};try{b.click();}finally{window.confirm=antes;}
+  for(let k=0;k<40&&!CZ.ultApl;k++)await czDormir(500);
+  const a=CZ.ultApl;if(!a){czMsg('«'+p.n+'»: el backend no respondió. La cola se detuvo.');return false;}
+  if(a.status>=200&&a.status<300)break;
+  if(a.status===409&&/ahora|corriendo|aplicación/i.test(a.detalle)&&!/Primero hay que simular/.test(a.detalle)){czMsg('«'+p.n+'»: otra tarea pesada está corriendo (409). Espero y reintento…');await czDormir(15000);continue;}
+  czMsg('«'+p.n+'»: '+(a.detalle||('error '+a.status))+'. La cola se detuvo.');return false;}
+ if(!p.prog)return true;
+ let reanudadas=0;
+ for(let k=0;k<2000;k++){
+  if(CZ.colaParar)return false;await czDormir(5000);
+  let d=null;try{d=await (await fetch(czBackend()+p.prog)).json();}catch(e){continue;}
+  if(d.corriendo){czMsg('Aplicando «'+p.n+'»…');continue;}
+  if(d.termino==='completo'){czSet(p.id,'aplicado');return true;}
+  if(reanudadas<30&&(d.reanudable||/429/.test(d.error||''))){reanudadas++;czMsg('«'+p.n+'» se cortó ('+(d.termino||'detenida')+(d.error?': '+d.error.slice(0,80):'')+'). Espero 60 s y reanudo ('+reanudadas+'/30)…');await czDormir(60000);const r=czBoton(p,'ren');if(r)r.click();else{try{await fetch(czBackend()+p.prog.replace('/progreso','')+'/reanudar',{method:'POST'});}catch(e){}}continue;}
+  czSet(p.id,'parcial');czMsg('«'+p.n+'» terminó sin completarse ('+(d.termino||'?')+'). La cola se detuvo.');return false;}
+ return false;}
+async function czAplicarCola(){
+ const sel=CZ_PASOS.filter(function(p){return CZ.cola[p.id]&&czVigente(p.id);});if(!sel.length){toast('Marcá al menos un paso ya simulado (y vigente).','error');return;}
+ if(!confirm('Se van a APLICAR, de a uno y en este orden:\n\n'+sel.map(function(p,i){return (i+1)+'. '+p.n;}).join('\n')+'\n\nCada uno usa su simulación (vale 60 min y se usa una sola vez). Si otra tarea está corriendo se espera sola; si ML corta con 429 se reanuda sola. ¿Aplicar la cola?'))return;
+ CZ.colaCorriendo=true;CZ.colaParar=false;czPintarCola();CZ_PASOS.forEach(function(p){czPintarPaso(p.id);});let todo=true;
+ for(const p of sel){if(CZ.colaParar){todo=false;break;}czMsg('En cola: '+p.n+'…');const ok=await czAplicarUno(p);if(!ok){todo=false;break;}delete CZ.cola[p.id];const c=czEl('cz-c-'+p.id);if(c)c.checked=false;}
+ CZ.colaCorriendo=false;CZ.colaParar=false;czPintarCola();CZ_PASOS.forEach(function(p){czPintarPaso(p.id);});if(todo)czMsg('La cola terminó: todos los pasos marcados se aplicaron.');czTareas();}
+function czFrenarCola(){CZ.colaParar=true;czMsg('Frenando la cola: termina el paso en curso y no sigue con el siguiente.');}
+function czEntrar(){czMontar();czTareas();czIniciarSondeo();}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',czMontar);else czMontar();
+PAGINAS_ESTILO_NUEVO.add('cierres');
 async function eliDiagnostico(){const bu=getBackendUrl();if(!bu){toast('Falta la URL del backend en Configuración.','error');return;}const n=qs('eli-do').value.trim();if(!n)return;try{qs('eli-estado').textContent='Consultando (solo lectura)…';const d=await (await fetch(bu+'/eliminadas-ecom/diagnostico?orden='+encodeURIComponent(n)+(qs('eli-df').value?'&fecha='+qs('eli-df').value:''))).json();if(d.detail)throw new Error(d.detail);const e=d.ecom||{};qs('eli-estado').innerHTML='Orden <b>'+acEsc(d.numero_orden)+'</b> · en el ERP: '+(d.erp.length?d.erp.length+' fila(s)':'no')+' · en el Sheet: '+(d.en_el_sheet==null?'?':(d.en_el_sheet?'sí':'no'))+' · Ecom: '+acEsc(e.error||e.detalle||('tab '+e.tab+', pago «'+e.estado_pago+'»'));qs('eli-res').innerHTML='<b>En el ERP</b>'+cenvTabla(['Fecha','Cuenta','SKU','Unid.','Publicación','Costo USD','Neto','Rentab.','Pago','Excluida'],d.erp.map(v=>[v.fecha,v.cuenta,v.skus_vendidos||'(sin SKU)',v.unidades==null?'—':v.unidades,v.item_ml||'—',v.costo_sin_iva,v.neto==null?'(sin Neto)':v.neto,v.rentabilidad==null?'—':v.rentabilidad,v.estado_pago,v.excluido?(v.motivo_exclusion||'sí'):'no']))+(e.lineas?'<b>Líneas en Ecom</b>'+cenvTabla(['Publicación','SKU','Cantidad'],e.lineas.map(l=>[l.item_ml||'—',l.sku||'(sin SKU en Ecom)',l.cantidad])):'');}catch(e){ptErr('eli',e);}}
 async function c0uManualLlamar(met,ruta,body){const bu=getBackendUrl();if(!bu){toast('Falta la URL del backend en Configuración.','error');return null;}const r=await fetch(bu+'/costo-cero-publicaciones/costo-manual'+ruta,{method:met,headers:{'Content-Type':'application/json'},body:met==='PUT'?JSON.stringify(body||{}):undefined});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||('Error '+r.status));return d;}
 async function c0uManualListar(){try{const d=await c0uManualLlamar('GET','');qs('c0u-manual').innerHTML=cenvTabla(['Orden','Costo USD (total)','Nota','En el ERP','Costo hoy en el ERP',''],d.costos.map(c=>[c.numero_orden,c.costo_usd,c.nota||'',c.en_erp?(c.excluida?'sí (excluida)':'sí'):'no',c.costo_en_erp==null?'—':c.costo_en_erp,'<button type="button" class="btn" onclick="c0uManualBorrar(\''+c.numero_orden+'\')">Borrar</button>']));}catch(e){ptErr('c0u',e);}}
@@ -3669,6 +3856,7 @@ function goPage(page,el){
   if(page==='reestructura-ml')rmlEntrar();
   if(page==='limpieza-ml')lmEntrar();
   if(page==='consulta-ml')cmlEntrar();
+  if(page==='cierres')czEntrar();
   if(page==='ofertas-ml'){ofertasTab('IT');if(ofertasData.IT.length||ofertasData.MT.length)ofertasRender();}
   if(page==='ofertas-margen'){ofmCfgLoad();if(ofmResult)ofmRender();cargarTablasML().then(()=>{if(ofmResult)ofmRender();});}
   if(page==='ayala-core'){if(!ayalaCoreLoaded)ayalaCoreLoad();ayalaCoreAutoRecalcularMontar();ayalaCoreSkuMontar();ayalaCoreMercadoMontar();acBloquesMontar();ayalaCoreTarifasCargar();}

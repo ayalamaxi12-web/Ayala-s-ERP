@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 MODULOS = [
     ("dashboard", "Ventas & Rentabilidad", "Dashboard"), ("ventas-hoy", "Ventas de hoy", "Dashboard"), ("historico", "Histórico de Unidades", "Dashboard"),
     ("cobranzas", "Cobranzas", "Dashboard"), ("brasil", "Brasil", "Dashboard"),
+    ("cierres", "Cierres del Sheet", "Cierres"),
     ("ayala-core", "Motor de Precios", "Ayala Core"),
     ("verificar-ecom", "Verificar Ecom", "Gestión de Precios"), ("verificar-tactica", "Verificar Táctica", "Gestión de Precios"),
     ("full-ml", "Full ML", "Mercado Libre"), ("posventa-ml", "Posventa ML", "Mercado Libre"), ("ofertas-margen", "Precios y ofertas ML", "Mercado Libre"), ("campanas-ml", "Campañas ML", "Mercado Libre"),
