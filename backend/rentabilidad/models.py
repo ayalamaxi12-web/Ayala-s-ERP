@@ -1111,6 +1111,22 @@ class OrdenEliminadaEcom(Base):
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class OrdenEstadoPagoEcom(Base):
+    """Orden que el ERP tenía cobrada y que Ecom pasó después a Reembolsado / Cancelado / otro estado de pago (`estado_pago_ecom.py`). Guarda el estado de pago anterior y el estado de cada venta
+    afectada (excluido, motivo) para poder revertir."""
+
+    __tablename__ = "orden_estado_pago_ecom"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    numero_orden: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    lote: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    estado: Mapped[str] = mapped_column(String(16), default="aplicada", index=True)      # aplicada | revertida
+    estado_pago_anterior: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    estado_pago_nuevo: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    ventas_afectadas: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class CostoManualOrden(Base):
     """Costo del producto cargado A MANO para UNA orden (total en USD, p. ej. un combo que Ecom no resuelve). Lo usa la corrección de costo 0 con prioridad sobre toda otra regla
     (`correccion_costo_cero.planear_orden`); no cambia nada hasta que se hace Simular y Aplicar."""
