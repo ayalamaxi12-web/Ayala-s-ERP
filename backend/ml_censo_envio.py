@@ -81,6 +81,7 @@ def resumen(cands: list[dict], c: dict) -> dict:
     valores: dict = {}
     escalera: dict = {}
     resueltas = 0
+    esc_mes: dict = {}
     for f in cands:
         sid = c["res"].get(f["orden"])
         tipo = c["envios"].get(sid) if sid is not None else None
@@ -88,6 +89,10 @@ def resumen(cands: list[dict], c: dict) -> dict:
             m = c["sin"].get(f["orden"])
             if m:
                 sin_motivo[m] = sin_motivo.get(m, 0) + 1
+            if any(abs(f["costo"] - e) < 0.01 for e in CE.ESCALERA):
+                em = esc_mes.setdefault(str(f.get("fecha") or "sin fecha")[:7], {"filas": 0, "self_service": 0, "otros_tipos": {}, "sin_resolver": 0, "pendientes": 0})
+                em["filas"] += 1
+                em["sin_resolver" if m else "pendientes"] += 1
             continue
         resueltas += 1
         k = f"{tipo[0]} / {tipo[1]}"
@@ -103,6 +108,12 @@ def resumen(cands: list[dict], c: dict) -> dict:
         else:
             v["otros_tipos"][tipo[0]] = v["otros_tipos"].get(tipo[0], 0) + 1
         if any(abs(f["costo"] - e) < 0.01 for e in CE.ESCALERA):
+            em = esc_mes.setdefault(str(f.get("fecha") or "sin fecha")[:7], {"filas": 0, "self_service": 0, "otros_tipos": {}, "sin_resolver": 0, "pendientes": 0})
+            em["filas"] += 1
+            if ss:
+                em["self_service"] += 1
+            else:
+                em["otros_tipos"][tipo[0]] = em["otros_tipos"].get(tipo[0], 0) + 1
             e_ = escalera.setdefault(f["cuenta"], {"filas": 0, "self_service": 0, "otros_tipos": {}})
             e_["filas"] += 1
             if ss:
@@ -118,6 +129,7 @@ def resumen(cands: list[dict], c: dict) -> dict:
         v["pct_self_service"] = round(100 * v["self_service"] / v["filas"], 1)
     por_valor = dict(sorted(valores.items(), key=lambda x: -x[1]["filas"])[:25])
     return {"escalera_4491_6291_8091": {"por_cuenta": escalera, "filas": sum(x["filas"] for x in escalera.values()), "self_service": sum(x["self_service"] for x in escalera.values())},
+            "escalera_por_mes": {k: {**v, "pct_self_service_de_las_resueltas": (round(100 * v["self_service"] / (v["filas"] - v["sin_resolver"] - v["pendientes"]), 1) if v["filas"] - v["sin_resolver"] - v["pendientes"] else None)} for k, v in sorted(esc_mes.items())},
             "por_valor_de_costo_envio": por_valor,
             "valores_100_por_ciento_self_service": sorted(k for k, v in valores.items() if v["filas"] >= 5 and v["self_service"] == v["filas"]),
             "candidatas": len(cands), "resueltas": resueltas, "pendientes": len(cands) - resueltas - sum(sin_motivo.values()), "sin_resolver_por_motivo": sin_motivo,
@@ -125,11 +137,19 @@ def resumen(cands: list[dict], c: dict) -> dict:
             "completo": resueltas + sum(sin_motivo.values()) >= len(cands)}
 
 
+MOTIVO_SIN_ID = "sin Id Pago MP en el Sheet (todavía no acreditada)"
+
+
+def _reintentable(f: dict, c: dict) -> bool:
+    """Una fila que quedó «sin Id Pago MP» porque todavía no estaba acreditada se vuelve a intentar cuando el Sheet ya trae el Id (antes quedaba para siempre sin resolver)."""
+    return c["sin"].get(f["orden"]) == MOTIVO_SIN_ID and bool(f["ids"])
+
+
 def tanda(filas: list[dict], c: dict, mp: MA.ClienteMP, ml_get, n: int = TANDA_DEFECTO, tope_ml: int = TOPE_ML, guardar_fn: Callable[[dict], object] = lambda c: None,
           progreso: Callable[[str], None] = lambda t: None, parar: Callable[[], bool] = lambda: False, avance: Callable[[int, int, int], None] = lambda a, b, c_: None) -> dict:
     """Procesa hasta `n` filas pendientes. Lo resuelto queda en `c` (se guarda cada 25 filas y al final). Devuelve el resumen y por qué cortó."""
     cands = candidatas(filas)
-    pend = [f for f in cands if f["orden"] not in c["res"] and f["orden"] not in c["sin"]]
+    pend = [f for f in cands if f["orden"] not in c["res"] and (f["orden"] not in c["sin"] or _reintentable(f, c))]
     llamadas_ml, hechas, corte, errores = 0, 0, None, {}
     pagos: dict = {}
     for f in pend:
@@ -143,8 +163,9 @@ def tanda(filas: list[dict], c: dict, mp: MA.ClienteMP, ml_get, n: int = TANDA_D
             corte = "tope de consultas de la tanda (MP o ML)"
             break
         if not f["ids"]:
-            c["sin"][f["orden"]] = "sin Id Pago MP en el Sheet (todavía no acreditada)"
+            c["sin"][f["orden"]] = MOTIVO_SIN_ID
             continue
+        c["sin"].pop(f["orden"], None)           # si era un reintento y vuelve a fallar, se vuelve a anotar abajo con su motivo
         try:
             venta = None
             for pid in f["ids"]:
@@ -195,7 +216,7 @@ def acreditacion_corriendo() -> bool:
     return bool(MA._estado.get("corriendo"))
 
 
-def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincrono: bool = False, reiniciar: bool = False, pausa: float | None = None, encadenar: bool = True) -> dict:
+def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincrono: bool = False, reiniciar: bool = False, pausa: float | None = None, encadenar: bool = True, solo_escalera: bool = False) -> dict:
     """Arranca el censo en segundo plano y encadena tandas hasta «Censo completo» (o hasta que se frene). No arranca si hay una acreditación corriendo."""
     pausa = PAUSA_ENTRE_TANDAS_SEG if pausa is None else pausa
     with _lock:
@@ -219,6 +240,8 @@ def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincro
         sin_progreso = seguidas_429 = 0
         try:
             filas = CE.leer_ventas((hoja_fn or MA._hoja_real)())
+            if solo_escalera:               # solo las filas con el monto de la escalera de Flex (4491 / 6291 / 8091), de cualquier mes: las que importan para la corrección de Flex
+                filas = [f for f in filas if any(abs(f["costo"] - e) < 0.01 for e in CE.ESCALERA)]
             c = _vacio() if reiniciar else cargar()
             mp = MA.ClienteMP(mp_get or MA.mp_real(), tope=TOPE_MP)
             ml = (ml_fn or CE._ml_real)()
@@ -290,13 +313,13 @@ def estado() -> dict:
 
 
 @router.post("/censo")
-async def ep_censo(request: Request, tanda: int = TANDA_DEFECTO, reiniciar: bool = False):
+async def ep_censo(request: Request, tanda: int = TANDA_DEFECTO, reiniciar: bool = False, solo_escalera: bool = False):
     """Arranca el censo por tipo logístico y encadena tandas hasta «Censo completo» (segundo plano; avance y resultado en GET /censo). Solo lectura, solo administrador."""
     import ml_consulta
     ml_consulta._admin(request)
     if not (1 <= tanda <= TANDA_MAX):
         raise HTTPException(status_code=422, detail=f"tanda: entre 1 y {TANDA_MAX}.")
-    r = await run_in_threadpool(lambda: lanzar(tanda, reiniciar=reiniciar))
+    r = await run_in_threadpool(lambda: lanzar(tanda, reiniciar=reiniciar, solo_escalera=solo_escalera))
     if r.get("status") == "bloqueada_por_acreditacion":
         raise HTTPException(status_code=409, detail=r["motivo"])
     return r
