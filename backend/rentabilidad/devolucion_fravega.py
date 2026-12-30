@@ -15,9 +15,9 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
@@ -28,6 +28,7 @@ router = APIRouter(prefix="/devolucion-fravega", tags=["devolucion-fravega"])
 RX_ID = re.compile(r"v\d{6,}", re.IGNORECASE)
 TEXTO = "Devolución Frávega"
 MAX_FILAS = 300
+ALCANCE_DESDE = date(2026, 9, 1)               # Maxx (2026-12-30): solo septiembre 2026 en adelante
 
 
 def base_de(x: str | None) -> str | None:
@@ -242,6 +243,26 @@ def _estado_cancelado(estado_pago: str | None, estado_venta: str | None) -> bool
     return any(x in t for x in ("cancel", "reembols", "anulad", "devuel"))
 
 
+def _conciliar_importes(ventas: list, sheet_fr: list[dict]) -> dict:
+    """Por qué el importe del ERP y el del Sheet no coinciden, orden por orden (solo lectura): diferencia = Σ órdenes solo en el ERP − Σ solo en el Sheet + Σ importes distintos − Σ copias repetidas en el Sheet.
+    Las filas con `diferencia` lista las órdenes que explican la plata (con su importe en cada lado)."""
+    erp: dict[str, float] = {}
+    for v in ventas:
+        erp[str(v.numero_orden)] = erp.get(str(v.numero_orden), 0.0) + float(v.precio_final or 0)
+    sh: dict[str, list[float]] = {}
+    for f in sheet_fr:
+        sh.setdefault(str(f["orden"]), []).append(float(f.get("precio") or 0))
+    solo_erp = [{"numero_orden": o, "importe_erp": round(x, 2)} for o, x in sorted(erp.items()) if o not in sh]
+    solo_sheet = [{"numero_orden": o, "importe_sheet": round(sum(x), 2)} for o, x in sorted(sh.items()) if o not in erp]
+    distintos = [{"numero_orden": o, "importe_erp": round(erp[o], 2), "importe_sheet": round(x[0], 2), "diferencia": round(erp[o] - x[0], 2)} for o, x in sorted(sh.items()) if o in erp and abs(erp[o] - x[0]) > 0.005]
+    repetidas = [{"numero_orden": o, "veces_en_el_sheet": len(x), "importe_de_las_copias": round(sum(x[1:]), 2)} for o, x in sorted(sh.items()) if len(x) > 1]
+    t_erp, t_sh = round(sum(erp.values()), 2), round(sum(sum(x) for x in sh.values()), 2)
+    explicado = round(sum(x["importe_erp"] for x in solo_erp) - sum(x["importe_sheet"] for x in solo_sheet) + sum(x["diferencia"] for x in distintos) - sum(x["importe_de_las_copias"] for x in repetidas), 2)
+    return {"importe_erp": t_erp, "importe_sheet": t_sh, "diferencia": round(t_erp - t_sh, 2), "explicado_por_las_listas": explicado, "sin_explicar": round(t_erp - t_sh - explicado, 2),
+            "solo_en_el_erp": solo_erp[:MAX_FILAS], "solo_en_el_sheet": solo_sheet[:MAX_FILAS], "importe_distinto": distintos[:MAX_FILAS], "repetidas_en_el_sheet": repetidas[:MAX_FILAS],
+            "nota": "ERP = ventas de Frávega del rango con id de Frávega (orden_externa); una venta del ERP sin ese id no entra en este total."}
+
+
 def cruce_liquidacion(db: Session, desde, hasta, filas_sheet: list[dict] | None = None) -> dict:
     """SOLO LECTURA. Compara, para las ventas de Frávega del rango [desde, hasta] (fecha de la venta), el ERP y el Sheet contra la liquidación quincenal cargada (`liquidacion_fravega`, filas cuyo rango
     se superpone con el pedido). Una orden que la liquidación no trae NI como Facturación NI como Devolución es una de dos: cancelada antes de facturar o sin facturar todavía. Se separan por evidencia:
@@ -276,13 +297,14 @@ def cruce_liquidacion(db: Session, desde, hasta, filas_sheet: list[dict] | None 
     sheet_fr = [f for f in (filas_sheet or []) if "fravega" in str(f.get("canal") or "").lower().replace("á", "a") and f.get("fecha") and desde <= f["fecha"] <= hasta]
     erp_ordenes = {str(v.numero_orden) for v in ventas}
     suma = lambda xs, k: round(sum(x[k] for x in xs), 2)
+    concil = _conciliar_importes(ventas, sheet_fr)
     return {"rango": [desde.isoformat(), hasta.isoformat()], "sheet_leido": filas_sheet is not None,
             "totales": {"erp_ordenes": len(ventas), "erp_importe": round(sum(float(v.precio_final or 0) for v in ventas), 2), "sheet_ordenes": len(sheet_fr), "sheet_importe": round(sum(float(f.get("precio") or 0) for f in sheet_fr), 2),
                         "liquidacion_operaciones": len(en_liq), "liquidacion_valor_neto": round(sum(en_liq.values()), 2), "liquidadas_en_erp": len(liquidadas),
                         "en_sheet_y_no_en_erp": [str(f["orden"]) for f in sheet_fr if str(f["orden"]) not in erp_ordenes][:200],
                         "canceladas_a_excluir": len(canceladas), "canceladas_importe": suma(canceladas, "precio_final"), "sin_facturar": len(sin_facturar), "sin_facturar_importe": suma(sin_facturar, "precio_final"),
                         "en_liquidacion_y_no_en_erp": len(solo_liq)},
-            "canceladas_a_excluir": canceladas, "sin_facturar_no_se_toca": sin_facturar, "en_liquidacion_y_no_en_erp": solo_liq[:300]}
+            "canceladas_a_excluir": canceladas, "sin_facturar_no_se_toca": sin_facturar, "en_liquidacion_y_no_en_erp": solo_liq[:300], "conciliacion_erp_vs_sheet": concil}
 
 
 def aplicar_canceladas(db: Session, ids: list[str], desde, hasta) -> dict:
@@ -293,6 +315,136 @@ def aplicar_canceladas(db: Session, ids: list[str], desde, hasta) -> dict:
     rechazadas = [{"id": i, "motivo": "sin facturar (no se toca)" if i in {p["id"] for p in plan["sin_facturar_no_se_toca"]} else "no figura como cancelada en el cruce"} for i in pedidas if i not in ok]
     r = aplicar(db, [i for i in pedidas if i in ok], origen="cruce liquidación", motivo=MotivoExclusion.CANCELADA_FRAVEGA) if any(i in ok for i in pedidas) else {"ordenes_excluidas": 0}
     return {"excluidas": r.get("ordenes_excluidas", 0), "rechazadas": rechazadas}
+
+
+def _resolver_ordenes(db: Session, tokens: list[str]) -> list[dict]:
+    """Cada token puede ser el número de orden de Ecom (1430014) o un id de Frávega (v95510549…): devuelve {token, numero_orden, orden_externa, venta} (venta None si no se encontró)."""
+    out = []
+    for t in tokens:
+        t = str(t).strip()
+        if not t:
+            continue
+        vs = db.query(VentaEcom).filter(VentaEcom.numero_orden == t).all()
+        if not vs and base_de(t):
+            vs = [v for v in db.query(VentaEcom).filter(VentaEcom.orden_externa.isnot(None)).all() if base_de(v.orden_externa) == base_de(t)]
+        if not vs:
+            out.append({"token": t, "numero_orden": None, "orden_externa": base_de(t) if base_de(t) else None, "venta": None})
+        for v in vs:
+            out.append({"token": t, "numero_orden": v.numero_orden, "orden_externa": v.orden_externa, "venta": v})
+    return out
+
+
+def lineas_guardadas(db: Session, tokens: list[str]) -> dict:
+    """SOLO LECTURA. Para cada orden: las filas de `liquidacion_fravega` que el ERP suma para su neto (una por quincena / «próxima liquidación»). Ojo: al cargar una liquidación el ERP YA netea dentro de cada
+    quincena las líneas «Facturación» (+) y «Devolución» (−) de la orden y guarda UNA fila con el resultado; el concepto de cada línea original no se guarda (para verlo: `/lineas-liquidacion-archivo` con el Excel)."""
+    filas = []
+    for r in _resolver_ordenes(db, tokens):
+        v = r["venta"]
+        liq = []
+        if r["orden_externa"]:
+            b = base_de(r["orden_externa"])
+            liq = sorted((f for f in db.query(LiquidacionFravega).all() if base_de(f.orden) == b), key=lambda f: (f.liquidacion_desde, f.liquidacion_hasta))
+        neta = round(sum(float(f.valor_sku or 0) for f in liq), 2)
+        filas.append({"token": r["token"], "numero_orden": r["numero_orden"], "orden_externa": r["orden_externa"], "fecha": v.fecha_creacion_venta.isoformat() if v and v.fecha_creacion_venta else None,
+                      "estado_pago": v.estado_pago if v else None, "estado_venta": v.estado_venta if v else None, "excluida": bool(v.excluido) if v else None, "precio_final_ecom": float(v.precio_final or 0) if v else None,
+                      "lineas": [{"orden_en_liquidacion": f.orden, "quincena": f"{f.liquidacion_desde:%d/%m/%Y}–{f.liquidacion_hasta:%d/%m/%Y}", "origen": f.archivo, "valor_sku_neto_de_devoluciones": float(f.valor_sku or 0),
+                                  "comision": float(f.comision or 0), "fee_logistico": float(f.fee_logistico or 0)} for f in liq],
+                      "valor_sku_neto_total": neta, "lo_que_la_deja_en_cero": (
+                          "no hay filas de liquidación para esta orden" if not liq else
+                          ("una sola quincena: dentro de ella Facturación y Devolución se anulan" if len(liq) == 1 else "la suma de las quincenas (venta en una, devolución en otra) da 0") if abs(neta) <= 0.005 else "el neto NO es 0")})
+    return {"ordenes": filas, "nota": "Solo lectura; no se excluye ni se cambia nada."}
+
+
+def lineas_de_excel(archivos: list[tuple[str, bytes]], tokens_orden_externa: set[str]) -> dict:
+    """SOLO LECTURA. Las líneas ORIGINALES del «Detalle de Operaciones» de uno o más Excel de liquidación para esas órdenes (todas las columnas: tipo de operación, valor del sku, comisiones, fee…)."""
+    import os
+    import tempfile
+    from .liquidacion_fravega import _COL_ORDEN, _etiqueta, leer_hojas_excel
+    out: dict[str, list] = {}
+    for nombre, datos in archivos:
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as t:
+            t.write(datos)
+            ruta = t.name
+        try:
+            totales, detalle = leer_hojas_excel(ruta)
+        finally:
+            os.unlink(ruta)
+        desde, hasta = totales.get("Liquidación desde:"), totales.get("Liquidación hasta:")
+        actual = None
+        for fila in detalle:
+            if fila.get(_COL_ORDEN):
+                actual = _etiqueta(fila[_COL_ORDEN])
+            b = base_de(actual)
+            if b and b in tokens_orden_externa:
+                out.setdefault(b, []).append({"archivo": nombre, "quincena": f"{desde} – {hasta}", **{str(k): (v if isinstance(v, (int, float, str)) or v is None else str(v)) for k, v in fila.items()}})
+    return out
+
+
+@router.post("/lineas-liquidacion")
+def ep_lineas(payload: dict) -> dict:
+    """Solo lectura. Body `{"texto": "1424849 1425230 …"}` (números de orden de Ecom o ids v…): las filas de liquidación guardadas que forman el neto de cada orden."""
+    tokens = re.findall(r"v\d{6,}|\d{5,}", str(payload.get("texto") or " ".join(str(x) for x in (payload.get("ids") or []))), re.IGNORECASE)
+    with sesion() as db:
+        return lineas_guardadas(db, tokens)
+
+
+@router.post("/lineas-liquidacion-archivo")
+async def ep_lineas_archivo(texto: str = Form(...), archivos: list[UploadFile] = File(...)) -> dict:
+    """Solo lectura. Sube el/los Excel de liquidación y las órdenes: devuelve las líneas originales (Facturación / Devolución con sus importes) de cada una, para ver qué la deja en 0."""
+    tokens = re.findall(r"v\d{6,}|\d{5,}", texto, re.IGNORECASE)
+    with sesion() as db:
+        res = lineas_guardadas(db, tokens)
+    bases = {base_de(o["orden_externa"]) for o in res["ordenes"] if o["orden_externa"]}
+    datos = [(a.filename or "liquidacion.xlsx", await a.read()) for a in archivos]
+    originales = lineas_de_excel(datos, bases)
+    for o in res["ordenes"]:
+        o["lineas_originales_del_excel"] = originales.get(base_de(o["orden_externa"]) if o["orden_externa"] else "", [])
+    return res
+
+
+def buscar_ids_liquidacion(db: Session, ids: list[str]) -> dict:
+    """Para ids de la liquidación que no cruzan con ninguna venta del ERP: qué dice la liquidación y si el ERP tiene la orden por otro camino (solo lectura). Evidencia, en este orden:
+    1. el id aparece dentro de `orden_externa` / `numero_orden` / `observacion` de alguna venta (el id base puede venir con otro sufijo o prefijo);
+    2. una venta de Frávega del ERP SIN id de Frávega (Ecom no trajo `ownerData.ownerId`, así que no cruza nunca) con el mismo importe que la liquidación (±$1) y de fecha cercana;
+    3. si no, no entró al ERP: la ingesta solo trae las órdenes que Ecom devuelve cobradas (abiertas / cerradas) del día; el motivo exacto hay que mirarlo en Ecom (esta herramienta no consulta Ecom ni Frávega)."""
+    ids = list(OrderedDict.fromkeys(i for i in (base_de(x) for x in ids) if i))
+    liqs: dict[str, list] = {}
+    for f in db.query(LiquidacionFravega).all():
+        b = base_de(f.orden)
+        if b in ids:
+            liqs.setdefault(b, []).append(f)
+    ventas = db.query(VentaEcom).filter(VentaEcom.fecha_creacion_venta >= ALCANCE_DESDE - timedelta(days=45)).all()
+    fr = [v for v in ventas if "fravega" in (v.canal_de_venta or "").lower().replace("á", "a")]
+    con_liq = {base_de(f.orden) for f in db.query(LiquidacionFravega).all()}
+    out = []
+    for b in ids:
+        fl = liqs.get(b, [])
+        neto = round(sum(float(f.valor_sku or 0) for f in fl), 2)
+        desde_l = min((f.liquidacion_desde for f in fl), default=None)
+        hasta_l = max((f.liquidacion_hasta for f in fl), default=None)
+        num = b.lstrip("vV")
+        textual = [v for v in ventas if any(num in (x or "") for x in (v.orden_externa, v.numero_orden, v.observacion))]
+        por_importe = []
+        if neto > 0 and desde_l:
+            for v in fr:
+                if v.excluido or (v.orden_externa and base_de(v.orden_externa) in con_liq) or abs(float(v.precio_final or 0) - neto) > 1.0 or not v.fecha_creacion_venta:
+                    continue
+                if desde_l - timedelta(days=45) <= v.fecha_creacion_venta <= hasta_l:
+                    por_importe.append(v)
+        fila = lambda v: {"numero_orden": v.numero_orden, "orden_externa": v.orden_externa, "fecha": v.fecha_creacion_venta.isoformat() if v.fecha_creacion_venta else None, "precio_final": float(v.precio_final or 0), "excluida": v.excluido}
+        out.append({"id": b, "liquidacion_neta": neto, "filas_de_liquidacion": len(fl), "liquidacion": [f"{f.liquidacion_desde:%d/%m}–{f.liquidacion_hasta:%d/%m/%Y}" for f in fl],
+                    "coincidencias_por_texto": [fila(v) for v in textual], "candidatas_por_importe_sin_id": [fila(v) for v in por_importe],
+                    "conclusion": ("el ERP tiene la orden con otro id" if textual else ("posible venta del ERP SIN id de Frávega (mismo importe y fecha cercana): confirmar la orden y completar su orden_externa" if por_importe
+                                   else "no está en el ERP: no entró por Ecom (ver motivo en Ecom)"))})
+    return {"ids": len(ids), "resultado": out, "resumen": {"con_otro_id": sum(1 for x in out if x["coincidencias_por_texto"]), "posible_sin_id": sum(1 for x in out if not x["coincidencias_por_texto"] and x["candidatas_por_importe_sin_id"]),
+                                                          "no_estan_en_el_erp": sum(1 for x in out if not x["coincidencias_por_texto"] and not x["candidatas_por_importe_sin_id"]), "neto_total": round(sum(x["liquidacion_neta"] for x in out), 2)}}
+
+
+@router.post("/buscar-ids-liquidacion")
+def ep_buscar_ids(payload: dict) -> dict:
+    """Solo lectura. Body: `{"texto": "v95510549 v95511280 …"}` o `{"ids": [...]}`."""
+    with sesion() as db:
+        return buscar_ids_liquidacion(db, _ids_de(payload))
 
 
 @router.post("/cruce-liquidacion")

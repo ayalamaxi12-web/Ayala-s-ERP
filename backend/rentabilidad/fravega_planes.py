@@ -258,15 +258,35 @@ def ep_borrar(plan_id: str) -> dict:
     return {"borrado": plan_id}
 
 
+def no_recalculadas(estimadas: list, r) -> list[dict]:
+    """Las ventas estimadas que «Recalcular estimadas» NO recalculó, cada una con su motivo (antes solo se informaba el total: «199 ventas de 239 órdenes»)."""
+    actualizadas = set(r.ventas_actualizadas)
+    canceladas = set(r.canceladas_observadas)
+    out = []
+    for v in sorted(estimadas, key=lambda x: (x.fecha_creacion_venta or date.min, x.numero_orden)):
+        if v.numero_orden in actualizadas:
+            continue
+        if v.numero_orden in canceladas:
+            motivo = "la liquidación de Frávega la deja en venta neta 0 (devuelta o cancelada): se deja con la estimación y la observación «posible desync»; decidí en «Devoluciones de Frávega» (candidatas)"
+        elif not v.orden_externa:
+            motivo = "la venta no tiene id de Frávega (orden_externa vacío): no se puede cruzar con la liquidación ni recalcular por orden"
+        else:
+            motivo = "no se recalculó (motivo no identificado)"
+        out.append({"numero_orden": v.numero_orden, "orden_externa": v.orden_externa, "fecha": v.fecha_creacion_venta.isoformat() if v.fecha_creacion_venta else None, "motivo": motivo,
+                    "en_alcance_desde_septiembre": bool(v.fecha_creacion_venta and v.fecha_creacion_venta >= date(2026, 9, 1)), "precio_final": float(v.precio_final or 0), "excluida": bool(v.excluido)})
+    return out
+
+
 @router.post("/recalcular-estimadas")
 def ep_recalcular() -> dict:
     """Vuelve a estimar (solo en el ERP) las ventas de Frávega que siguen sin liquidar, con la tabla de planes y la última liquidada del SKU. No toca el Sheet (eso lo lleva «Sincronizar Frávega con el Sheet»)."""
     from .persistencia import ventas_fravega_estimadas, _reaplicar_ventas, ResultadoLiquidacionFravega
     with sesion() as db:
-        ordenes = sorted({v.orden_externa for v in ventas_fravega_estimadas(db) if v.orden_externa})
+        estimadas = ventas_fravega_estimadas(db)
+        ordenes = sorted({v.orden_externa for v in estimadas if v.orden_externa})
         r = ResultadoLiquidacionFravega()
         _reaplicar_ventas(db, ordenes, r)
-        return {"ordenes": len(ordenes), "ventas_recalculadas": len(r.ventas_actualizadas)}
+        return {"ordenes": len(ordenes), "ventas_recalculadas": len(r.ventas_actualizadas), "ventas_estimadas": len(estimadas), "no_recalculadas": no_recalculadas(estimadas, r)}
 
 
 @router.get("/reporte-estimacion")

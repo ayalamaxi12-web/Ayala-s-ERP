@@ -64,3 +64,21 @@ def test_fee_por_sku_lista_las_que_se_apartan(db_session):
     _dos(db_session)
     r = P.fee_por_sku(db_session)
     assert r["skus_con_fee_variable"] == 1 and r["skus"][0]["valores"] == {"6000.00": 1, "7000.00": 1}
+
+
+def test_no_recalculadas_lista_cada_venta_con_su_motivo(db_session):
+    from datetime import date
+    from decimal import Decimal
+    from rentabilidad import fravega_planes as P
+    from rentabilidad.models import VentaEcom
+    from rentabilidad.persistencia import ResultadoLiquidacionFravega
+
+    def v(o, ext, **kw):
+        return VentaEcom(periodo="2026-09", numero_orden=o, skus_vendidos="A", fecha_creacion_venta=date(2026, 9, 10), costo_sin_iva=Decimal(1), comision_venta=Decimal(1), costo_envio=Decimal(1), precio_final=Decimal(100),
+                         precio_sin_iva=Decimal(80), tc=Decimal(1500), unidades=1, usuario_integracion="X", canal_de_venta="Fravega", origen_comision="ESTIMADO_FRAVEGA", orden_externa=ext, **kw)
+    a, b, c = v("1", "v1frvg-01"), v("2", "v2frvg-01"), v("3", None)
+    r = ResultadoLiquidacionFravega()
+    r.ventas_actualizadas.append("1")
+    r.canceladas_observadas.append("2")
+    out = P.no_recalculadas([a, b, c], r)
+    assert [x["numero_orden"] for x in out] == ["2", "3"] and "neta 0" in out[0]["motivo"] and "no tiene id de Frávega" in out[1]["motivo"] and out[0]["en_alcance_desde_septiembre"] is True
