@@ -20,3 +20,10 @@ La tarea «canceladas» (`/cierre-erp-sheet/canceladas/*`) solo toma filas del *
 - La corrección de costo 0 lo usa **con prioridad sobre toda otra regla** (regla `costo_manual_orden`): Simular lo lista en «Con costo manual por orden»; Aplicar escribe el costo en el ERP, recalcula con el motor de siempre y lo copia al Sheet (mismas tandas, auditoría, Reanudar y Frenar).
 - Cargado de entrada por la migración: **1459397 = USD 32,55** (KL116COMBOGAMERRGB 8,34 + MONI-OFFICE-21.5IFHD 24,21). No cambia nada hasta Simular y Aplicar en la tarjeta «Costo 0: unidades de Ecom y costo manual».
 - Solo corrige órdenes con costo 0 en el ERP, no excluidas y no corregidas antes por esta herramienta.
+
+## Reembolsadas o canceladas en Ecom después de ingresar (`/estado-pago-ecom`)
+
+El ERP no actualiza `estado_pago` después de ingresar la orden. Herramienta `rentabilidad/estado_pago_ecom.py` (tarjeta «Reembolsadas o canceladas en Ecom después de ingresar»):
+- **Simular** (solo lectura): lee de Ecom `active` + `closed` del período, y lista las órdenes que el ERP cuenta y que Ecom ya no tiene Cobrado / Cobro Parcial (por estado, cuenta y mes, con facturación y rentabilidad que salen). Consulta puntual por orden (por defecto 1438200).
+- **Aplicar** (solo ERP, 60 min, un solo uso): guarda el estado nuevo en `estado_pago` y excluye con motivo `ESTADO_PAGO` (el motivo visible es ese estado); valor anterior en `orden_estado_pago_ecom`.
+- **Revertir** por orden. El Sheet se refleja con «Cierre ERP vs Sheet» (`motivo_erp` ya muestra el estado de pago).

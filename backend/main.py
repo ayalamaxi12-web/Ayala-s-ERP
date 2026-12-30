@@ -83,6 +83,8 @@ from rentabilidad import fechas_sheet
 app.include_router(fechas_sheet.router)
 from rentabilidad import eliminadas_ecom
 app.include_router(eliminadas_ecom.router)
+from rentabilidad import estado_pago_ecom
+app.include_router(estado_pago_ecom.router)
 from rentabilidad import devolucion_fravega
 app.include_router(devolucion_fravega.router)
 from rentabilidad import fravega_planes, fravega_sync_sheet
