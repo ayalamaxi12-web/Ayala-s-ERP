@@ -255,3 +255,30 @@ def test_lineas_de_ordenes_pagina_por_dia_y_reintenta_con_el_huso():
         return []
     r = lineas_de_ordenes(None, {"A": date(2026, 12, 10), "B": date(2026, 12, 10), "Z": date(2026, 12, 10)}, pagina)
     assert r["A"] == [{"cantidad": 2, "sku": "S", "item_ml": "MLA1"}] and r["B"][0]["cantidad"] == 4 and "Z" not in r
+
+
+def test_costo_manual_por_orden_tiene_prioridad_corrige_con_el_total_y_se_gestiona_por_endpoints(db_session, monkeypatch):
+    """Combo 1459397: el costo cargado a mano (total USD) corrige la orden aunque no haya SKU, mapeo ni unidades, y se aplica con el Simular/Aplicar de costo 0."""
+    from rentabilidad.models import CostoManualOrden
+
+    @contextmanager
+    def ses():
+        yield db_session
+    monkeypatch.setattr(CP, "sesion", ses)
+    db_session.add_all([_v("1459397", "", item=None, unidades=None), _v("5", "SIMPLE", item="MLA5", unidades=1)])
+    db_session.commit()
+    sin = C.simular(db_session, _cat(), None, D(0))
+    assert next(p for p in sin["a_mano"] if p["numero_orden"] == "1459397")                              # sin costo manual: queda a mano
+    r = CP.ep_costo_manual_guardar({"numero_orden": "1459397", "costo_usd": "32,55", "nota": "KL116COMBOGAMERRGB 8,34 + MONI-OFFICE-21.5IFHD 24,21"})
+    assert r["costo_usd"] == 32.55 and r["aviso"] is None
+    res = C.simular(db_session, _cat(), None, D(0))
+    p = next(x for x in res["corregir"] if x["numero_orden"] == "1459397")
+    assert p["regla"] == "costo_manual_orden" and p["costo_nuevo"] == 32.55 and p["costo_manual"] is True and "KL116COMBOGAMERRGB" in p["motivo"] and p["rentabilidad_nueva"] is not None
+    assert "1459397" not in {x["numero_orden"] for x in res["a_mano"]}
+    lista = CP.ep_costo_manual_listar()["costos"]
+    assert lista[0]["numero_orden"] == "1459397" and lista[0]["costo_en_erp"] == 0.0 and lista[0]["en_erp"] is True
+    with pytest.raises(HTTPException) as e:
+        CP.ep_costo_manual_guardar({"numero_orden": "1", "costo_usd": "0"})
+    assert e.value.status_code == 422
+    CP.ep_costo_manual_borrar("1459397")
+    assert db_session.query(CostoManualOrden).count() == 0

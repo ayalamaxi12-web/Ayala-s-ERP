@@ -8,7 +8,8 @@ Cinco tarjetas nuevas en «Ventas & Rentabilidad», junto a la del cierre. Cada 
 | 🚫 «Cancelada (cierre)» (`can-sec`) | #261 | `/cierre-erp-sheet/canceladas/*` + Reanudar/Frenar/Progreso del cierre | Escribe «Cancelada (cierre)» en EstadoPago (col. F) de las filas «No existe en Ecom, probable cancelada». |
 | 🔄 Sincronizar Frávega (`syn-sec`) | #260 | `/fravega-sync-sheet/*` | Lleva al Sheet la comisión, el fee, el Neto, la rentabilidad y «Criterio de cargos» que usó el ERP; lista las órdenes con +20 días sin liquidar. |
 | 🧮 Planes de Frávega (`fvp-sec`) | #260 | `/fravega-planes/*` | Tabla de planes por SKU (alta, baja), recalcular estimadas (solo ERP), reporte estimación contra real con alerta de cambio de plan, fee por SKU, lectura (y guardado) de planes del Seller Center. No tiene Aplicar al Sheet: eso lo hace la tarjeta de sincronización. |
-| 🧾 Costo 0: unidades de Ecom (`c0u-sec`) | #265 | `/correccion-costo-cero/*` | Mismo Simular/Aplicar de la corrección de costo 0, mostrando las unidades leídas de Ecom, los carritos por línea y lo que queda a mano. |
+| 🧾 Costo 0: unidades de Ecom y costo manual (`c0u-sec`) | #265 | `/correccion-costo-cero/*`, `/costo-cero-publicaciones/costo-manual` | Mismo Simular/Aplicar de la corrección de costo 0, mostrando las unidades leídas de Ecom, los carritos por línea, el costo manual por orden y lo que queda a mano. |
+| 🗑️ Eliminadas en Ecom (`eli-sec`) | — | `/eliminadas-ecom/*` | Simular (solo lectura) / Aplicar (solo ERP) / Revertir de las órdenes que Ecom tiene en «Eliminadas» y el ERP sigue contando; diagnóstico de una orden. Ver `ORDENES_ELIMINADAS_ECOM.md`. Va **antes** del Cierre ERP vs Sheet (que después refleja la exclusión en el Sheet). |
 
 ## Orden recomendado para correr las tareas pesadas
 

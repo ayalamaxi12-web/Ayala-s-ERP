@@ -51,6 +51,7 @@ class MotivoExclusion(str, enum.Enum):
     CANCELADA_FRAVEGA = "CANCELADA_FRAVEGA"      # orden de Frávega que la liquidación no trae ni como Facturación ni como Devolución y que se canceló antes de facturar
     DEVOLUCION_FRAVEGA = "DEVOLUCION_FRAVEGA"  # orden de Frávega devuelta (cargada en `devolucion_fravega`): no cuenta en facturación ni rentabilidad
     CANAL_EXTERNO = "CANAL_EXTERNO"  # canal mp_external_reference: no es una venta del ERP, no cuenta nunca (`canal_externo_facturacion` = 0 por defecto)
+    ELIMINADA_ECOM = "ELIMINADA_ECOM"            # la orden figura en «Eliminadas» (papelera) de Ecom: no es una venta, no cuenta en facturación ni rentabilidad (`eliminadas_ecom.py`)
 
 
 # ── Tablas de hechos ──
@@ -1092,4 +1093,32 @@ class DevolucionFravega(Base):
     motivo: Mapped[str] = mapped_column(String(24), default="DEVOLUCION_FRAVEGA")      # DEVOLUCION_FRAVEGA | CANCELADA_FRAVEGA
     estado: Mapped[str] = mapped_column(String(16), default="pendiente", index=True)
     ventas_afectadas: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class OrdenEliminadaEcom(Base):
+    """Orden que Ecom tiene en «Eliminadas» (tab `trash`) y que el ERP excluyó con motivo ELIMINADA_ECOM (`eliminadas_ecom.py`). Sirve de auditoría: guarda el estado anterior de cada
+    venta afectada para poder deshacer, y de qué lote salió."""
+
+    __tablename__ = "orden_eliminada_ecom"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    numero_orden: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    lote: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    estado: Mapped[str] = mapped_column(String(16), default="aplicada", index=True)      # aplicada | revertida
+    estado_ecom: Mapped[str | None] = mapped_column(String(60), nullable=True)         # tab y estado de pago que Ecom devolvió al detectarla
+    ventas_afectadas: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
+    creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class CostoManualOrden(Base):
+    """Costo del producto cargado A MANO para UNA orden (total en USD, p. ej. un combo que Ecom no resuelve). Lo usa la corrección de costo 0 con prioridad sobre toda otra regla
+    (`correccion_costo_cero.planear_orden`); no cambia nada hasta que se hace Simular y Aplicar."""
+
+    __tablename__ = "costo_manual_orden"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    numero_orden: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    costo_usd: Mapped[Decimal] = mapped_column(MONEY)
+    nota: Mapped[str | None] = mapped_column(String(300), nullable=True)
     creado: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

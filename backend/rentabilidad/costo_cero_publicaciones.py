@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from .correccion_costo_cero import clasificar_sku
 from .costos_ecom import CatalogoCostos
 from .db import sesion
-from .models import PublicacionSku, VentaEcom
+from .models import CostoManualOrden, PublicacionSku, VentaEcom
 
 router = APIRouter(prefix="/costo-cero-publicaciones", tags=["costo-cero-publicaciones"])
 SIN_PUBLICACION = "(sin publicación de ML)"
@@ -314,6 +314,54 @@ def ep_guardar(payload: dict) -> dict:
         rid = m.id
     return {"id": rid, "item_ml": item, "sku": sku, "costo_usd": float(c["costo"]) if c and c["costo"] is not None else None,
             "aviso": None if (c and c["costo"] is not None) else ("el SKU no tiene costo > 0 en el catálogo de Ecom: no corrige nada hasta que lo tenga (" + c["motivo"] + ")" if c else "no hay foto del catálogo de costos")}
+
+
+def cargar_costo_manual(db: Session) -> dict[str, tuple[Decimal, str]]:
+    """{numero_orden: (costo total en USD, nota)} de los costos cargados a mano por orden (`costo_manual_orden`). La corrección de costo 0 los usa con prioridad sobre toda otra regla."""
+    return {m.numero_orden: (Decimal(m.costo_usd), m.nota or "") for m in db.query(CostoManualOrden).all()}
+
+
+@router.get("/costo-manual")
+def ep_costo_manual_listar() -> dict:
+    """Costos cargados a mano por orden, y qué tiene hoy esa orden en el ERP (costo guardado). Solo lectura."""
+    with sesion() as db:
+        out = []
+        for m in db.query(CostoManualOrden).order_by(CostoManualOrden.numero_orden).all():
+            vs = db.query(VentaEcom).filter(VentaEcom.numero_orden == m.numero_orden).all()
+            out.append({"numero_orden": m.numero_orden, "costo_usd": float(m.costo_usd), "nota": m.nota, "creado": m.creado.isoformat() if m.creado else None, "en_erp": bool(vs),
+                        "costo_en_erp": float(sum((v.costo_sin_iva or 0) for v in vs)) if vs else None, "excluida": bool(vs) and all(v.excluido for v in vs)})
+    return {"costos": out}
+
+
+@router.put("/costo-manual")
+def ep_costo_manual_guardar(payload: dict) -> dict:
+    """Crea o actualiza el costo manual de UNA orden (`{"numero_orden", "costo_usd", "nota"}`, total de la orden en USD). No toca ventas ni el Sheet: se aplica con Simular y Aplicar de «Costo 0»."""
+    from .rechequeo_ecom import norm_orden
+    n = norm_orden(payload.get("numero_orden"))
+    try:
+        costo = Decimal(str(payload.get("costo_usd")).replace(",", "."))
+    except Exception:  # noqa: BLE001
+        raise HTTPException(422, "costo_usd: un número (total de la orden en USD, p. ej. 32.55).")
+    if not n or costo <= 0:
+        raise HTTPException(422, "Hace falta el número de orden y un costo mayor que 0.")
+    with sesion() as db:
+        m = db.query(CostoManualOrden).filter_by(numero_orden=n).first()
+        if m is None:
+            m = CostoManualOrden(numero_orden=n, creado=_ahora())
+            db.add(m)
+        m.costo_usd, m.nota = costo, (str(payload.get("nota") or "")[:300] or None)
+        existe = db.query(VentaEcom).filter(VentaEcom.numero_orden == n).count()
+    return {"numero_orden": n, "costo_usd": float(costo), "aviso": None if existe else "esa orden no está en el ERP: el costo queda guardado pero no corrige nada hasta que entre"}
+
+
+@router.delete("/costo-manual/{numero_orden}")
+def ep_costo_manual_borrar(numero_orden: str) -> dict:
+    with sesion() as db:
+        m = db.query(CostoManualOrden).filter_by(numero_orden=numero_orden.strip()).first()
+        if m is None:
+            raise HTTPException(404, "Esa orden no tiene costo manual.")
+        db.delete(m)
+    return {"borrado": numero_orden}
 
 
 @router.delete("/mapeo/{mapeo_id}")
