@@ -159,3 +159,37 @@ def test_si_ml_sigue_con_429_o_no_hay_progreso_se_frena_en_vez_de_insistir(monke
     _correr(monkeypatch, 50, falla)
     e = K.estado()
     assert e["termino"] == "cortado" and "sin resolver ninguna fila" in e["error"]
+
+
+def test_una_fila_sin_id_de_pago_se_reintenta_cuando_ya_esta_acreditada():
+    """Antes quedaba para siempre «sin Id Pago MP» aunque después se acreditara: ahora, con el Id en el Sheet, la tanda siguiente la resuelve."""
+    sin = C.leer_ventas(FakeHoja([fila_e("1", "x", usuario=IT, costo=8091, ids="")], COLS_E))
+    c = K._vacio()
+    ml = lambda u, cu: {"shipping": {"id": 5}} if "/orders/" in u else {"logistic_type": "self_service", "logistic": {"mode": "me2"}}
+    r1 = K.tanda(sin, c, cliente(mp_de({})), ml, n=50)
+    assert r1["sin_resolver_por_motivo"] == {K.MOTIVO_SIN_ID: 1} and r1["resueltas"] == 0
+    con = C.leer_ventas(FakeHoja([fila_e("1", "x", usuario=IT, costo=8091, ids="10")], COLS_E))
+    r2 = K.tanda(con, c, cliente(mp_de({("10", "IT"): (200, mp_pago(1000, order_id=1))})), ml, n=50)
+    assert r2["resueltas"] == 1 and r2["sin_resolver_por_motivo"] == {} and "1" not in c["sin"]
+
+
+def test_escalera_por_mes_para_ver_si_septiembre_es_todo_self_service():
+    espec = [("1", IT, 8091, "10", "05/09/2026"), ("2", MT, 4491, "20", "20/09/2026"), ("3", IT, 6291, "30", "03/10/2026"), ("4", IT, 4491, "", "04/10/2026")]
+    h = FakeHoja([fila_e(o, "x", usuario=u, costo=co, ids=i, fecha=f) for o, u, co, i, f in espec], COLS_E)
+    tabla = {(p, cu): (200, mp_pago(1000, order_id=int(p))) for p, cu in (("10", "IT"), ("20", "MT"), ("30", "IT"))}
+    tipos = {1000: "self_service", 2000: "self_service", 3000: "cross_docking"}
+    ml = lambda u, cu: {"shipping": {"id": int(u.rsplit("/", 1)[1]) * 100}} if "/orders/" in u else {"logistic_type": tipos.get(int(u.rsplit("/", 1)[1]), "cross_docking"), "logistic": {"mode": "me2"}}
+    r = K.tanda(C.leer_ventas(h), K._vacio(), cliente(mp_de(tabla)), ml, n=50)
+    e = r["escalera_por_mes"]
+    assert e["2026-09"]["filas"] == 2 and e["2026-09"]["self_service"] == 2 and e["2026-09"]["pct_self_service_de_las_resueltas"] == 100.0
+    assert e["2026-10"]["filas"] == 2 and e["2026-10"]["self_service"] == 0 and e["2026-10"]["otros_tipos"] == {"cross_docking": 1} and e["2026-10"]["sin_resolver"] == 1
+
+
+def test_solo_escalera_limita_el_censo_a_los_montos_de_flex(monkeypatch):
+    h = FakeHoja([fila_e("1", "x", usuario=IT, costo=8091, ids="10"), fila_e("2", "x", usuario=IT, costo=8990, ids="20")], COLS_E)
+    tabla = {(p, "IT"): (200, mp_pago(1000, order_id=int(p))) for p in ("10", "20")}
+    monkeypatch.setattr(K, "guardar", lambda c: True)
+    monkeypatch.setattr(K, "cargar", K._vacio)
+    ml = lambda u, cu: {"shipping": {"id": 7}} if "/orders/" in u else {"logistic_type": "self_service", "logistic": {"mode": "me2"}}
+    K.lanzar(50, hoja_fn=lambda: h, mp_get=mp_de(tabla), ml_fn=lambda: ml, sincrono=True, pausa=0, solo_escalera=True)
+    assert K.estado()["resultado"]["candidatas"] == 1

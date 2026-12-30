@@ -268,3 +268,27 @@ def test_erp_en_0_y_sheet_pendiente_se_separa_se_aplica_solo_al_sheet_y_lista_ca
 def test_incluir_suma_las_recalcular_confirmadas(datos):
     r = F.simular(datos, CENSO, None, None, None, frozenset({"1460157"}))
     assert "1460157" in {p["numero_orden"] for p in r["corregir"]} and not r["recalcular_desde_ecom"]
+
+
+def test_septiembre_en_el_censo_como_self_service_se_corrige_igual_que_octubre_a_diciembre(datos):
+    """El plan no filtra por mes: una venta de septiembre que el censo marca self_service entra en «se corrigen» (y en el Aplicar) como cualquier otra."""
+    datos.add_all([_v("S1", 8091, dia=date(2026, 9, 12), periodo="2026-09")])
+    datos.commit()
+    censo = {**CENSO, "res": {**CENSO["res"], "S1": "sS"}, "envios": {**CENSO["envios"], "sS": ["self_service", "me2"]}}
+    r = F.simular(datos, censo, None, None, None)
+    assert "S1" in {p["numero_orden"] for p in r["corregir"]} and "S1" not in {p["numero_orden"] for p in r["candidatas_por_monto_fuera_del_censo"]}
+
+
+def test_fuera_del_censo_dice_por_que_y_separa_las_que_el_censo_vio_como_otro_tipo(datos):
+    datos.add_all([_v("C1", 8091, usuario="MERCADOECOMSA"), _v("C2", 6291, dia=date(2026, 10, 5)), _v("C3", 4491, dia=date(2026, 10, 6)), _v("C4", 8091, dia=date(2026, 11, 3)), _v("C5", 6291, dia=date(2026, 12, 1))])
+    datos.commit()
+    censo = {**CENSO, "res": {**CENSO["res"], "C3": "sX"}, "envios": {**CENSO["envios"], "sX": ["xd_drop_off", "me2"]}, "sin": {**CENSO["sin"], "C4": "sin Id Pago MP en el Sheet (todavía no acreditada)"}}
+    hoja, i = _hoja(["C2", "C3", "C4", "C5"])
+    hoja.ws.filas[0][i["Costo Envio"]] = 0                                 # C2: en el Sheet con envío 0
+    r = F.simular(datos, censo, set(hoja.numeros), None, F.leer_celdas(hoja))
+    por = {p["numero_orden"]: p["motivo_fuera_del_censo"] for p in r["candidatas_por_monto_fuera_del_censo"]}
+    assert "no está en el Sheet" in por["C1"] or "cuenta no vinculada" in por["C1"]
+    assert "Costo Envio 0" in por["C2"] and "sin Id Pago MP" in por["C4"] and "todavía sin consultar" in por["C5"]
+    assert "C3" not in por and [p["numero_orden"] for p in r["en_censo_otro_tipo"]] == ["C3"] and r["en_censo_otro_tipo"][0]["tipo_logistico"] == "xd_drop_off / me2"
+    assert r["resumen"]["en_censo_otro_tipo"] == 1 and sum(v["filas"] for v in r["resumen"]["candidatas_por_motivo"].values()) == len(por)
+    assert "En el censo como OTRO tipo logístico" in r["informe"]

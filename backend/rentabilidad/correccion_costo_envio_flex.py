@@ -94,7 +94,7 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: da
         todas = [v for v in todas if v.fecha_creacion_venta and v.fecha_creacion_venta >= desde]
     calc = RentabilidadEcomCalculator(db)
     corregir, a_mano, recalcular = [], [], []
-    sheet_pendiente, candidatas_monto = [], []
+    sheet_pendiente, candidatas_monto, en_censo_otro_tipo = [], [], []
     descartadas: dict = {}
 
     def _pend_sheet(v, base, en_censo):
@@ -123,7 +123,11 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: da
                     if p and Decimal(str(p["costo_envio_sheet"])) in MONTOS_FLEX:
                         sheet_pendiente.append(p)
                 elif env_erp in MONTOS_FLEX and "mercadolibre" in (v.canal_de_venta or "").lower().replace(" ", ""):
-                    candidatas_monto.append({**base, "motivo": "monto exacto de Flex pero fuera del censo (sin tipo logístico confirmado): NO se aplica, confirmar con Ecom"})
+                    motivo, tipo_censo = _motivo_fuera_del_censo(v, n, censo, hoja_numeros, celdas)
+                    if tipo_censo:               # el censo SÍ la consultó y no es self_service: el envío es real (el monto coincide con la escalera de Flex, pero no es Flex)
+                        en_censo_otro_tipo.append({**base, "motivo": motivo, "tipo_logistico": tipo_censo})
+                    else:
+                        candidatas_monto.append({**base, "motivo": "monto exacto de Flex pero fuera del censo (sin tipo logístico confirmado): NO se aplica, confirmar. Por qué quedó afuera: " + motivo, "motivo_fuera_del_censo": motivo})
             continue
         # Las self_service del censo que NO se corrigen: cada una cae en un motivo (antes se descartaban en silencio).
         motivo = ("excluida" if v.excluido else "ya_en_0" if (v.costo_envio or 0) <= 0 else "ya_aplicada" if n in ya else None)
@@ -167,11 +171,19 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: da
                        "se_corrigen": len(corregir), "a_mano": len(a_mano), "recalcular_desde_ecom": len(recalcular), "costo_envio_que_se_quita": round(sum(p["costo_envio_viejo"] for p in corregir), 2),
                        "impacto_total_rentabilidad": round(sum(p["impacto_rentabilidad"] for p in corregir), 2), "por_cuenta": dict(sorted(por_cuenta.items())), "por_mes": dict(sorted(por_mes.items())),
                        "por_cuenta_y_mes": dict(sorted(por_cuenta_mes.items()))},
-           "corregir": corregir, "a_mano": a_mano, "recalcular_desde_ecom": recalcular, "sheet_pendiente": sheet_pendiente, "candidatas_por_monto_fuera_del_censo": candidatas_monto}
+           "corregir": corregir, "a_mano": a_mano, "recalcular_desde_ecom": recalcular, "sheet_pendiente": sheet_pendiente, "candidatas_por_monto_fuera_del_censo": candidatas_monto, "en_censo_otro_tipo": en_censo_otro_tipo}
     res["resumen"]["ya_en_0_en_erp_pendiente_en_el_sheet"] = len(sheet_pendiente)
     res["resumen"]["sheet_pendiente_envio"] = round(sum(p["costo_envio_sheet"] for p in sheet_pendiente), 2)
     res["resumen"]["sheet_pendiente_fuera_del_censo"] = sum(1 for p in sheet_pendiente if not p["en_censo_self_service"])
     res["resumen"]["candidatas_por_monto_fuera_del_censo"] = len(candidatas_monto)
+    por_motivo: dict = {}
+    for p in candidatas_monto:
+        d = por_motivo.setdefault(p["motivo_fuera_del_censo"], {"filas": 0, "costo_envio": 0.0})
+        d["filas"] += 1
+        d["costo_envio"] = round(d["costo_envio"] + p["costo_envio_viejo"], 2)
+    res["resumen"]["candidatas_por_motivo"] = dict(sorted(por_motivo.items(), key=lambda x: -x[1]["filas"]))
+    res["resumen"]["en_censo_otro_tipo"] = len(en_censo_otro_tipo)
+    res["resumen"]["en_censo_otro_tipo_por"] = _agrupar(en_censo_otro_tipo, "costo_envio_viejo")
     res["resumen"]["sheet_pendiente_por"] = _agrupar(sheet_pendiente, "costo_envio_sheet")        # solo informe: mismas tablas por cuenta y por mes que las que se corrigen
     res["resumen"]["candidatas_por_monto_por"] = _agrupar(candidatas_monto, "costo_envio_viejo")
     res["informe"] = informe(res)
@@ -180,6 +192,24 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: da
 
 def _p(x: float) -> str:
     return f"{x:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _motivo_fuera_del_censo(v, n: str, censo: dict, hoja_numeros: set | None, celdas: dict | None) -> tuple[str, str | None]:
+    """Por qué una venta de ML con monto de Flex y envío en el ERP no está entre las self_service del censo. Devuelve (motivo, tipo) donde `tipo` solo viene si el censo SÍ la consultó y no es self_service."""
+    res, sin = censo.get("res") or {}, censo.get("sin") or {}
+    sid = res.get(n)
+    if sid is not None and (censo.get("envios") or {}).get(sid):
+        t = censo["envios"][sid]
+        return f"el censo la consultó y es {t[0]} / {t[1]}: no es Flex, el envío es real", f"{t[0]} / {t[1]}"
+    if n in sin:
+        return "el censo no pudo resolverla: " + str(sin[n]), None
+    if hoja_numeros is not None and n not in hoja_numeros:
+        return "no está en el Sheet (el censo parte de las filas del Sheet)", None
+    if celdas is not None and n in celdas and _num_sheet(celdas[n].get("Costo Envio")) <= 0:
+        return "en el Sheet tiene Costo Envio 0 (el censo solo toma filas con envío mayor que 0)", None
+    if _cuenta(v) not in ("IT", "MT"):
+        return "cuenta no vinculada a Mercado Libre (sin token): el censo no la consulta", None
+    return "todavía sin consultar (el censo no llegó a esta fila o se interrumpió antes)", None
 
 
 def _agrupar(filas: list[dict], campo_envio: str) -> dict:
@@ -206,7 +236,9 @@ def informe(res: dict) -> str:
          f"  sin fila en el ERP: {r['self_service_sin_fila_en_el_erp']}"] + [f"  {k}: {v['ordenes']} órdenes · envío $ {_p(v['costo_envio'])}" for k, v in r["descartadas"].items()] + [
          f"Entre las que se corrigen, {r['no_estan_en_el_sheet']} no están en el Sheet (se corrigen solo en el ERP).",
          f"YA EN 0 EN EL ERP, PENDIENTES EN EL SHEET: {r['ya_en_0_en_erp_pendiente_en_el_sheet']} filas (envío en el Sheet $ {_p(r['sheet_pendiente_envio'])}; {r['sheet_pendiente_fuera_del_censo']} fuera del censo): «Aplicar» solo escribe el Sheet (envío, Neto, rentabilidad, %, SIN IVA), con el valor anterior en la auditoría.",
-         f"Fuera del censo con monto exacto de Flex y ERP todavía con envío (NO se aplican, confirmar): {r['candidatas_por_monto_fuera_del_censo']}", "", "Por cuenta:"]
+         f"Fuera del censo con monto exacto de Flex y ERP todavía con envío (NO se aplican, confirmar): {r['candidatas_por_monto_fuera_del_censo']}"] + [
+         f"   · {k}: {v['filas']} filas · envío $ {_p(v['costo_envio'])}" for k, v in r["candidatas_por_motivo"].items()] + [
+         f"En el censo como OTRO tipo logístico (monto de la escalera pero NO es Flex: el envío es real, no se toca): {r['en_censo_otro_tipo']}", "", "Por cuenta:"]
     L += [f"  {k}: {v['filas']} filas · envío −{_p(v['costo_envio_que_se_quita'])} · rentabilidad {_p(v['impacto_rentabilidad'])}" for k, v in r["por_cuenta"].items()]
     L += ["", "Por mes:"] + [f"  {k}: {v['filas']} filas · envío −{_p(v['costo_envio_que_se_quita'])} · rentabilidad {_p(v['impacto_rentabilidad'])}" for k, v in r["por_mes"].items()]
     L += ["", "Por cuenta y mes:"] + [f"  {k}: {v['filas']} · {_p(v['impacto_rentabilidad'])}" for k, v in r["por_cuenta_y_mes"].items()]
