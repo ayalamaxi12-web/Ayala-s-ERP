@@ -193,3 +193,10 @@ def test_solo_escalera_limita_el_censo_a_los_montos_de_flex(monkeypatch):
     ml = lambda u, cu: {"shipping": {"id": 7}} if "/orders/" in u else {"logistic_type": "self_service", "logistic": {"mode": "me2"}}
     K.lanzar(50, hoja_fn=lambda: h, mp_get=mp_de(tabla), ml_fn=lambda: ml, sincrono=True, pausa=0, solo_escalera=True)
     assert K.estado()["resultado"]["candidatas"] == 1
+
+
+def test_confirmar_por_ecom_guarda_aparte_sin_tocar_el_censo():
+    cands = [{"orden": "M1", "cuenta": "MERCADOECOMSA", "costo": 8091.0, "fecha": date(2026, 9, 3)}, {"orden": "M2", "cuenta": "MERCADOECOMSA", "costo": 6291.0, "fecha": date(2026, 9, 4)}, {"orden": "M3", "cuenta": "x", "costo": 4491.0, "fecha": date(2026, 9, 5)}]
+    c = K._vacio()
+    r = K.confirmar_por_ecom(cands, c, lambda ped: {"M1": {"flex": True}, "M2": {"flex": False}, "M3": {"flex": None}})
+    assert c["ecom_flex"] == {"M1": True, "M2": False} and c["res"] == {} and r["flex"] == 1 and r["no_flex"] == 1 and r["sin_ubicar_en_ecom"] == ["M3"]

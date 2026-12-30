@@ -292,3 +292,43 @@ def test_fuera_del_censo_dice_por_que_y_separa_las_que_el_censo_vio_como_otro_ti
     assert "C3" not in por and [p["numero_orden"] for p in r["en_censo_otro_tipo"]] == ["C3"] and r["en_censo_otro_tipo"][0]["tipo_logistico"] == "xd_drop_off / me2"
     assert r["resumen"]["en_censo_otro_tipo"] == 1 and sum(v["filas"] for v in r["resumen"]["candidatas_por_motivo"].values()) == len(por)
     assert "En el censo como OTRO tipo logístico" in r["informe"]
+
+
+def test_septiembre_solo_en_el_erp_se_corrige_solo_el_erp_y_las_del_sheet_en_0_no_escriben_el_sheet(datos):
+    """A1/A2: una venta de septiembre que NO está en el Sheet (censada por el ERP+Ecom+ML) se corrige solo en el ERP; una con Costo Envio 0 en el Sheet y envío en el ERP, también, sin escribir el Sheet."""
+    datos.add_all([_v("S1", 8091, dia=date(2026, 9, 12), periodo="2026-09"), _v("O1", 6291, dia=date(2026, 10, 7), usuario="GLOBALELECTRONICSARG")])
+    datos.commit()
+    censo = {**CENSO, "res": {**CENSO["res"], "S1": "sS", "O1": "sO"}, "envios": {**CENSO["envios"], "sS": ["self_service", "me2"], "sO": ["self_service", "me2"]}}
+    hoja, i = _hoja(["O1"])
+    hoja.ws.filas[0][i["Costo Envio"]] = 0
+    r = F.simular(datos, censo, set(hoja.numeros), None, F.leer_celdas(hoja))
+    por = {p["numero_orden"]: p for p in r["corregir"]}
+    assert por["S1"]["en_sheet"] is False and por["S1"]["solo_erp"] is False and por["O1"]["solo_erp"] is True
+    m = r["resumen"]
+    assert m["se_corrigen_solo_erp"] == 1 and m["se_corrigen_solo_erp_envio"] == 6291.0 and m["se_corrigen_y_no_estan_en_el_sheet_por_mes"].get("2026-09") == 1 and "SOLO en el ERP" in r["informe"]
+    lote = F.preparar_lote(datos, [por["S1"], por["O1"]])
+    datos.commit()
+    escrituras = len(hoja.ws.escrituras)
+    F.aplicar_tanda(_factory(datos), hoja, lote, 10, lambda db: D(0))
+    a = {x.numero_orden: x for x in datos.query(CorreccionCostoEnvio).all()}
+    assert a["S1"].estado == "completa" and a["S1"].sheet_estado == "no_esta_en_el_sheet" and a["O1"].estado == "completa" and a["O1"].sheet_estado == "ya_en_0_en_el_sheet"
+    assert datos.query(VentaEcom).filter_by(numero_orden="S1").one().costo_envio == 0 and datos.query(VentaEcom).filter_by(numero_orden="O1").one().costo_envio == 0
+    assert len(hoja.ws.escrituras) == escrituras                                                                     # el Sheet no se tocó
+
+
+def test_mercadoecomsa_confirmada_por_ecom_se_muestra_y_solo_se_corrige_si_se_pide(datos):
+    datos.add_all([_v("M1", 8091, usuario="MERCADOECOMSA", dia=date(2026, 9, 3), periodo="2026-09"), _v("M2", 6291, usuario="MERCADOECOMSA", dia=date(2026, 9, 4), periodo="2026-09")])
+    datos.commit()
+    censo = {**CENSO, "ecom_flex": {"M1": True, "M2": False}}
+    r = F.simular(datos, censo, None, None, None)
+    assert "M1" not in {p["numero_orden"] for p in r["corregir"]}
+    por = {p["numero_orden"]: p["motivo_fuera_del_censo"] for p in r["candidatas_por_monto_fuera_del_censo"]}
+    assert "Ecom la confirma self_service" in por["M1"] and "NO es self_service" in por["M2"]
+    r2 = F.simular(datos, censo, None, None, None, incluir_ecom=True)
+    assert [p["numero_orden"] for p in r2["corregir"] if p["numero_orden"].startswith("M")] == ["M1"]
+
+
+def test_las_recalcular_desde_ecom_dicen_que_regla_les_toca_hoy(datos):
+    r = F.simular(datos, CENSO, None)
+    x = r["recalcular_desde_ecom"][0]
+    assert x["numero_orden"] == "1460157" and x["regla_hoy"].startswith("self_service") and x["tipo_logistico_censo"] == "self_service / me2"
