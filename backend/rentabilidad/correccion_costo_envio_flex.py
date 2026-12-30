@@ -90,8 +90,8 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: da
     """Arma el plan SIN escribir nada. `hoja_numeros`: números de orden del Sheet (None = no se pudo leer). `desde`: solo órdenes con fecha de venta >= esa fecha (None = todas)."""
     ss = ordenes_self_service(censo)
     ecom_flex = censo.get("ecom_flex") or {}
-    if incluir_ecom:                         # cuentas sin token de ML (MERCADOECOMSA): Ecom confirmó self_service (solo si Maxx lo pide con ?incluir_ecom=1)
-        ss = ss | {norm_orden(o) for o, f in ecom_flex.items() if f}
+    ss_ecom = {norm_orden(o) for o, f in ecom_flex.items() if f is True} - ss         # cuentas sin token de ML (MERCADOECOMSA): Ecom confirmó self_service (`ecom_flex = true`): se incluyen solas, aparte en el Simular
+    ss = ss | ss_ecom                                                                  # (`incluir_ecom` se mantiene por compatibilidad: ya no hace falta)
     ya = {r.numero_orden for r in db.query(CorreccionCostoEnvio).filter(CorreccionCostoEnvio.estado == "completa").all()}
     todas = db.query(VentaEcom).all()
     if desde is not None:
@@ -156,7 +156,7 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: da
         env = v.costo_envio or Decimal(0)
         por_envio = round(float(env / IVA_CARGOS if criterio_sin_iva(v.fecha_creacion_venta, v.cargos_sin_iva, v.canal_de_venta, v.usuario_integracion) else env), 2)       # lo que sale por quitar el envío (sin IVA si la fila ya tiene ese criterio)
         sheet_en_0 = celdas is not None and n in celdas and _num_sheet(celdas[n].get("Costo Envio")) <= 0          # el Sheet ya tiene el envío en 0: se corrige solo el ERP
-        corregir.append({**base, "solo_erp": sheet_en_0, "incluida": n in RECALCULAR_DESDE_ECOM, "costo_envio_nuevo": 0.0, "neto_viejo": float(v.neto), "neto_nuevo": float(nuevo["neto"]), "rentabilidad_nueva": float(nuevo["rentabilidad"]),
+        corregir.append({**base, "confirmada_por_ecom": n in ss_ecom, "solo_erp": sheet_en_0, "incluida": n in RECALCULAR_DESDE_ECOM, "costo_envio_nuevo": 0.0, "neto_viejo": float(v.neto), "neto_nuevo": float(nuevo["neto"]), "rentabilidad_nueva": float(nuevo["rentabilidad"]),
                          "impacto_rentabilidad": impacto, "impacto_por_envio": por_envio, "impacto_otros_efectos": round(impacto - por_envio, 2)})
     por_cuenta: dict = {}
     por_mes: dict = {}
@@ -179,6 +179,10 @@ def simular(db: Session, censo: dict, hoja_numeros: set | None = None, desde: da
                        "impacto_total_rentabilidad": round(sum(p["impacto_rentabilidad"] for p in corregir), 2), "por_cuenta": dict(sorted(por_cuenta.items())), "por_mes": dict(sorted(por_mes.items())),
                        "por_cuenta_y_mes": dict(sorted(por_cuenta_mes.items()))},
            "corregir": corregir, "a_mano": a_mano, "recalcular_desde_ecom": recalcular, "sheet_pendiente": sheet_pendiente, "candidatas_por_monto_fuera_del_censo": candidatas_monto, "en_censo_otro_tipo": en_censo_otro_tipo}
+    conf_ecom = [p for p in corregir if p.get("confirmada_por_ecom")]
+    res["confirmadas_por_ecom"] = conf_ecom
+    res["resumen"]["confirmadas_por_ecom"] = len(conf_ecom)
+    res["resumen"]["confirmadas_por_ecom_envio"] = round(sum(p["costo_envio_viejo"] for p in conf_ecom), 2)
     res["resumen"]["se_corrigen_solo_erp"] = sum(1 for p in corregir if p["solo_erp"])
     res["resumen"]["se_corrigen_solo_erp_envio"] = round(sum(p["costo_envio_viejo"] for p in corregir if p["solo_erp"]), 2)
     res["resumen"]["se_corrigen_y_no_estan_en_el_sheet_por_mes"] = dict(sorted(Counter(((p["fecha"] or "sin fecha")[:7]) for p in corregir if p.get("en_sheet") is False).items()))
@@ -213,15 +217,15 @@ def _motivo_fuera_del_censo(v, n: str, censo: dict, hoja_numeros: set | None, ce
         return f"el censo la consultó y es {t[0]} / {t[1]}: no es Flex, el envío es real", f"{t[0]} / {t[1]}"
     if n in sin:
         return "el censo no pudo resolverla: " + str(sin[n]), None
-    if hoja_numeros is not None and n not in hoja_numeros:
-        return "no está en el Sheet (el censo parte de las filas del Sheet)", None
-    if celdas is not None and n in celdas and _num_sheet(celdas[n].get("Costo Envio")) <= 0:
-        return "en el Sheet tiene Costo Envio 0 (el censo solo toma filas con envío mayor que 0)", None
     if _cuenta(v) not in ("IT", "MT"):
         ef = (censo.get("ecom_flex") or {}).get(n)
         if ef is not None:
-            return ("cuenta sin token de ML: Ecom la confirma self_service (Flex); se incluye con ?incluir_ecom=1" if ef else "cuenta sin token de ML: Ecom dice que NO es self_service (no se corrige)"), None
+            return ("cuenta sin token de ML: Ecom la confirma self_service (Flex)" if ef else "cuenta sin token de ML: Ecom dice que NO es self_service (no se corrige)"), None
         return "cuenta no vinculada a Mercado Libre (sin token): el censo no la consulta (confirmar con POST /ml-costo-envio/censo/confirmar-ecom)", None
+    if hoja_numeros is not None and n not in hoja_numeros:
+        return "no está en el Sheet y el censo todavía no la consultó (el censo del Sheet no la ve: correr POST /ml-costo-envio/censo?desde_erp=true)", None
+    if celdas is not None and n in celdas and _num_sheet(celdas[n].get("Costo Envio")) <= 0:
+        return "en el Sheet tiene Costo Envio 0 (el censo solo toma filas con envío mayor que 0)", None
     return "todavía sin consultar (el censo no llegó a esta fila o se interrumpió antes)", None
 
 
@@ -249,6 +253,7 @@ def informe(res: dict) -> str:
          f"  sin fila en el ERP: {r['self_service_sin_fila_en_el_erp']}"] + [f"  {k}: {v['ordenes']} órdenes · envío $ {_p(v['costo_envio'])}" for k, v in r["descartadas"].items()] + [
          f"Entre las que se corrigen, {r['no_estan_en_el_sheet']} no están en el Sheet (se corrigen solo en el ERP).",
          "   por mes: " + (", ".join(f"{k} × {v}" for k, v in r["se_corrigen_y_no_estan_en_el_sheet_por_mes"].items()) or "ninguna"),
+         f"Confirmadas por Ecom como Flex (cuentas sin token de ML, se incluyen solas): {r['confirmadas_por_ecom']} (envío en el ERP $ {_p(r['confirmadas_por_ecom_envio'])}); las que no están en el Sheet se corrigen solo en el ERP.",
          f"Entre las que se corrigen, {r['se_corrigen_solo_erp']} ya tienen Costo Envio 0 en el Sheet (envío en el ERP $ {_p(r['se_corrigen_solo_erp_envio'])}): se corrigen SOLO en el ERP, el Sheet no se escribe.",
          f"YA EN 0 EN EL ERP, PENDIENTES EN EL SHEET: {r['ya_en_0_en_erp_pendiente_en_el_sheet']} filas (envío en el Sheet $ {_p(r['sheet_pendiente_envio'])}; {r['sheet_pendiente_fuera_del_censo']} fuera del censo): «Aplicar» solo escribe el Sheet (envío, Neto, rentabilidad, %, SIN IVA), con el valor anterior en la auditoría.",
          f"Fuera del censo con monto exacto de Flex y ERP todavía con envío (NO se aplican, confirmar): {r['candidatas_por_monto_fuera_del_censo']}"] + [

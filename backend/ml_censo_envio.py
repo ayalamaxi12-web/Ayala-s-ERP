@@ -328,7 +328,13 @@ def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincro
         _estado["corriendo"], _estado["inicio"], _estado["log"], _estado["error"] = True, datetime.now(timezone.utc).isoformat(), ["Inicio del censo."], None
         _estado["progreso"], _estado["frenando"], _estado["termino"] = None, False, None
 
+    corrida: dict = {"ordenes": None, "c": None}
+
     def avance(res, sin, total):
+        """Avance de ESTA corrida: solo las órdenes que esta corrida recorre (el censo guardado trae también las resueltas de corridas anteriores y de otras fuentes: no se cuentan)."""
+        o, c_ = corrida["ordenes"], corrida["c"]
+        if o is not None and c_ is not None:
+            res, sin = sum(1 for k in c_["res"] if k in o), sum(1 for k in c_["sin"] if k in o and k not in c_["res"])
         _estado["progreso"] = {"resueltas": res, "sin_resolver": sin, "total": total}
 
     def esperar(seg: float) -> None:
@@ -346,6 +352,7 @@ def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincro
             if solo_escalera and not desde_erp:               # solo las filas con el monto de la escalera de Flex (4491 / 6291 / 8091), de cualquier mes: las que importan para la corrección de Flex
                 filas = [f for f in filas if any(abs(f["costo"] - e) < 0.01 for e in CE.ESCALERA)]
             c = _vacio() if reiniciar else cargar()
+            corrida["ordenes"], corrida["c"] = {f["orden"] for f in filas}, c
             mp = None if desde_erp else MA.ClienteMP(mp_get or MA.mp_real(), tope=TOPE_MP)
             ml = (ml_fn or CE._ml_real)()
             if desde_erp:
@@ -367,7 +374,7 @@ def lanzar(n: int = TANDA_DEFECTO, hoja_fn=None, mp_get=None, ml_fn=None, sincro
                     mp.llamadas = 0
                     r = tanda(filas, c, mp, ml, max(1, min(int(n), TANDA_MAX)), guardar_fn=guardar, progreso=lambda t: _estado["log"].append(t), parar=_parar.is_set, avance=avance)
                 _estado["resultado"] = r
-                avance(len(c["res"]), len(c["sin"]), r["candidatas"])
+                avance(0, 0, r["candidatas"])
                 t = r["tanda"]
                 _estado["log"].append(f"Tanda {k}: {t['filas_procesadas']} filas, {t['consultas_ml']} consultas a ML, {t['consultas_mp']} a MP" + (f" · {t['corte']}" if t["corte"] else ""))
                 if r["completo"]:
@@ -534,6 +541,50 @@ async def ep_confirmar_ecom_frenar(request: Request):
     _parar_confirmacion.set()
     _confirmacion["frenando"] = True
     return {"status": "frenando", **confirmacion_estado()}
+
+
+def sin_resolver_vs_erp(db, c: dict, motivo: str | None = MOTIVO_SIN_ENVIO_ECOM) -> dict:
+    """Las órdenes que el censo dejó «sin resolver» (por defecto las de «Ecom no trae el envío»), cruzadas con el ERP (solo lectura): cuántas el ERP YA no cuenta (reembolsadas / canceladas por estado de pago,
+    eliminadas en Ecom, otras exclusiones) y cuáles SIGUEN contando (listadas, con su envío, fecha, cuenta y estado de pago)."""
+    from rentabilidad.models import VentaEcom
+    from rentabilidad.rechequeo_ecom import norm_orden
+    sin = {o: m for o, m in (c.get("sin") or {}).items() if o not in (c.get("res") or {}) and (motivo is None or m == motivo)}
+    por: dict[str, list] = {}
+    for v in db.query(VentaEcom).filter(VentaEcom.numero_orden.in_(list(sin) or [""])).all():
+        por.setdefault(norm_orden(v.numero_orden), []).append(v)
+    excluidas: dict[str, dict] = {}
+    siguen, no_estan = [], []
+    for o in sorted(sin):
+        vs = por.get(o) or []
+        if not vs:
+            no_estan.append(o)
+            continue
+        vivas = [v for v in vs if not v.excluido]
+        if not vivas:
+            m = getattr(vs[0].motivo_exclusion, "value", vs[0].motivo_exclusion) or "sin motivo"
+            clave = f"ESTADO_PAGO: {vs[0].estado_pago}" if m == "ESTADO_PAGO" else str(m)
+            e = excluidas.setdefault(clave, {"ordenes": 0, "envio": 0.0})
+            e["ordenes"] += 1
+            e["envio"] = round(e["envio"] + sum(float(v.costo_envio or 0) for v in vs), 2)
+            continue
+        v = vivas[0]
+        siguen.append({"numero_orden": o, "fecha": v.fecha_creacion_venta.isoformat() if v.fecha_creacion_venta else None, "cuenta": MA.cuenta_de(v.usuario_integracion) or (v.usuario_integracion or "otra"), "canal": v.canal_de_venta,
+                       "estado_pago": v.estado_pago, "costo_envio": float(v.costo_envio or 0), "facturacion": float(sum((x.precio_final or 0) for x in vivas)), "motivo_censo": sin[o]})
+    return {"motivo_filtrado": motivo, "total_sin_resolver": len(sin), "ya_excluidas": excluidas, "ya_excluidas_total": sum(x["ordenes"] for x in excluidas.values()),
+            "siguen_contando": siguen, "siguen_contando_total": len(siguen), "siguen_contando_envio": round(sum(x["costo_envio"] for x in siguen), 2), "no_estan_en_el_erp": no_estan}
+
+
+@router.get("/censo/sin-resolver-erp")
+async def ep_sin_resolver_erp(request: Request, motivo: str | None = MOTIVO_SIN_ENVIO_ECOM, todos: bool = False):
+    """Solo lectura, solo administrador: cruza las «sin resolver» del censo con el ERP. `?todos=true` incluye cualquier motivo."""
+    import ml_consulta
+    ml_consulta._admin(request)
+
+    def hacer():
+        from rentabilidad import db as _db
+        with _db.sesion() as db:
+            return sin_resolver_vs_erp(db, cargar(), None if todos else motivo)
+    return await run_in_threadpool(hacer)
 
 
 @router.post("/censo/frenar")
